@@ -252,31 +252,20 @@ fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
 
 /// Lexically scan a template file (HTML/Jinja) for `url_for(` / `url_path_for(` sites.
 /// This is deliberately a narrow text scan, not a Jinja parse — we only need these islands.
+/// Test helper: positions are UTF-16 based; production code uses [`scan_url_for_sites_enc`].
+#[cfg(test)]
 pub fn scan_url_for_sites(src: &[u8]) -> Vec<TemplateUrlForSite> {
+    scan_url_for_sites_enc(src, crate::offset::Encoding::Utf16)
+}
+
+/// Like [`scan_url_for_sites`], with `string_range` columns in the negotiated encoding.
+pub fn scan_url_for_sites_enc(src: &[u8], enc: crate::offset::Encoding) -> Vec<TemplateUrlForSite> {
     let text = match std::str::from_utf8(src) {
         Ok(s) => s,
         Err(_) => return vec![],
     };
 
-    // Build a table of byte offsets for the start of each line (0-indexed).
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(
-            text.char_indices()
-                .filter(|(_, c)| *c == '\n')
-                .map(|(i, _)| i + 1),
-        )
-        .collect();
-
-    let offset_to_pos = |offset: usize| -> Position {
-        // partition_point returns the first index where s > offset, so -1 is the containing line.
-        let line = line_starts
-            .partition_point(|&s| s <= offset)
-            .saturating_sub(1);
-        Position {
-            line: line as u32,
-            character: (offset - line_starts[line]) as u32,
-        }
-    };
+    let offset_to_pos = |offset: usize| crate::offset::offset_to_position(src, offset, enc);
 
     const PATTERNS: &[&str] = &["url_for(", "url_path_for("];
 
@@ -733,5 +722,26 @@ def detail(pk: int):
         let paths: Vec<&str> = facts.templates.iter().map(|t| t.path.as_str()).collect();
         assert!(paths.contains(&"book_list.html"));
         assert!(paths.contains(&"book_detail.html"));
+    }
+
+    #[test]
+    fn string_range_is_encoding_aware_on_non_ascii_line() {
+        use crate::offset::Encoding;
+        // `é` is 2 UTF-8 bytes / 1 UTF-16 unit; `😀` is 4 bytes / 2 units.
+        let head = "<p>é😀</p>{{ url_for(";
+        let src = format!("{head}'home') }}");
+        for (enc, expected) in [
+            (Encoding::Utf8, head.len()),
+            (Encoding::Utf16, head.encode_utf16().count()),
+        ] {
+            let sites = scan_url_for_sites_enc(src.as_bytes(), enc);
+            assert_eq!(sites.len(), 1);
+            // content starts after the opening quote
+            assert_eq!(
+                sites[0].string_range.start.character,
+                expected as u32 + 1,
+                "{enc:?}"
+            );
+        }
     }
 }

@@ -1,11 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use serde_json::{Value, json};
 use tower_lsp_server::ls_types::{
     Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag, Location,
-    NumberOrString, Range, Uri,
+    NumberOrString, Position, Range, Uri,
 };
 
-use crate::state::{NodeId, ResolvedPath, RouteRecord, WorkspaceState};
+use crate::offset::Encoding;
+use crate::parsing::env::env_key_eq;
+use crate::state::{
+    FileFacts, Linked, Method, NodeId, PrefixValue, ResolvedPath, RouteRecord, WorkspaceState,
+};
 
 /// Built-in env keys that are never flagged as undefined (REQ-ENV-06 allowlist).
 static OS_CI_ALLOWLIST: &[&str] = &[
@@ -72,36 +77,52 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
         None => return vec![],
     };
     let linked = state.linked.load();
+    let enc = state.get_encoding();
 
     let mut diags = vec![];
 
-    for site in &facts.env_lookups {
-        if site.has_default {
-            continue;
+    // env/undefined-key: no env files at all means there is no source to compare against,
+    // so absence cannot be proven (REQ-ENV-01).
+    if !state.env_file_entries.is_empty() {
+        for site in &facts.env_lookups {
+            if site.has_default {
+                continue;
+            }
+            if is_env_key_ignored(&site.key, env_ignore) {
+                continue;
+            }
+            if linked
+                .env_index
+                .keys()
+                .any(|k| env_key_eq(k, &site.key, false))
+            {
+                continue;
+            }
+            diags.push(undefined_key_diag(&site.key, site.key_range));
         }
-        if is_env_key_ignored(&site.key, env_ignore) {
-            continue;
-        }
-        let key_upper = site.key.to_uppercase();
-        if linked.env_index.contains_key(&key_upper) || linked.env_index.contains_key(&site.key) {
-            continue;
-        }
-        diags.push(undefined_key_diag(&site.key, site.key_range));
     }
 
-    for cls in &facts.settings_classes {
-        for field in &cls.fields {
-            if field.has_default {
-                continue;
+    // settings/env-key-missing: silent without any key from the settings env files.
+    // pydantic-settings matches keys case-insensitively by default.
+    if !linked.env_file_keys.is_empty() {
+        for cls in &facts.settings_classes {
+            for field in &cls.fields {
+                if field.has_default {
+                    continue;
+                }
+                let Some(key) = &field.env_key else { continue };
+                if is_env_key_ignored(key, env_ignore) {
+                    continue;
+                }
+                if linked
+                    .env_file_keys
+                    .iter()
+                    .any(|k| env_key_eq(k, key, false))
+                {
+                    continue;
+                }
+                diags.push(settings_missing_env_diag(key, field.range));
             }
-            let Some(key) = &field.env_key else { continue };
-            if is_env_key_ignored(key, env_ignore) {
-                continue;
-            }
-            if linked.env_file_keys.contains(key) {
-                continue;
-            }
-            diags.push(settings_missing_env_diag(key, field.range));
         }
     }
 
@@ -142,37 +163,33 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
 
     // di/override-unused: an override site whose name resolves to nothing in the
     // dep graph — the override can never take effect (REQ-DI-05).
-    let dep_names: HashSet<String> = {
-        let mut s = HashSet::new();
-        for fe in state.file_facts.iter() {
-            for d in &fe.dep_defs {
-                s.insert(d.name.clone());
-            }
-        }
-        s
-    };
+    // `dep_params` has one entry per dependency definition in the workspace. Dotted keys
+    // (`deps.get_db`) resolve by their last segment, and an import alias resolves to the
+    // original name (`from deps import get_db as db`).
     for site in &facts.override_sites {
-        if !site.name.is_empty() && !dep_names.contains(&site.name) {
+        if site.name.is_empty() {
+            continue;
+        }
+        let last = site.name.rsplit('.').next().unwrap_or(&site.name);
+        let resolved = facts
+            .import_alias_originals
+            .get(last)
+            .map(String::as_str)
+            .unwrap_or(last);
+        if !linked.dep_params.contains_key(resolved) {
             diags.push(override_unused_diag(&site.name, site.range));
         }
     }
 
-    // Cross-route checks: duplicate, shadowed, duplicate-name (REQ-DIAG-05/07/08)
-    // Also used as the gate for url/unknown-name and route/router-not-included (REQ-DIAG-06/08).
-    let has_unresolved_routes = linked.route_index.values().any(|records| {
-        records
-            .iter()
-            .any(|r| matches!(r.resolved_path, ResolvedPath::Unresolved))
-    });
-    diags.extend(cross_route_diags(
-        state,
-        uri,
-        &linked,
-        has_unresolved_routes,
-    ));
+    // route/router-not-included, route/include-before-routes, route/prefix-* (this file).
+    diags.extend(declaration_diags(uri, &linked, &facts));
+
+    // Cross-route checks: duplicate, shadowed, duplicate-name, duplicate-operation-id,
+    // path-param-marker (REQ-DIAG-05/07).
+    diags.extend(cross_route_diags(state, uri, &linked));
 
     // route/param-missing-arg + route/arg-missing-param (REQ-DIAG-03/04)
-    diags.extend(route_param_checks(state, uri, &linked));
+    diags.extend(route_param_checks(uri, &linked, enc));
 
     // model/unknown-response-model (REQ-DIAG: catalog §3.2)
     diags.extend(model_unknown_response_model_checks(
@@ -197,15 +214,17 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
         }
     }
 
-    // url/unknown-name + url/param-mismatch (REQ-DIAG-06)
+    // url/unknown-name + url/param-mismatch (REQ-DIAG-06), anchored on the name string.
+    // An unresolvable mount (library ASGI app) may own any name, so unknown-name stays silent.
     for site in &facts.url_for_sites {
         if site.name.is_empty() {
             continue;
         }
+        let anchor = site.name_range.unwrap_or(site.range);
         match linked.route_names.get(&site.name) {
             None => {
-                if !has_unresolved_routes {
-                    diags.push(url_unknown_name_diag(&site.name, site.range));
+                if !linked.unresolvable_mounts {
+                    diags.push(url_unknown_name_diag(&site.name, anchor));
                 }
             }
             Some(route_ids) => {
@@ -218,7 +237,7 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
                 let record = route_ids.iter().find_map(|id| {
                     linked.route_index.get(id)?.iter().find(|r| {
                         matches!(r.resolved_path, ResolvedPath::Resolved(_))
-                            && r.method != crate::state::Method::Mount
+                            && r.method != Method::Mount
                     })
                 });
                 if let Some(record) = record {
@@ -226,11 +245,17 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
                         record.path_params.iter().map(|p| p.name.as_str()).collect();
                     let provided: HashSet<&str> =
                         site.kwarg_names.iter().map(|k| k.as_str()).collect();
-                    let missing: Vec<&str> = expected.difference(&provided).copied().collect();
-                    let extra: Vec<&str> = provided.difference(&expected).copied().collect();
+                    let mut missing: Vec<&str> = expected.difference(&provided).copied().collect();
+                    let mut extra: Vec<&str> = provided.difference(&expected).copied().collect();
+                    missing.sort_unstable();
+                    extra.sort_unstable();
                     if !missing.is_empty() || !extra.is_empty() {
                         diags.push(url_param_mismatch_diag(
-                            &site.name, &missing, &extra, site.range,
+                            &site.name,
+                            &missing,
+                            &extra,
+                            anchor,
+                            route_location(record),
                         ));
                     }
                 }
@@ -238,8 +263,11 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
         }
     }
 
+    // The token URL can only be proven unknown when no include or mount is opaque (REQ-DIAG-21).
+    let routes_fully_linked = !linked.has_unresolved_include && !linked.unresolvable_mounts;
+
     // oauth2/unknown-token-url (REQ-DIAG-21): tokenUrl/authorizationUrl references a missing route.
-    if !has_unresolved_routes {
+    if routes_fully_linked {
         for site in &facts.security_scheme_sites {
             let matched = linked
                 .route_index
@@ -253,26 +281,98 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
     }
 
     // test/unknown-path (REQ-TLINK-04): opt-in, disabled by default.
-    // Only fires when routes are fully resolved (same gate as url/unknown-name).
+    // Calls whose path cannot be resolved to one shape (ambiguous f-strings) never fire.
     let test_unknown_paths = state
         .config
         .try_read()
         .map(|c| c.features.test_unknown_paths)
         .unwrap_or(false);
-    if test_unknown_paths && !has_unresolved_routes {
+    if test_unknown_paths && routes_fully_linked {
         for call in &facts.client_calls {
+            if linked
+                .ambiguous_client_calls
+                .contains(&(uri.clone(), call.range))
+            {
+                continue;
+            }
             let matched = linked
                 .call_site_index
                 .get(&(uri.clone(), call.range))
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
             if !matched {
-                diags.push(test_unknown_path_diag(&call.path, call.range));
+                let suggestion = suggest_route_path(&call.path, &linked);
+                diags.push(test_unknown_path_diag(
+                    &call.path,
+                    suggestion,
+                    call.path_range,
+                ));
             }
         }
     }
 
+    ensure_data(diags)
+}
+
+/// Give every diagnostic a `data` payload carrying at least its `code` (REQ-DIAG-09), so quick
+/// fixes can dispatch on `data.code` without re-deriving it. Richer payloads set by the
+/// builders are kept as is.
+fn ensure_data(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    for d in &mut diags {
+        if d.data.is_none()
+            && let Some(NumberOrString::String(code)) = &d.code
+        {
+            d.data = Some(json!({ "code": code }));
+        }
+    }
     diags
+}
+
+fn location_json(loc: &Location) -> Value {
+    json!({ "uri": loc.uri.as_str(), "range": loc.range })
+}
+
+/// Nearest known route path for an unmatched test-client path: same segment count, parameter
+/// segments match anything, literal segments within edit distance 2 in total.
+fn suggest_route_path<'a>(call_path: &str, linked: &'a Linked) -> Option<&'a str> {
+    let path = call_path.split(['?', '#']).next().unwrap_or(call_path);
+    linked
+        .route_index
+        .values()
+        .flatten()
+        .filter_map(|r| match &r.resolved_path {
+            ResolvedPath::Resolved(p) => Some(p.as_str()),
+            ResolvedPath::Unresolved => None,
+        })
+        .filter_map(|p| path_distance(path, p).map(|d| (d, p)))
+        .filter(|(d, _)| *d > 0)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, p)| p)
+}
+
+fn path_distance(call_path: &str, route_path: &str) -> Option<usize> {
+    let mut call = call_path.split('/');
+    let mut route = route_path.split('/');
+    let mut total = 0usize;
+    loop {
+        match (call.next(), route.next()) {
+            (None, None) => return Some(total),
+            (Some(c), Some(r)) => {
+                if is_param_segment(r) {
+                    continue;
+                }
+                let d = edit_distance(c, r);
+                if d == usize::MAX {
+                    return None;
+                }
+                total += d;
+                if total > 2 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Build `di/cycle` diagnostics for a single cycle member (`member_func`) in `uri`.
@@ -395,6 +495,7 @@ pub fn url_param_mismatch_diag(
     missing: &[&str],
     extra: &[&str],
     range: Range,
+    route_loc: Location,
 ) -> Diagnostic {
     let mut parts = vec![];
     if !missing.is_empty() {
@@ -409,6 +510,17 @@ pub fn url_param_mismatch_diag(
         code: Some(NumberOrString::String("url/param-mismatch".to_owned())),
         source: Some("fastapi-lsp".to_owned()),
         message: format!("Wrong url_for arguments for {name}: {}.", parts.join("; ")),
+        related_information: Some(vec![DiagnosticRelatedInformation {
+            location: route_loc.clone(),
+            message: format!("route {name} defined here"),
+        }]),
+        data: Some(json!({
+            "code": "url/param-mismatch",
+            "route": name,
+            "missing": missing,
+            "extra": extra,
+            "route_location": location_json(&route_loc),
+        })),
         ..Default::default()
     }
 }
@@ -424,180 +536,299 @@ fn no_content_return_diag(range: Range) -> Diagnostic {
     }
 }
 
-// ── Cross-route checks ────────────────────────────────────────────────────────
+// ── Declaration checks (this file's routers and includes) ─────────────────────
 
-/// Emit route/duplicate, route/shadowed, route/duplicate-name diagnostics for routes
-/// whose handlers live in `uri`. Compares against the full workspace route_index.
-fn cross_route_diags(
-    state: &WorkspaceState,
-    uri: &Uri,
-    linked: &crate::state::Linked,
-    has_unresolved_routes: bool,
-) -> Vec<Diagnostic> {
+/// Emit the checks that need only this file's declarations plus the link-time include graph:
+///
+/// - `route/router-not-included`: a router bound by no `include_router`/`mount`/`routes=[..]`.
+///   Fully suppressed while any include target is unresolved (REQ-DIAG-08).
+/// - `route/include-before-routes`: FastAPI copies a router's routes when `include_router` runs,
+///   so routes added to the router afterwards are never served.
+/// - `route/prefix-no-leading-slash` / `route/prefix-trailing-slash`: FastAPI asserts router
+///   and include prefixes start with `/` and do not end with `/` (empty is allowed).
+fn declaration_diags(uri: &Uri, linked: &Linked, facts: &FileFacts) -> Vec<Diagnostic> {
     let mut diags = vec![];
 
-    // Collect all resolved route records from the workspace, ordered by registration ordinal.
-    let mut all_records: Vec<&RouteRecord> = linked
-        .route_index
-        .values()
-        .flat_map(|v| v.iter())
-        .filter(|r| matches!(r.resolved_path, ResolvedPath::Resolved(_)))
-        .collect();
-    all_records.sort_by_key(|r| r.ordinal);
-
-    // Collect records for *this file* (only emit diags for these)
-    let file_records: Vec<&RouteRecord> = all_records
-        .iter()
-        .copied()
-        .filter(|r| &r.handler.uri == uri)
-        .collect();
-
-    // ── route/router-not-included (REQ-DIAG-08) ──────────────────────────────
-    // Run before the file_records early-return: a file may have routers but no resolved
-    // routes (e.g. all routes unresolved), and we still need to fire this diagnostic.
-    // Per-router gate: only suppress for routers whose name matches an unresolved include
-    // target (i.e., something tried to include it but we couldn't resolve the file).
-    let unresolved_include_targets: std::collections::HashSet<String> = if has_unresolved_routes {
-        let all_known: std::collections::HashSet<String> = state
-            .file_facts
-            .iter()
-            .flat_map(|e| {
-                let v = e.value();
-                let r: Vec<String> = v.routers.iter().map(|r| r.name.clone()).collect();
-                let a: Vec<String> = v.apps.iter().map(|a| a.name.clone()).collect();
-                r.into_iter().chain(a)
-            })
-            .collect();
-        state
-            .file_facts
-            .iter()
-            .flat_map(|e| {
-                let facts = e.value();
-                facts
-                    .includes
-                    .iter()
-                    .filter_map(|inc| {
-                        if all_known.contains(&inc.target) {
-                            return None;
-                        }
-                        // Resolve alias: `from X import router as projects_router` → "router"
-                        if let Some(original) = facts.import_alias_originals.get(&inc.target)
-                            && all_known.contains(original)
-                        {
-                            return None;
-                        }
-                        Some(inc.target.clone())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-
-    // This file's routers, owned so no file_facts guard is held while we scan all
-    // files for include sites below (nesting iter() inside iter() on the same
-    // DashMap deadlocks under a concurrent writer — REQ-ARCH-08).
-    let routers: Vec<crate::state::RouterDecl> = match state.file_facts.get(uri) {
-        Some(f) => f.routers.clone(),
-        None => vec![],
-    };
-    if !routers.is_empty() {
-        // Names referenced by any include_router(...) across the workspace, with
-        // import aliases resolved to their originals. Built in one pass (no nesting).
-        let included_names: HashSet<String> = state
-            .file_facts
-            .iter()
-            .flat_map(|e| {
-                let facts = e.value();
-                facts
-                    .includes
-                    .iter()
-                    .flat_map(|inc| {
-                        let resolved = facts
-                            .import_alias_originals
-                            .get(&inc.target)
-                            .map(|s| s.to_owned())
-                            .unwrap_or_else(|| inc.target.clone());
-                        [resolved, inc.target.clone()]
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        for router in &routers {
-            let suppressed = unresolved_include_targets
-                .iter()
-                .any(|t| t == &router.name || t.ends_with(&format!(".{}", router.name)));
-            if suppressed {
-                continue;
-            }
-            let has_include = included_names
-                .iter()
-                .any(|name| name == &router.name || name.ends_with(&format!(".{}", router.name)));
-            if !has_include {
+    if !linked.has_unresolved_include {
+        for router in &facts.routers {
+            if !linked
+                .included_routers
+                .contains(&(uri.clone(), router.name.clone()))
+            {
                 diags.push(router_not_included_diag(&router.name, router.range));
             }
         }
     }
 
+    // Module-level include before a module-level route on the same router. Inside a function
+    // the call order says nothing about runtime order, so those stay silent.
+    for inc in facts
+        .includes
+        .iter()
+        .filter(|i| !i.is_mount && i.scope.is_none())
+    {
+        if !facts
+            .routers
+            .iter()
+            .any(|r| r.name == inc.target && r.scope.is_none())
+        {
+            continue;
+        }
+        let later_route = facts.routes.iter().find(|r| {
+            r.object_name == inc.target
+                && r.scope.is_none()
+                && r.handler_range.start > inc.range.end
+        });
+        if let Some(route) = later_route {
+            diags.push(include_before_routes_diag(
+                &inc.target,
+                inc.range,
+                Location {
+                    uri: uri.clone(),
+                    range: route.path_range.unwrap_or(route.handler_range),
+                },
+            ));
+        }
+    }
+
+    for router in &facts.routers {
+        prefix_diags(
+            &router.prefix,
+            router.prefix_range.unwrap_or(router.range),
+            &mut diags,
+        );
+    }
+    for inc in facts.includes.iter().filter(|i| !i.is_mount) {
+        prefix_diags(
+            &inc.prefix,
+            inc.prefix_range.unwrap_or(inc.range),
+            &mut diags,
+        );
+    }
+
+    diags
+}
+
+fn prefix_diags(prefix: &PrefixValue, range: Range, diags: &mut Vec<Diagnostic>) {
+    let PrefixValue::Literal(p) = prefix else {
+        return;
+    };
+    if p.is_empty() {
+        return;
+    }
+    if !p.starts_with('/') {
+        diags.push(prefix_diag("route/prefix-no-leading-slash", p, range));
+    }
+    if p.ends_with('/') {
+        diags.push(prefix_diag("route/prefix-trailing-slash", p, range));
+    }
+}
+
+fn prefix_diag(code: &str, prefix: &str, range: Range) -> Diagnostic {
+    let message = if code == "route/prefix-no-leading-slash" {
+        format!("Router prefix must start with '/': \"{prefix}\".")
+    } else {
+        format!("Router prefix must not end with '/': \"{prefix}\".")
+    };
+    Diagnostic {
+        range,
+        severity: Some(DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String(code.to_owned())),
+        source: Some("fastapi-lsp".to_owned()),
+        message,
+        data: Some(json!({ "code": code, "prefix": prefix })),
+        ..Default::default()
+    }
+}
+
+pub fn include_before_routes_diag(router: &str, range: Range, first_route: Location) -> Diagnostic {
+    Diagnostic {
+        range,
+        severity: Some(DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String(
+            "route/include-before-routes".to_owned(),
+        )),
+        source: Some("fastapi-lsp".to_owned()),
+        message: format!(
+            "include_router({router}) runs before routes are added to {router}; those routes are not served."
+        ),
+        related_information: Some(vec![DiagnosticRelatedInformation {
+            location: first_route,
+            message: "route added after the include".to_owned(),
+        }]),
+        ..Default::default()
+    }
+}
+
+// ── Cross-route checks ────────────────────────────────────────────────────────
+
+/// Squiggle anchor of a route: the decorator's path literal, else the first line of the handler.
+fn route_anchor(record: &RouteRecord) -> Range {
+    record.path_range.unwrap_or_else(|| {
+        let start = record.handler.range.start;
+        Range {
+            start,
+            end: Position::new(start.line + 1, 0),
+        }
+    })
+}
+
+fn route_location(record: &RouteRecord) -> Location {
+    Location {
+        uri: record.handler.uri.clone(),
+        range: route_anchor(record),
+    }
+}
+
+fn same_handler(a: &RouteRecord, b: &RouteRecord) -> bool {
+    a.handler.uri == b.handler.uri && a.handler.range == b.handler.range
+}
+
+fn is_resolved(record: &RouteRecord) -> bool {
+    matches!(record.resolved_path, ResolvedPath::Resolved(_))
+}
+
+/// Emit route/duplicate, route/shadowed, route/duplicate-name, route/duplicate-operation-id and
+/// route/path-param-marker diagnostics for routes whose handlers live in `uri`.
+/// Duplicate and shadowed checks compare only routes reachable from the same root app and
+/// the same method, and report both ends.
+fn cross_route_diags(state: &WorkspaceState, uri: &Uri, linked: &Linked) -> Vec<Diagnostic> {
+    let file_records: Vec<&RouteRecord> = linked
+        .route_index
+        .values()
+        .flatten()
+        .filter(|r| &r.handler.uri == uri)
+        .collect();
     if file_records.is_empty() {
-        return diags;
+        return vec![];
+    }
+    let mut diags = vec![];
+
+    // All resolved records, ordered by registration ordinal.
+    let mut all_records: Vec<&RouteRecord> = linked
+        .route_index
+        .values()
+        .flatten()
+        .filter(|r| is_resolved(r))
+        .collect();
+    all_records.sort_by(|a, b| a.ordinal.cmp(&b.ordinal).then_with(|| a.id.cmp(&b.id)));
+
+    // Candidates for duplicate/shadow comparison: same root app (known) and same method.
+    let mut groups: HashMap<(&str, &Method), Vec<&RouteRecord>> = HashMap::new();
+    for &r in &all_records {
+        if let Some(root) = r.root_app.as_deref() {
+            groups.entry((root, &r.method)).or_default().push(r);
+        }
     }
 
-    // ── route/duplicate (REQ-DIAG-05) ────────────────────────────────────────
-    // Two routes with same method + same normalized path pattern.
-    for record in &file_records {
-        let norm = normalize_path(path_str(record));
-        let method = &record.method;
-        // Find the earliest record with same method + norm pattern that is *not* this handler
-        let first_dup = all_records.iter().find(|other| {
-            other.ordinal < record.ordinal
-                && &other.method == method
-                && normalize_path(path_str(other)) == norm
-                && (other.handler.uri != record.handler.uri
-                    || other.handler.range != record.handler.range)
-        });
-        if let Some(other) = first_dup {
+    // ── route/duplicate + route/shadowed (REQ-DIAG-05) ───────────────────────
+    for rec in file_records.iter().copied().filter(|r| is_resolved(r)) {
+        let Some(root) = rec.root_app.as_deref() else {
+            continue;
+        };
+        let Some(group) = groups.get(&(root, &rec.method)) else {
+            continue;
+        };
+        let path = path_str(rec);
+        let others = || group.iter().copied().filter(|o| !same_handler(o, rec));
+
+        // Same pattern registered twice: the earliest other registration is the reference.
+        if let Some(other) = others().find(|o| same_pattern(path_str(o), path)) {
+            let related_message = if other.ordinal < rec.ordinal {
+                "first registration here"
+            } else {
+                "duplicate registration here"
+            };
             diags.push(route_duplicate_diag(
-                record.handler.range,
-                &format!("{} {}", method, path_str(record)),
-                Location {
-                    uri: other.handler.uri.clone(),
-                    range: other.handler.range,
-                },
+                route_anchor(rec),
+                &format!("{} {}", rec.method, path),
+                route_location(other),
+                related_message,
+            ));
+        }
+
+        // An earlier route whose pattern accepts every request this route would receive.
+        let shadower = others()
+            .filter(|o| o.ordinal < rec.ordinal)
+            .find(|o| !same_pattern(path_str(o), path) && route_shadows(path_str(o), path));
+        if let Some(other) = shadower {
+            let mut d = route_shadowed_diag(
+                route_anchor(rec),
+                path,
+                path_str(other),
+                route_location(other),
+            );
+            if let Some(Value::Object(data)) = d.data.as_mut() {
+                data.insert(
+                    "shadower_block".to_owned(),
+                    json!({ "uri": other.handler.uri.as_str(), "range": other.block_range }),
+                );
+            }
+            diags.push(d);
+        }
+
+        // The other end: this route shadows later ones.
+        let mut shadowed = others().filter(|o| {
+            o.ordinal > rec.ordinal
+                && !same_pattern(path_str(o), path)
+                && route_shadows(path, path_str(o))
+        });
+        if let Some(first) = shadowed.next() {
+            diags.push(route_shadows_diag(
+                route_anchor(rec),
+                path,
+                path_str(first),
+                shadowed.count(),
+                route_location(first),
             ));
         }
     }
 
-    // ── route/shadowed (REQ-DIAG-05) ─────────────────────────────────────────
-    // A param route registered before a literal route that its converter would match.
-    for record in &file_records {
-        let segs = path_segments(path_str(record));
-        if !segs.iter().all(|s| !is_param_segment(s)) {
-            continue; // record itself has params — it's the shadowing route, not the shadowed one
+    // ── route/duplicate-operation-id ─────────────────────────────────────────
+    // OpenAPI operationIds must be unique per app; both ends are reported.
+    if file_records.iter().any(|r| r.operation_id.is_some()) {
+        let mut by_operation: HashMap<(&str, &str), Vec<&RouteRecord>> = HashMap::new();
+        for r in linked.route_index.values().flatten() {
+            if let (Some(root), Some(op)) = (r.root_app.as_deref(), r.operation_id.as_deref()) {
+                by_operation.entry((root, op)).or_default().push(r);
+            }
         }
-        // It's a literal route — check if any earlier param route shadows it.
-        // Guard: the shadower must itself have at least one param segment (or the
-        // path check would incorrectly fire for two identical literal routes).
-        let shadower = all_records.iter().find(|other| {
-            other.ordinal < record.ordinal
-                && other.method == record.method
-                && path_segments(path_str(other))
-                    .iter()
-                    .any(|s| is_param_segment(s))
-                && literal_route_shadowed_by(path_str(record), path_str(other))
-        });
-        if let Some(other) = shadower {
-            diags.push(route_shadowed_diag(
-                record.handler.range,
-                path_str(record),
-                path_str(other),
-                Location {
-                    uri: other.handler.uri.clone(),
-                    range: other.handler.range,
-                },
-            ));
+        for rec in &file_records {
+            let (Some(root), Some(op)) = (rec.root_app.as_deref(), rec.operation_id.as_deref())
+            else {
+                continue;
+            };
+            let other = by_operation.get(&(root, op)).and_then(|v| {
+                v.iter()
+                    .filter(|o| !same_handler(o, rec))
+                    .min_by(|a, b| a.ordinal.cmp(&b.ordinal).then_with(|| a.id.cmp(&b.id)))
+            });
+            if let Some(other) = other {
+                diags.push(duplicate_operation_id_diag(
+                    op,
+                    rec.operation_id_range.unwrap_or_else(|| route_anchor(rec)),
+                    Location {
+                        uri: other.handler.uri.clone(),
+                        range: other
+                            .operation_id_range
+                            .unwrap_or_else(|| route_anchor(other)),
+                    },
+                ));
+            }
+        }
+    }
+
+    // ── route/path-param-marker ──────────────────────────────────────────────
+    // `q: str = Query()` on a name that is a path parameter: FastAPI rejects it at startup.
+    for rec in file_records.iter().filter(|r| is_resolved(r)) {
+        for marker in &rec.param_markers {
+            if rec.path_params.iter().any(|p| p.name == marker.name) {
+                diags.push(path_param_marker_diag(
+                    &marker.name,
+                    &marker.kind,
+                    marker.range,
+                ));
+            }
         }
     }
 
@@ -606,7 +837,7 @@ fn cross_route_diags(
     // Only actionable when the name is actually used in a url_for / url_path_for call —
     // if nobody calls url_for('name'), a duplicate name is harmless.
     // The later-registered route (higher ordinal) gets WARNING; the earlier gets HINT.
-    let url_for_used_names: std::collections::HashSet<String> = state
+    let url_for_used_names: HashSet<String> = state
         .file_facts
         .iter()
         .flat_map(|e| {
@@ -618,32 +849,27 @@ fn cross_route_diags(
         })
         .collect();
 
-    for record in &file_records {
+    for record in file_records.iter().filter(|r| is_resolved(r)) {
         if record.name.is_empty() {
             continue;
         }
         if !url_for_used_names.contains(&record.name) {
             continue;
         }
-        let other_handler = all_records.iter().find(|other| {
-            other.name == record.name
-                && (other.handler.uri != record.handler.uri
-                    || other.handler.range != record.handler.range)
-        });
+        let other_handler = all_records
+            .iter()
+            .find(|other| other.name == record.name && !same_handler(other, record));
         if let Some(other) = other_handler {
-            let other_loc = Location {
-                uri: other.handler.uri.clone(),
-                range: other.handler.range,
-            };
+            let other_loc = route_location(other);
             if record.ordinal >= other.ordinal {
                 diags.push(route_duplicate_name_diag(
-                    record.handler.range,
+                    route_anchor(record),
                     &record.name,
                     other_loc,
                 ));
             } else {
                 diags.push(route_duplicate_name_hint(
-                    record.handler.range,
+                    route_anchor(record),
                     &record.name,
                     other_loc,
                 ));
@@ -651,7 +877,7 @@ fn cross_route_diags(
         }
     }
 
-    diags
+    dedup_diags(diags)
 }
 
 fn path_str(record: &RouteRecord) -> &str {
@@ -661,66 +887,115 @@ fn path_str(record: &RouteRecord) -> &str {
     }
 }
 
-/// Normalize a path for duplicate detection: replace `{param}` and `{param:converter}`
-/// segments with a placeholder so names don't matter, only structure.
-fn normalize_path(path: &str) -> String {
-    path.split('/')
-        .map(|seg| {
-            if seg.starts_with('{') && seg.ends_with('}') {
-                "{}"
-            } else {
-                seg
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn path_segments(path: &str) -> Vec<&str> {
-    path.split('/').collect()
-}
-
 pub fn is_param_segment(seg: &str) -> bool {
     seg.starts_with('{') && seg.ends_with('}')
 }
 
-/// Returns true when the literal path `literal` would be matched by the param route `param_route`.
-/// Checks converter compatibility for the matching param segment.
-pub fn literal_route_shadowed_by(literal: &str, param_route: &str) -> bool {
-    let lit_segs: Vec<&str> = literal.split('/').collect();
-    let par_segs: Vec<&str> = param_route.split('/').collect();
-    if lit_segs.len() != par_segs.len() {
-        return false;
-    }
-    for (l, p) in lit_segs.iter().zip(par_segs.iter()) {
-        if is_param_segment(p) {
-            // Check converter — {name:int} does not shadow non-integer literals
-            if !converter_accepts(p, l) {
-                return false;
-            }
-        } else if l != p {
-            return false;
-        }
-    }
-    true
+/// Converter name of a `{name}` / `{name:converter}` segment (`str` when absent).
+fn converter_name(param_seg: &str) -> &str {
+    param_seg[1..param_seg.len() - 1]
+        .split(':')
+        .nth(1)
+        .map(str::trim)
+        .unwrap_or("str")
 }
 
-/// Returns true if the converter of a param segment accepts the literal text.
-fn converter_accepts(param_seg: &str, literal: &str) -> bool {
-    let inner = &param_seg[1..param_seg.len() - 1];
-    let converter_name = inner.split(':').nth(1).unwrap_or("str");
-    match converter_name {
-        "int" => literal.parse::<i64>().is_ok(),
-        "float" => literal.parse::<f64>().is_ok(),
-        "uuid" => literal.len() == 36 && literal.chars().filter(|&c| c == '-').count() == 4,
-        _ => true,
+/// True when two paths have the same structure: literal segments equal, parameter segments at
+/// the same positions with the same converter (parameter names do not matter).
+fn same_pattern(a: &str, b: &str) -> bool {
+    let mut a = a.split('/');
+    let mut b = b.split('/');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                let equal = if is_param_segment(x) && is_param_segment(y) {
+                    converter_name(x) == converter_name(y)
+                } else {
+                    x == y
+                };
+                if !equal {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
+}
+
+/// Returns true when the literal path `literal` would be matched by the param route `param_route`.
+pub fn literal_route_shadowed_by(literal: &str, param_route: &str) -> bool {
+    route_shadows(param_route, literal)
+}
+
+/// True when every request path matched by `later` is also matched by `earlier`, following
+/// Starlette's compiled converters: `str` = `[^/]+`, `int` = `[0-9]+`, `float` =
+/// `[0-9]+(\.[0-9]+)?`, `uuid` = hex groups, `path` = `.*` (consumes the rest of the path).
+/// Unknown (custom) converters never shadow: their regex is not known.
+pub fn route_shadows(earlier: &str, later: &str) -> bool {
+    let mut e = earlier.split('/');
+    let mut l = later.split('/');
+    loop {
+        match (e.next(), l.next()) {
+            (None, None) => return true,
+            (Some(es), Some(ls)) => {
+                if is_param_segment(es) {
+                    let conv = converter_name(es);
+                    if conv == "path" {
+                        return true;
+                    }
+                    if !converter_accepts(conv, ls) {
+                        return false;
+                    }
+                } else if es != ls {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// True when the non-path converter `conv` accepts every string `segment` can stand for:
+/// a literal segment, or (when it is itself a `{param}`) everything its own converter admits.
+fn converter_accepts(conv: &str, segment: &str) -> bool {
+    if is_param_segment(segment) {
+        let inner = converter_name(segment);
+        return match (conv, inner) {
+            (_, "path") => false,
+            ("str", "str" | "int" | "float" | "uuid") => true,
+            ("int", "int") | ("float", "int" | "float") | ("uuid", "uuid") => true,
+            _ => false,
+        };
+    }
+    match conv {
+        "str" => !segment.is_empty(),
+        "int" => is_digits(segment),
+        "float" => match segment.split_once('.') {
+            Some((int, frac)) => is_digits(int) && is_digits(frac),
+            None => is_digits(segment),
+        },
+        "uuid" => is_uuid(segment),
+        _ => false,
+    }
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 // ── Route param checks (REQ-DIAG-03/04) ──────────────────────────────────────
 
 /// Parse `"Depends(fn_name)"` or `"Depends(mod.fn_name)"` → `"fn_name"` / `"mod.fn_name"`.
-fn parse_depends_fn_name(text: &str) -> Option<String> {
+pub(crate) fn parse_depends_fn_name(text: &str) -> Option<String> {
     let inner = text.trim().strip_prefix("Depends(")?.strip_suffix(')')?;
     let name = inner.trim();
     if name.is_empty() {
@@ -732,54 +1007,11 @@ fn parse_depends_fn_name(text: &str) -> Option<String> {
 
 /// Compute `route/param-missing-arg` and `route/arg-missing-param` diagnostics for routes
 /// whose handlers live in `uri`.
-fn route_param_checks(
-    state: &WorkspaceState,
-    uri: &Uri,
-    linked: &crate::state::Linked,
-) -> Vec<Diagnostic> {
+fn route_param_checks(uri: &Uri, linked: &Linked, enc: Encoding) -> Vec<Diagnostic> {
     let mut diags = vec![];
 
-    // Build a cross-file map: containing_func → Vec<dep_fn_name> from all annotated_params.
-    // Used for BFS through nested Depends() chains.
-    let sig_deps_map: std::collections::HashMap<String, Vec<String>> = {
-        let mut m: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for entry in state.file_facts.iter() {
-            for ap in &entry.value().annotated_params {
-                if let Some(dep) = parse_depends_fn_name(&ap.depends_text) {
-                    m.entry(ap.containing_func.clone()).or_default().push(dep);
-                }
-            }
-        }
-        m
-    };
-
-    // Build workspace-wide dep_type_aliases: alias_name → dep_fn_name.
-    // Populated from module-level `X = Annotated[T, Depends(fn)]` assignments.
-    let all_dep_type_aliases: std::collections::HashMap<String, String> = {
-        let mut m = std::collections::HashMap::new();
-        for entry in state.file_facts.iter() {
-            for (alias, dep_fn) in &entry.value().dep_type_aliases {
-                m.insert(alias.clone(), dep_fn.clone());
-            }
-        }
-        m
-    };
-
-    // Build per-func plain_typed_params lookup: func_name → Vec<type_name>.
-    // Populated from handler params like `project: CurrentProject` (plain identifier types).
-    let all_plain_typed: std::collections::HashMap<String, Vec<String>> = {
-        let mut m: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for entry in state.file_facts.iter() {
-            for ptp in &entry.value().plain_typed_params {
-                m.entry(ptp.containing_func.clone())
-                    .or_default()
-                    .push(ptp.type_name.clone());
-            }
-        }
-        m
-    };
+    // Workspace-wide aggregates are built once per link (see `build_param_check_caches`),
+    // not per file: this runs for every file on every publish/pull.
 
     let file_records: Vec<&crate::state::RouteRecord> = linked
         .route_index
@@ -793,66 +1025,12 @@ fn route_param_checks(
         if !record.handler_params_known {
             continue;
         }
-        if record.handler_has_splat_args {
+        // `None` = the handler takes `*args`/`**kwargs`: anything may be bound.
+        let Some(bound) = crate::linking::bound_params(linked, record) else {
             continue;
-        }
+        };
         if record.path_params.is_empty() {
             continue;
-        }
-
-        // Collect all bound argument names via BFS through the full dep graph.
-        // Seeds: handler direct params + deps from decorator kwarg + deps from handler signature.
-        let mut bound: std::collections::HashSet<String> =
-            record.handler_params.iter().cloned().collect();
-
-        // sig_deps_map and all_plain_typed are keyed by the Python function name
-        // (containing_func), NOT by the route name kwarg. When `name="foo.bar"` is
-        // set on a decorator, record.name diverges from the Python function name, so
-        // we must extract the function name from the RouteId instead.
-        // RouteId format: "{uri}:{handler_func_name}:{METHOD}"
-        let handler_func_name: &str = {
-            let id_str = record.id.0.as_str();
-            let uri_str = record.handler.uri.as_str();
-            if let Some(rest) = id_str.strip_prefix(uri_str) {
-                let trimmed = rest.trim_start_matches(':');
-                if let Some(pos) = trimmed.rfind(':') {
-                    &trimmed[..pos]
-                } else {
-                    trimmed
-                }
-            } else {
-                &record.name
-            }
-        };
-
-        let mut queue: std::collections::VecDeque<String> =
-            record.dependencies.iter().cloned().collect();
-        // Add deps from handler function-signature Depends() (not only dependencies=[] kwarg)
-        if let Some(sig_deps) = sig_deps_map.get(handler_func_name) {
-            queue.extend(sig_deps.iter().cloned());
-        }
-        // Add deps from plain-typed params whose type is a known dep type alias.
-        // e.g. `project: CurrentProject` where `CurrentProject = Annotated[T, Depends(fetch_project)]`
-        if let Some(plain_types) = all_plain_typed.get(handler_func_name) {
-            for type_name in plain_types {
-                if let Some(dep_fn) = all_dep_type_aliases.get(type_name) {
-                    queue.push_back(dep_fn.clone());
-                }
-            }
-        }
-
-        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while let Some(dep) = queue.pop_front() {
-            if !visited.insert(dep.clone()) {
-                continue;
-            }
-            if let Some(params) = linked.dep_params.get(&dep) {
-                bound.extend(params.iter().cloned());
-            }
-            // Follow nested deps: what does this dep function itself Depend on?
-            if let Some(nested) = sig_deps_map.get(&dep) {
-                queue.extend(nested.iter().cloned());
-            }
         }
 
         for path_param in &record.path_params {
@@ -860,7 +1038,7 @@ fn route_param_checks(
                 continue;
             }
             // route/param-missing-arg: path param not bound by handler or deps
-            let range = param_segment_range(record, &path_param.name);
+            let range = param_segment_range(record, &path_param.name, enc);
             diags.push(param_missing_arg_diag(&path_param.name, range));
         }
 
@@ -986,10 +1164,14 @@ pub fn unknown_response_model_diag(model_name: &str, range: Range) -> Diagnostic
 
 /// Compute the range of `{param_name}` inside the path string of a route's decorator.
 /// Falls back to the handler range when path_range is unavailable.
-pub fn param_segment_range(record: &crate::state::RouteRecord, param_name: &str) -> Range {
+pub fn param_segment_range(
+    record: &crate::state::RouteRecord,
+    param_name: &str,
+    enc: Encoding,
+) -> Range {
     let path_range = match record.path_range {
         Some(r) => r,
-        None => return record.handler.range,
+        None => return route_anchor(record),
     };
     let path = &record.decorator_path;
     let needle_exact = format!("{{{param_name}}}");
@@ -1009,16 +1191,18 @@ pub fn param_segment_range(record: &crate::state::RouteRecord, param_name: &str)
         return path_range;
     };
 
-    // Use UTF-16 code-unit counts for LSP column offsets
-    let utf16_before = path[..byte_pos].encode_utf16().count() as u32;
-    let utf16_token = path[byte_pos..token_end_byte].encode_utf16().count() as u32;
-    // Skip opening prefix+quote(s): `"` → 1, `r"` → 2, `"""` → 3, etc.
+    // Columns are counted in the negotiated position encoding, like `path_range` itself.
+    let width = |s: &str| match enc {
+        Encoding::Utf8 => s.len() as u32,
+        Encoding::Utf16 => s.encode_utf16().count() as u32,
+    };
+    // Skip opening prefix+quote(s): `"` → 1, `r"` → 2, `"""` → 3, etc. (ASCII in every encoding).
     let quote_width = record.path_quote_width.unwrap_or(1);
-    let col_start = path_range.start.character + quote_width + utf16_before;
-    let col_end = col_start + utf16_token;
+    let col_start = path_range.start.character + quote_width + width(&path[..byte_pos]);
+    let col_end = col_start + width(&path[byte_pos..token_end_byte]);
     Range {
-        start: tower_lsp_server::ls_types::Position::new(path_range.start.line, col_start),
-        end: tower_lsp_server::ls_types::Position::new(path_range.start.line, col_end),
+        start: Position::new(path_range.start.line, col_start),
+        end: Position::new(path_range.start.line, col_end),
     }
 }
 
@@ -1065,6 +1249,7 @@ pub fn param_missing_arg_diag(param_name: &str, range: Range) -> Diagnostic {
         code: Some(NumberOrString::String("route/param-missing-arg".to_owned())),
         source: Some("fastapi-lsp".to_owned()),
         message: format!("Unbound path parameter: {param_name}."),
+        data: Some(json!({ "code": "route/param-missing-arg", "param": param_name })),
         ..Default::default()
     }
 }
@@ -1078,25 +1263,38 @@ pub fn arg_missing_param_diag(handler_param: &str, path_param: &str, range: Rang
         message: format!(
             "Handler parameter not in path: {handler_param}. Did you mean {{{path_param}}}?"
         ),
+        data: Some(json!({
+            "code": "route/arg-missing-param",
+            "handler_param": handler_param,
+            "path_param": path_param,
+        })),
         ..Default::default()
     }
 }
 
-pub fn route_duplicate_diag(range: Range, pattern: &str, related_loc: Location) -> Diagnostic {
+pub fn route_duplicate_diag(
+    range: Range,
+    pattern: &str,
+    related_loc: Location,
+    related_message: &str,
+) -> Diagnostic {
     Diagnostic {
         range,
         severity: Some(DiagnosticSeverity::WARNING),
         code: Some(NumberOrString::String("route/duplicate".to_owned())),
         source: Some("fastapi-lsp".to_owned()),
         message: format!("Duplicate route: {pattern}."),
+        data: Some(json!({ "code": "route/duplicate", "other": location_json(&related_loc) })),
         related_information: Some(vec![DiagnosticRelatedInformation {
             location: related_loc,
-            message: "first registration here".to_owned(),
+            message: related_message.to_owned(),
         }]),
         ..Default::default()
     }
 }
 
+/// `route/shadowed` on the route that can never be reached: carries `UNNECESSARY` and the
+/// shadower's location in `data.shadowed_by`.
 pub fn route_shadowed_diag(
     range: Range,
     literal_path: &str,
@@ -1109,10 +1307,82 @@ pub fn route_shadowed_diag(
         code: Some(NumberOrString::String("route/shadowed".to_owned())),
         source: Some("fastapi-lsp".to_owned()),
         message: format!("Shadowed route: {literal_path}. Shadowed by {shadowing_path}."),
+        tags: Some(vec![DiagnosticTag::UNNECESSARY]),
+        data: Some(json!({
+            "code": "route/shadowed",
+            "shadowed_by": location_json(&related_loc),
+            "shadowing_path": shadowing_path,
+        })),
         related_information: Some(vec![DiagnosticRelatedInformation {
             location: related_loc,
             message: "shadowing route registered here".to_owned(),
         }]),
+        ..Default::default()
+    }
+}
+
+/// `route/shadowed` on the shadowing end: the route that makes later routes unreachable.
+pub fn route_shadows_diag(
+    range: Range,
+    shadowing_path: &str,
+    first_shadowed_path: &str,
+    more: usize,
+    related_loc: Location,
+) -> Diagnostic {
+    let tail = if more == 0 {
+        String::new()
+    } else {
+        format!(" (+{more} more)")
+    };
+    Diagnostic {
+        range,
+        severity: Some(DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String("route/shadowed".to_owned())),
+        source: Some("fastapi-lsp".to_owned()),
+        message: format!("Route {shadowing_path} shadows {first_shadowed_path}{tail}."),
+        data: Some(json!({
+            "code": "route/shadowed",
+            "shadows": location_json(&related_loc),
+            "shadowed_path": first_shadowed_path,
+        })),
+        related_information: Some(vec![DiagnosticRelatedInformation {
+            location: related_loc,
+            message: "shadowed route registered here".to_owned(),
+        }]),
+        ..Default::default()
+    }
+}
+
+/// `route/duplicate-operation-id`: the same `operation_id=` on two handlers of one app.
+pub fn duplicate_operation_id_diag(
+    operation_id: &str,
+    range: Range,
+    other_loc: Location,
+) -> Diagnostic {
+    Diagnostic {
+        range,
+        severity: Some(DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String(
+            "route/duplicate-operation-id".to_owned(),
+        )),
+        source: Some("fastapi-lsp".to_owned()),
+        message: format!("Duplicate operation_id: {operation_id}."),
+        related_information: Some(vec![DiagnosticRelatedInformation {
+            location: other_loc,
+            message: "same operation_id here".to_owned(),
+        }]),
+        ..Default::default()
+    }
+}
+
+/// `route/path-param-marker`: a path parameter declared as `Query()`/`Body()`/... on the handler.
+pub fn path_param_marker_diag(name: &str, kind: &str, range: Range) -> Diagnostic {
+    Diagnostic {
+        range,
+        severity: Some(DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String("route/path-param-marker".to_owned())),
+        source: Some("fastapi-lsp".to_owned()),
+        message: format!("Path parameter {name} cannot be declared with {kind}()."),
         ..Default::default()
     }
 }
@@ -1222,12 +1492,16 @@ pub fn unknown_token_url_diag(path: &str, range: Range) -> Diagnostic {
     }
 }
 
-pub fn test_unknown_path_diag(path: &str, range: Range) -> Diagnostic {
+pub fn test_unknown_path_diag(path: &str, suggestion: Option<&str>, range: Range) -> Diagnostic {
+    let message = match suggestion {
+        Some(s) => format!("no route matches `{path}`. Did you mean `{s}`?"),
+        None => format!("no route matches `{path}`"),
+    };
     Diagnostic {
         range,
         severity: Some(DiagnosticSeverity::WARNING),
         code: Some(NumberOrString::String("test/unknown-path".to_owned())),
-        message: format!("no route matches `{path}`"),
+        message,
         source: Some("fastapi-lsp".to_owned()),
         ..Default::default()
     }
@@ -1252,18 +1526,24 @@ pub fn missing_template_diag(path: &str, suggestion: Option<&str>, range: Range)
 /// Bare `# noqa` suppresses every finding on that line.
 /// `# noqa: di/cycle` suppresses only that code on that line.
 pub fn apply_noqa(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagnostic> {
-    if !source.contains("# noqa") {
+    // ASCII lowercasing keeps byte offsets and line breaks, so positions found in the
+    // lowered text index the original line.
+    let lowered = source.to_ascii_lowercase();
+    if !lowered.contains("# noqa") {
         return diags;
     }
     let lines: Vec<&str> = source.lines().collect();
+    let lowered_lines: Vec<&str> = lowered.lines().collect();
     diags
         .into_iter()
         .filter(|d| {
             let line_idx = d.range.start.line as usize;
-            let Some(line) = lines.get(line_idx) else {
+            let (Some(line), Some(lowered_line)) =
+                (lines.get(line_idx), lowered_lines.get(line_idx))
+            else {
                 return true;
             };
-            let Some(pos) = line.find("# noqa") else {
+            let Some(pos) = lowered_line.find("# noqa") else {
                 return true;
             };
             let after = line[pos + 6..].trim_start();
@@ -1275,8 +1555,10 @@ pub fn apply_noqa(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagnostic> {
                     Some(NumberOrString::String(s)) => s.as_str(),
                     _ => return true,
                 };
-                let codes: Vec<&str> = rest.split(',').map(str::trim).collect();
-                return !codes.contains(&code_str);
+                return !rest
+                    .split(',')
+                    .map(str::trim)
+                    .any(|c| c.eq_ignore_ascii_case(code_str));
             }
             true
         })
@@ -1291,6 +1573,15 @@ mod tests {
         ViewResponseFact, WorkspaceState,
     };
     use std::sync::Arc;
+
+    /// Fill the link-time aggregates from `file_facts`, as `relink` does.
+    fn with_param_caches(state: &WorkspaceState, mut linked: Linked) -> Linked {
+        let (sig, aliases, plain) = crate::linking::build_param_check_caches(state);
+        linked.sig_deps_map = sig;
+        linked.dep_type_aliases = aliases;
+        linked.plain_typed_params = plain;
+        linked
+    }
 
     #[test]
     fn allowlist_contains_common_vars() {
@@ -1466,7 +1757,7 @@ mod tests {
             start: Position::new(6, 10),
             end: Position::new(6, 30),
         };
-        let d = url_param_mismatch_diag("get_book", &["book_id"], &[], range);
+        let d = url_param_mismatch_diag("get_book", &["book_id"], &[], range, test_location());
         assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
         assert_eq!(
             d.code,
@@ -1484,13 +1775,13 @@ mod tests {
             start: Position::new(7, 4),
             end: Position::new(7, 24),
         };
-        let d = url_param_mismatch_diag("list_books", &[], &["author_id"], range);
+        let d = url_param_mismatch_diag("list_books", &[], &["author_id"], range, test_location());
         assert!(d.message.contains("extra"));
         assert!(d.message.contains("author_id"));
     }
 
     #[test]
-    fn url_unknown_name_suppressed_when_routes_unresolved() {
+    fn url_unknown_name_gated_on_unresolvable_mounts_not_unresolved_routes() {
         use crate::config::ResolvedConfig;
         use crate::state::{
             FileFacts, Linked, Location as StateLocation, Method, ResolvedPath, RouteId,
@@ -1501,6 +1792,10 @@ mod tests {
 
         let uri: Uri = "file:///app/main.py".parse().unwrap();
         let uri2: Uri = "file:///app/router.py".parse().unwrap();
+        let name_range = Range {
+            start: Position::new(3, 20),
+            end: Position::new(3, 30),
+        };
 
         let mut facts = FileFacts::new(uri.clone());
         facts.url_for_sites.push(UrlForSite {
@@ -1509,9 +1804,9 @@ mod tests {
             has_splat_kwargs: false,
             range: Range {
                 start: Position::new(3, 10),
-                end: Position::new(3, 22),
+                end: Position::new(3, 40),
             },
-            name_range: None,
+            name_range: Some(name_range),
         });
 
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
@@ -1519,48 +1814,50 @@ mod tests {
         ));
         state.file_facts.insert(uri.clone(), facts);
 
-        // Add an unresolved route to trigger the gate
-        let rid = RouteId("app.unknown:GET".to_owned());
-        let mut linked = Linked::default();
-        linked.route_index.insert(
-            rid,
-            vec![RouteRecord {
-                id: RouteId("app.unknown:GET".to_owned()),
-                ordinal: 0,
-                name: "unknown".to_owned(),
-                method: Method::Get,
-                resolved_path: ResolvedPath::Unresolved,
-                decorator_path: "/unknown".to_owned(),
-                chain: vec![],
-                handler: StateLocation {
-                    uri: uri2.clone(),
-                    range: Range::default(),
-                },
-                path_params: vec![],
-                response_model: None,
-                response_model_range: None,
-                return_annotation: None,
-                dependencies: vec![],
-                middleware: vec![],
-                path_range: None,
-                path_quote_width: None,
-                handler_params: vec![],
-                handler_param_ranges: vec![],
-                params_insert_pos: None,
-                handler_has_splat_args: false,
-                handler_params_known: false,
-            }],
-        );
-        state.linked.store(Arc::new(linked));
+        // One unresolved route elsewhere must not silence url/unknown-name.
+        let make_linked = |unresolvable_mounts: bool| {
+            let rid = RouteId("app.unknown:GET".to_owned());
+            let mut linked = Linked {
+                unresolvable_mounts,
+                ..Linked::default()
+            };
+            linked.route_index.insert(
+                rid.clone(),
+                vec![RouteRecord {
+                    id: rid,
+                    name: "unknown".to_owned(),
+                    method: Method::Get,
+                    resolved_path: ResolvedPath::Unresolved,
+                    decorator_path: "/unknown".to_owned(),
+                    handler: StateLocation {
+                        uri: uri2.clone(),
+                        range: Range::default(),
+                    },
+                    ..RouteRecord::test_default()
+                }],
+            );
+            Arc::new(linked)
+        };
+        let unknown = |state: &WorkspaceState| -> Vec<Diagnostic> {
+            compute(state, &uri, &[])
+                .into_iter()
+                .filter(|d| d.code == Some(NumberOrString::String("url/unknown-name".to_owned())))
+                .collect()
+        };
 
-        let diags = compute(&state, &uri, &[]);
-        let url_diags: Vec<_> = diags
-            .iter()
-            .filter(|d| d.code == Some(NumberOrString::String("url/unknown-name".to_owned())))
-            .collect();
+        state.linked.store(make_linked(false));
+        let fired = unknown(&state);
+        assert_eq!(
+            fired.len(),
+            1,
+            "unresolved route must not gate unknown-name"
+        );
+        assert_eq!(fired[0].range, name_range, "anchored on the name string");
+
+        state.linked.store(make_linked(true));
         assert!(
-            url_diags.is_empty(),
-            "url/unknown-name should be suppressed when routes are unresolved"
+            unknown(&state).is_empty(),
+            "url/unknown-name must be silent when a mount is unresolvable"
         );
     }
 
@@ -1625,9 +1922,10 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
                 handler_has_splat_args: false,
                 handler_params_known: false,
+                ..crate::state::RouteRecord::test_default()
             }],
         );
         state.linked.store(Arc::new(linked));
@@ -1645,31 +1943,80 @@ mod tests {
 
     // ── Cross-route check helpers ─────────────────────────────────────────────
 
+    fn test_location() -> Location {
+        Location {
+            uri: "file:///a.py".parse().unwrap(),
+            range: Range::default(),
+        }
+    }
+
     #[test]
-    fn normalize_path_replaces_param_names() {
-        assert_eq!(normalize_path("/books/{book_id}"), "/books/{}");
-        assert_eq!(normalize_path("/books/{id}"), "/books/{}");
-        assert_eq!(
-            normalize_path("/books/{book_id}/chapters/{chapter_id}"),
-            "/books/{}/chapters/{}"
-        );
-        assert_eq!(normalize_path("/books"), "/books");
+    fn same_pattern_ignores_param_names_but_not_converters() {
+        assert!(same_pattern("/books/{book_id}", "/books/{id}"));
+        assert!(same_pattern("/books/{id}", "/books/{id:str}"));
+        assert!(same_pattern(
+            "/books/{book_id}/chapters/{chapter_id}",
+            "/books/{a}/chapters/{b}"
+        ));
+        assert!(!same_pattern("/books/{id:int}", "/books/{id}"));
+        assert!(!same_pattern("/books", "/books/{id}"));
         // Trailing slashes are distinct patterns (REQ-DIAG-05) — must NOT be collapsed
-        assert_ne!(normalize_path("/books/"), normalize_path("/books"));
-        assert_eq!(normalize_path("/books/"), "/books/");
+        assert!(!same_pattern("/books/", "/books"));
     }
 
     #[test]
-    fn converter_accepts_str_matches_anything() {
-        assert!(converter_accepts("{id}", "featured"));
-        assert!(converter_accepts("{id:str}", "123"));
+    fn shadow_str_param_needs_non_empty_segment() {
+        assert!(route_shadows("/books/{id}", "/books/featured"));
+        // Starlette's `[^/]+` does not match the empty trailing segment.
+        assert!(!route_shadows("/templates/{uuid}", "/templates/"));
     }
 
     #[test]
-    fn converter_accepts_int_rejects_non_integer() {
-        assert!(converter_accepts("{id:int}", "42"));
-        assert!(!converter_accepts("{id:int}", "featured"));
-        assert!(!converter_accepts("{id:int}", "3.14"));
+    fn shadow_int_is_digits_only() {
+        assert!(route_shadows("/n/{v:int}", "/n/42"));
+        assert!(!route_shadows("/n/{v:int}", "/n/-1"));
+        assert!(!route_shadows("/n/{v:int}", "/n/3.14"));
+        assert!(!route_shadows("/books/{id:int}", "/books/featured"));
+    }
+
+    #[test]
+    fn shadow_float_and_uuid_follow_starlette_regex() {
+        assert!(route_shadows("/f/{v:float}", "/f/3.14"));
+        assert!(route_shadows("/f/{v:float}", "/f/3"));
+        assert!(!route_shadows("/f/{v:float}", "/f/inf"));
+        assert!(!route_shadows("/f/{v:float}", "/f/1e5"));
+        assert!(!route_shadows("/f/{v:float}", "/f/.5"));
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        assert!(route_shadows("/u/{v:uuid}", &format!("/u/{id}")));
+        assert!(!route_shadows("/u/{v:uuid}", "/u/not-a-uuid"));
+    }
+
+    #[test]
+    fn shadow_path_param_consumes_rest_of_path() {
+        assert!(route_shadows("/files/{p:path}", "/files/static/logo.png"));
+        assert!(route_shadows("/files/{p:path}", "/files/"));
+        assert!(!route_shadows("/files/{p:path}", "/files"));
+        assert!(!route_shadows("/files/{p:path}", "/other/x"));
+        // A `path` parameter is not accepted by a single-segment converter.
+        assert!(!route_shadows("/files/{p}", "/files/{q:path}"));
+    }
+
+    #[test]
+    fn shadow_allows_params_in_other_segments() {
+        assert!(route_shadows(
+            "/users/{id}/posts/{pid}",
+            "/users/me/posts/{pid}"
+        ));
+        assert!(!route_shadows(
+            "/users/{id}/posts/{pid:int}",
+            "/users/me/posts/{pid}"
+        ));
+        assert!(!route_shadows("/users/{id}", "/users/me/posts"));
+    }
+
+    #[test]
+    fn shadow_unknown_converter_never_shadows() {
+        assert!(!route_shadows("/x/{v:slug}", "/x/abc"));
     }
 
     #[test]
@@ -1697,7 +2044,7 @@ mod tests {
             uri,
             range: Range::default(),
         };
-        let d = route_duplicate_diag(range, "GET /books/{id}", other);
+        let d = route_duplicate_diag(range, "GET /books/{id}", other, "first registration here");
         assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
         assert_eq!(
             d.code,
@@ -1878,9 +2225,11 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            root_app: Some("file:///router.py#app".to_owned()),
+            ..crate::state::RouteRecord::test_default()
         };
         (rid, rec)
     }
@@ -1915,8 +2264,8 @@ mod tests {
             .collect();
         assert_eq!(
             dup_diags.len(),
-            1,
-            "route/duplicate should fire once; got {:?}",
+            2,
+            "route/duplicate must report both ends; got {:?}",
             dup_diags
         );
         assert!(
@@ -2007,9 +2356,10 @@ mod tests {
             path_quote_width: None,
             handler_params,
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args,
             handler_params_known,
+            ..crate::state::RouteRecord::test_default()
         };
         (id, record)
     }
@@ -2220,6 +2570,7 @@ mod tests {
         let mut facts = FileFacts::new(uri.clone());
         // dep_def with book_id param
         facts.dep_defs.push(crate::state::DepDef {
+            is_class: false,
             name: "verify_owner".to_owned(),
             node_id: crate::state::NodeId {
                 uri: uri.clone(),
@@ -2281,6 +2632,7 @@ mod tests {
         let mut facts = FileFacts::new(uri.clone());
         // dep_def: fetch_contract takes contract_id
         facts.dep_defs.push(crate::state::DepDef {
+            is_class: false,
             name: "fetch_contract".to_owned(),
             node_id: crate::state::NodeId {
                 uri: uri.clone(),
@@ -2331,9 +2683,10 @@ mod tests {
             path_quote_width: None,
             handler_params: vec!["dbsession".to_owned(), "contract".to_owned()],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..crate::state::RouteRecord::test_default()
         };
         let mut linked = Linked::default();
         linked.route_index.insert(id, vec![record]);
@@ -2341,7 +2694,9 @@ mod tests {
             "fetch_contract".to_owned(),
             vec!["dbsession".to_owned(), "contract_id".to_owned()],
         );
-        state.linked.store(Arc::new(linked));
+        state
+            .linked
+            .store(Arc::new(with_param_caches(&state, linked)));
 
         let diags = compute(&state, &uri, &[]);
         let param_diags: Vec<_> = diags
@@ -2425,9 +2780,10 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..crate::state::RouteRecord::test_default()
         };
         (id, record)
     }
@@ -2586,9 +2942,10 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..crate::state::RouteRecord::test_default()
         };
         (id, record)
     }
@@ -2727,9 +3084,10 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..crate::state::RouteRecord::test_default()
         };
         let mut linked = Linked::default();
         linked.route_index.insert(id, vec![record]);
@@ -2943,9 +3301,10 @@ mod tests {
             path_quote_width: Some(1), // single opening quote
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: false,
+            ..crate::state::RouteRecord::test_default()
         }
     }
 
@@ -2955,7 +3314,7 @@ mod tests {
         // path_start_col=10 (column of the opening quote), quote_width=1
         // path char col 10 + 1(quote) + 7("/items/") = 18 for "{id}"
         let record = make_route_for_range("/items/{id}", 10);
-        let r = param_segment_range(&record, "id");
+        let r = param_segment_range(&record, "id", Encoding::Utf16);
         assert_eq!(
             r.start.character,
             10 + 1 + 7,
@@ -2977,7 +3336,7 @@ mod tests {
         let path = "/café/{id}";
         let utf16_prefix = "/café/".encode_utf16().count() as u32; // should be 6
         let record = make_route_for_range(path, 5);
-        let r = param_segment_range(&record, "id");
+        let r = param_segment_range(&record, "id", Encoding::Utf16);
         let expected_start = 5 + 1 + utf16_prefix;
         assert_eq!(
             r.start.character, expected_start,
@@ -2997,7 +3356,7 @@ mod tests {
         let path = "/🚀/{id}";
         let utf16_prefix = "/🚀/".encode_utf16().count() as u32; // should be 4
         let record = make_route_for_range(path, 3);
-        let r = param_segment_range(&record, "id");
+        let r = param_segment_range(&record, "id", Encoding::Utf16);
         let expected_start = 3 + 1 + utf16_prefix;
         assert_eq!(
             r.start.character, expected_start,
@@ -3010,130 +3369,830 @@ mod tests {
         );
     }
 
-    // ── Issue 5: router-not-included per-router gate ─────────────────────────
+    #[test]
+    fn param_segment_range_utf8_counts_bytes() {
+        // "/café/{id}": é is 2 UTF-8 bytes, so the UTF-8 column is one past the UTF-16 one.
+        let record = make_route_for_range("/café/{id}", 5);
+        let utf8 = param_segment_range(&record, "id", Encoding::Utf8);
+        let utf16 = param_segment_range(&record, "id", Encoding::Utf16);
+        assert_eq!(utf8.start.character, 5 + 1 + "/café/".len() as u32);
+        assert_eq!(utf16.start.character, 5 + 1 + 6);
+        assert_eq!(utf8.end.character - utf8.start.character, 4);
+    }
 
-    fn make_router_not_included_state(
-        router_name: &str,
-        has_unresolved_route: bool,
-        unresolved_include_target: Option<&str>,
-    ) -> (std::sync::Arc<crate::state::WorkspaceState>, Uri) {
-        use crate::config::ResolvedConfig;
-        use crate::state::{
-            FileFacts, IncludeCall, Linked, Location as StateLocation, Method, PrefixValue,
-            ResolvedPath, RouteId, RouteRecord, RouterDecl,
-        };
-        use std::sync::Arc;
-        use tower_lsp_server::ls_types::Position;
+    // ── route/router-not-included: include graph binding ──────────────────────
 
-        let uri: Uri = "file:///myapp.py".parse().unwrap();
-        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
-            std::path::PathBuf::from("/tmp"),
-        ));
-
+    fn router_state(
+        name: &str,
+        tweak: impl FnOnce(&mut Linked, &Uri),
+    ) -> (std::sync::Arc<WorkspaceState>, Uri) {
+        let uri = file_uri("myapp.py");
         let mut facts = FileFacts::new(uri.clone());
-        facts.routers.push(RouterDecl {
-            name: router_name.to_owned(),
-            prefix: PrefixValue::Unresolved,
-            tags: vec![],
-            range: Range {
-                start: Position::new(1, 0),
-                end: Position::new(1, 10),
-            },
+        facts.routers.push(crate::state::RouterDecl {
+            name: name.to_owned(),
+            range: rng(1, 0, 10),
+            ..Default::default()
         });
-
-        // Optionally add an unresolved include pointing to something OTHER than our router
-        if let Some(target) = unresolved_include_target {
-            facts.includes.push(IncludeCall {
-                target: target.to_owned(),
-                prefix: PrefixValue::Unresolved,
-                app_name: "app".to_owned(),
-                dependencies: vec![],
-                range: Range::default(),
-            });
-        }
-
-        state.file_facts.insert(uri.clone(), facts);
-
-        let mut linked = Linked::default();
-        if has_unresolved_route {
-            let id = RouteId("unresolved:test".to_owned());
-            linked.route_index.insert(
-                id,
-                vec![RouteRecord {
-                    id: RouteId("unresolved:test".to_owned()),
-                    ordinal: 0,
-                    name: "some_view".to_owned(),
-                    method: Method::Get,
-                    resolved_path: ResolvedPath::Unresolved,
-                    decorator_path: "/test".to_owned(),
-                    chain: vec![],
-                    handler: StateLocation {
-                        uri: uri.clone(),
-                        range: Range::default(),
-                    },
-                    path_params: vec![],
-                    response_model: None,
-                    response_model_range: None,
-                    return_annotation: None,
-                    dependencies: vec![],
-                    middleware: vec![],
-                    path_range: None,
-                    path_quote_width: None,
-                    handler_params: vec![],
-                    handler_param_ranges: vec![],
-                    params_insert_pos: None,
-                    handler_has_splat_args: false,
-                    handler_params_known: true,
-                }],
-            );
-        }
-        state.linked.store(Arc::new(linked));
-
+        let state = state_for(vec![facts], vec![], |l| tweak(l, &uri));
         (state, uri)
     }
 
     #[test]
     fn router_not_included_fires_even_when_other_routes_unresolved() {
-        // never_router is not included anywhere; even though there's an unresolved route,
-        // the diagnostic should fire because no include targets match "never_router"
-        let (state, uri) = make_router_not_included_state("never_router", true, None);
+        let (state, uri) = router_state("never_router", |l, uri| {
+            let unresolved = RouteRecord {
+                resolved_path: ResolvedPath::Unresolved,
+                ..rec(uri, "view", 0, 5, Method::Get, "/x")
+            };
+            l.route_index
+                .insert(unresolved.id.clone(), vec![unresolved]);
+        });
         let diags = compute(&state, &uri, &[]);
-        let not_included: Vec<_> = diags
-            .iter()
-            .filter(|d| {
-                d.code
-                    == Some(NumberOrString::String(
-                        "route/router-not-included".to_owned(),
-                    ))
-            })
-            .collect();
+        assert_eq!(with_code(&diags, "route/router-not-included").len(), 1);
+    }
+
+    #[test]
+    fn router_not_included_suppressed_by_any_unresolved_include() {
+        let (state, uri) = router_state("never_router", |l, _| l.has_unresolved_include = true);
+        let diags = compute(&state, &uri, &[]);
+        assert!(with_code(&diags, "route/router-not-included").is_empty());
+    }
+
+    #[test]
+    fn router_not_included_uses_bound_includes_not_names() {
+        let (state, uri) = router_state("router", |l, uri| {
+            l.included_routers
+                .insert((uri.clone(), "router".to_owned()));
+        });
         assert!(
-            !not_included.is_empty(),
-            "router-not-included must fire for never_router even when other routes are unresolved; got {:?}",
-            not_included,
+            with_code(&compute(&state, &uri, &[]), "route/router-not-included").is_empty(),
+            "an include bound to this declaration silences it"
+        );
+
+        // A same-named router bound in a *different* file does not count.
+        let (state, uri) = router_state("router", |l, _| {
+            l.included_routers
+                .insert((file_uri("other.py"), "router".to_owned()));
+        });
+        assert_eq!(
+            with_code(&compute(&state, &uri, &[]), "route/router-not-included").len(),
+            1
+        );
+    }
+
+    // ── Helpers for route-graph aware checks ──────────────────────────────────
+
+    fn file_uri(name: &str) -> Uri {
+        format!("file:///{name}").parse().unwrap()
+    }
+
+    fn rng(line: u32, start: u32, end: u32) -> Range {
+        Range {
+            start: Position::new(line, start),
+            end: Position::new(line, end),
+        }
+    }
+
+    /// A resolved route record on `line` (decorator path literal) with its `def` on `line + 1`,
+    /// reachable from the single root app `file:///main.py#app`.
+    fn rec(
+        uri: &Uri,
+        handler: &str,
+        ordinal: u32,
+        line: u32,
+        method: Method,
+        path: &str,
+    ) -> RouteRecord {
+        RouteRecord {
+            id: RouteId(format!("{}:{handler}:{method}", uri.as_str())),
+            ordinal,
+            name: handler.to_owned(),
+            method,
+            resolved_path: ResolvedPath::Resolved(path.to_owned()),
+            decorator_path: path.to_owned(),
+            handler: StateLocation {
+                uri: uri.clone(),
+                range: Range {
+                    start: Position::new(line + 1, 0),
+                    end: Position::new(line + 3, 0),
+                },
+            },
+            path_range: Some(rng(line, 5, 5 + path.len() as u32 + 2)),
+            path_quote_width: Some(1),
+            handler_params_known: true,
+            root_app: Some("file:///main.py#app".to_owned()),
+            ..RouteRecord::test_default()
+        }
+    }
+
+    fn state_for(
+        facts: Vec<FileFacts>,
+        recs: Vec<RouteRecord>,
+        tweak: impl FnOnce(&mut Linked),
+    ) -> std::sync::Arc<WorkspaceState> {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/tmp"),
+        ));
+        for f in facts {
+            state.file_facts.insert(f.uri.clone(), f);
+        }
+        let mut linked = Linked::default();
+        for r in recs {
+            linked.route_index.entry(r.id.clone()).or_default().push(r);
+        }
+        tweak(&mut linked);
+        state.linked.store(Arc::new(linked));
+        state
+    }
+
+    fn with_code<'a>(diags: &'a [Diagnostic], code: &str) -> Vec<&'a Diagnostic> {
+        diags
+            .iter()
+            .filter(|d| d.code == Some(NumberOrString::String(code.to_owned())))
+            .collect()
+    }
+
+    // ── route/shadowed + route/duplicate (both ends, same app only) ───────────
+
+    #[test]
+    fn shadowed_reports_both_ends_on_path_literal() {
+        let uri = file_uri("r.py");
+        let a = rec(&uri, "get_user", 0, 3, Method::Get, "/users/{id}");
+        let b = rec(&uri, "get_me", 1, 8, Method::Get, "/users/me");
+        let (a_anchor, b_anchor) = (a.path_range.unwrap(), b.path_range.unwrap());
+        let state = state_for(vec![FileFacts::new(uri.clone())], vec![a, b], |_| {});
+        let diags = compute(&state, &uri, &[]);
+        let shadowed = with_code(&diags, "route/shadowed");
+        assert_eq!(shadowed.len(), 2, "{shadowed:?}");
+
+        let victim = shadowed
+            .iter()
+            .find(|d| d.message.starts_with("Shadowed route"))
+            .unwrap();
+        assert_eq!(victim.range, b_anchor);
+        assert_eq!(victim.tags, Some(vec![DiagnosticTag::UNNECESSARY]));
+        let data = victim.data.as_ref().unwrap();
+        assert_eq!(data["code"], "route/shadowed");
+        assert_eq!(
+            data["shadowed_by"]["range"],
+            serde_json::to_value(a_anchor).unwrap()
+        );
+
+        let shadower = shadowed
+            .iter()
+            .find(|d| d.message.starts_with("Route /users/{id} shadows"))
+            .unwrap();
+        assert_eq!(shadower.range, a_anchor);
+        assert!(shadower.tags.is_none());
+    }
+
+    #[test]
+    fn shadowed_handles_params_in_other_segments_and_path_converter() {
+        let uri = file_uri("r.py");
+        let recs = vec![
+            rec(&uri, "a", 0, 1, Method::Get, "/users/{id}/posts/{pid}"),
+            rec(&uri, "b", 1, 5, Method::Get, "/users/me/posts/{pid}"),
+            rec(&uri, "c", 2, 9, Method::Get, "/files/{p:path}"),
+            rec(&uri, "d", 3, 13, Method::Get, "/files/static/logo.png"),
+        ];
+        let state = state_for(vec![FileFacts::new(uri.clone())], recs, |_| {});
+        let diags = compute(&state, &uri, &[]);
+        let victims: Vec<_> = with_code(&diags, "route/shadowed")
+            .into_iter()
+            .filter(|d| d.message.starts_with("Shadowed route"))
+            .map(|d| d.message.clone())
+            .collect();
+        assert_eq!(victims.len(), 2, "{victims:?}");
+        assert!(victims.iter().any(|m| m.contains("/users/me/posts/{pid}")));
+        assert!(victims.iter().any(|m| m.contains("/files/static/logo.png")));
+    }
+
+    #[test]
+    fn shadowed_silent_when_converter_cannot_match() {
+        let uri = file_uri("r.py");
+        let recs = vec![
+            rec(&uri, "a", 0, 1, Method::Get, "/templates/{uuid}"),
+            rec(&uri, "b", 1, 5, Method::Get, "/templates/"),
+            rec(&uri, "c", 2, 9, Method::Get, "/n/{v:int}"),
+            rec(&uri, "d", 3, 13, Method::Get, "/n/-1"),
+        ];
+        let state = state_for(vec![FileFacts::new(uri.clone())], recs, |_| {});
+        let diags = compute(&state, &uri, &[]);
+        assert!(with_code(&diags, "route/shadowed").is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn duplicate_reports_both_ends_across_files_with_related_location() {
+        let (ua, ub) = (file_uri("a.py"), file_uri("b.py"));
+        let a = rec(&ua, "one", 0, 3, Method::Get, "/items/{id}");
+        let b = rec(&ub, "two", 1, 7, Method::Get, "/items/{item_id}");
+        let (a_anchor, b_anchor) = (a.path_range.unwrap(), b.path_range.unwrap());
+        let state = state_for(
+            vec![FileFacts::new(ua.clone()), FileFacts::new(ub.clone())],
+            vec![a, b],
+            |_| {},
+        );
+
+        let diags_a = compute(&state, &ua, &[]);
+        let dup_a = with_code(&diags_a, "route/duplicate");
+        assert_eq!(dup_a.len(), 1);
+        assert_eq!(dup_a[0].range, a_anchor);
+        let related = &dup_a[0].related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.uri, ub);
+        assert_eq!(related.location.range, b_anchor);
+        assert_eq!(related.message, "duplicate registration here");
+        assert_eq!(dup_a[0].data.as_ref().unwrap()["code"], "route/duplicate");
+
+        let diags_b = compute(&state, &ub, &[]);
+        let dup_b = with_code(&diags_b, "route/duplicate");
+        assert_eq!(dup_b.len(), 1);
+        assert_eq!(dup_b[0].range, b_anchor);
+        let related = &dup_b[0].related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.range, a_anchor);
+        assert_eq!(related.message, "first registration here");
+    }
+
+    #[test]
+    fn duplicate_and_shadow_skip_other_apps_methods_and_unknown_roots() {
+        let uri = file_uri("r.py");
+        let variants: Vec<(Method, Option<&str>)> = vec![
+            (Method::Post, Some("file:///main.py#app")),
+            (Method::Get, Some("file:///other.py#app")),
+            (Method::Get, None),
+        ];
+        // `/items/{id}` would shadow and `/items/x` would duplicate the target.
+        for (method, root) in variants {
+            for other_path in ["/items/{id}", "/items/x"] {
+                let mut other = rec(&uri, "other", 0, 1, method.clone(), other_path);
+                other.root_app = root.map(str::to_owned);
+                let target = rec(&uri, "target", 1, 5, Method::Get, "/items/x");
+                let state = state_for(
+                    vec![FileFacts::new(uri.clone())],
+                    vec![other, target],
+                    |_| {},
+                );
+                let diags = compute(&state, &uri, &[]);
+                assert!(with_code(&diags, "route/duplicate").is_empty(), "{diags:?}");
+                assert!(with_code(&diags, "route/shadowed").is_empty(), "{diags:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn route_anchor_falls_back_to_handler_first_line() {
+        let uri = file_uri("r.py");
+        let mut a = rec(&uri, "a", 0, 3, Method::Get, "/x");
+        a.path_range = None;
+        let b = rec(&uri, "b", 1, 8, Method::Get, "/x");
+        let handler_start = a.handler.range.start;
+        let state = state_for(vec![FileFacts::new(uri.clone())], vec![a, b], |_| {});
+        let diags = compute(&state, &uri, &[]);
+        let anchors: Vec<Range> = with_code(&diags, "route/duplicate")
+            .iter()
+            .map(|d| d.range)
+            .collect();
+        assert!(anchors.contains(&Range {
+            start: handler_start,
+            end: Position::new(handler_start.line + 1, 0),
+        }));
+    }
+
+    // ── route/duplicate-operation-id ──────────────────────────────────────────
+
+    #[test]
+    fn duplicate_operation_id_reports_both_ends() {
+        let (ua, ub) = (file_uri("a.py"), file_uri("b.py"));
+        let mut a = rec(&ua, "one", 0, 3, Method::Get, "/a");
+        a.operation_id = Some("dup".to_owned());
+        a.operation_id_range = Some(rng(3, 40, 43));
+        let mut b = rec(&ub, "two", 1, 7, Method::Post, "/b");
+        b.operation_id = Some("dup".to_owned());
+        b.operation_id_range = Some(rng(7, 41, 44));
+        let state = state_for(
+            vec![FileFacts::new(ua.clone()), FileFacts::new(ub.clone())],
+            vec![a, b],
+            |_| {},
+        );
+        let diags_a = compute(&state, &ua, &[]);
+        let d = with_code(&diags_a, "route/duplicate-operation-id");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].range, rng(3, 40, 43));
+        assert_eq!(
+            d[0].related_information.as_ref().unwrap()[0].location.range,
+            rng(7, 41, 44)
+        );
+        let diags_b = compute(&state, &ub, &[]);
+        let d = with_code(&diags_b, "route/duplicate-operation-id");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].range, rng(7, 41, 44));
+    }
+
+    #[test]
+    fn duplicate_operation_id_silent_for_same_handler_other_apps_and_none() {
+        let uri = file_uri("r.py");
+        // Same handler mounted twice: not a conflict between two handlers.
+        let mut a = rec(&uri, "one", 0, 3, Method::Get, "/a");
+        a.operation_id = Some("same".to_owned());
+        let mut a2 = a.clone();
+        a2.id = RouteId("second-mount".to_owned());
+        a2.resolved_path = ResolvedPath::Resolved("/v2/a".to_owned());
+        // Same id in another app, and records without an id.
+        let mut other_app = rec(&uri, "two", 1, 7, Method::Get, "/b");
+        other_app.operation_id = Some("same".to_owned());
+        other_app.root_app = Some("file:///other.py#app".to_owned());
+        let plain = rec(&uri, "three", 2, 11, Method::Get, "/c");
+        let state = state_for(
+            vec![FileFacts::new(uri.clone())],
+            vec![a, a2, other_app, plain],
+            |_| {},
+        );
+        let diags = compute(&state, &uri, &[]);
+        assert!(
+            with_code(&diags, "route/duplicate-operation-id").is_empty(),
+            "{diags:?}"
+        );
+    }
+
+    // ── route/path-param-marker ───────────────────────────────────────────────
+
+    #[test]
+    fn path_param_marker_fires_only_for_path_parameter_names() {
+        use crate::state::ParamMarker;
+        let uri = file_uri("r.py");
+        let mut r = rec(&uri, "get", 0, 3, Method::Get, "/items/{item_id}");
+        r.path_params = vec![PathParam {
+            name: "item_id".to_owned(),
+            converter: PathConverter::Str,
+        }];
+        r.handler_params = vec!["item_id".to_owned(), "q".to_owned()];
+        r.param_markers = vec![
+            ParamMarker {
+                name: "item_id".to_owned(),
+                kind: "Query".to_owned(),
+                range: rng(4, 20, 27),
+            },
+            ParamMarker {
+                name: "q".to_owned(),
+                kind: "Query".to_owned(),
+                range: rng(4, 40, 47),
+            },
+        ];
+        let state = state_for(vec![FileFacts::new(uri.clone())], vec![r], |_| {});
+        let diags = compute(&state, &uri, &[]);
+        let d = with_code(&diags, "route/path-param-marker");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].range, rng(4, 20, 27));
+        assert!(d[0].message.contains("item_id") && d[0].message.contains("Query"));
+    }
+
+    // ── route/prefix-* ────────────────────────────────────────────────────────
+
+    #[test]
+    fn prefix_diags_cover_leading_and_trailing_slash() {
+        let codes = |p: PrefixValue| -> Vec<String> {
+            let mut out = vec![];
+            prefix_diags(&p, Range::default(), &mut out);
+            out.into_iter()
+                .map(|d| match d.code {
+                    Some(NumberOrString::String(s)) => s,
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        let lit = |s: &str| PrefixValue::Literal(s.to_owned());
+        assert!(codes(lit("")).is_empty(), "empty prefix is allowed");
+        assert!(codes(lit("/api")).is_empty());
+        assert!(codes(PrefixValue::Unresolved).is_empty());
+        assert_eq!(codes(lit("api")), ["route/prefix-no-leading-slash"]);
+        assert_eq!(codes(lit("/api/")), ["route/prefix-trailing-slash"]);
+        assert_eq!(codes(lit("/")), ["route/prefix-trailing-slash"]);
+        assert_eq!(
+            codes(lit("api/")),
+            [
+                "route/prefix-no-leading-slash",
+                "route/prefix-trailing-slash"
+            ]
         );
     }
 
     #[test]
-    fn router_not_included_suppressed_when_target_matches_unresolved_include() {
-        // there's an unresolved include whose target IS "never_router" → suppress
-        let (state, uri) =
-            make_router_not_included_state("never_router", true, Some("never_router"));
+    fn prefix_checks_anchor_on_prefix_literal_and_skip_mounts() {
+        use crate::state::{IncludeCall, RouterDecl};
+        let uri = file_uri("app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.routers.push(RouterDecl {
+            name: "r".to_owned(),
+            prefix: PrefixValue::Literal("api".to_owned()),
+            prefix_range: Some(rng(1, 20, 23)),
+            range: rng(1, 0, 30),
+            ..Default::default()
+        });
+        f.includes.push(IncludeCall {
+            target: "r".to_owned(),
+            prefix: PrefixValue::Literal("/v1/".to_owned()),
+            prefix_range: Some(rng(4, 30, 35)),
+            app_name: "app".to_owned(),
+            range: rng(4, 0, 40),
+            ..Default::default()
+        });
+        f.includes.push(IncludeCall {
+            target: "sub".to_owned(),
+            prefix: PrefixValue::Literal("ext".to_owned()),
+            prefix_range: Some(rng(5, 0, 3)),
+            is_mount: true,
+            range: rng(5, 0, 20),
+            ..Default::default()
+        });
+        let state = state_for(vec![f], vec![], |l| {
+            l.included_routers.insert((uri.clone(), "r".to_owned()));
+        });
         let diags = compute(&state, &uri, &[]);
-        let not_included: Vec<_> = diags
-            .iter()
-            .filter(|d| {
-                d.code
-                    == Some(NumberOrString::String(
-                        "route/router-not-included".to_owned(),
-                    ))
-            })
-            .collect();
-        assert!(
-            not_included.is_empty(),
-            "router-not-included must be suppressed when an unresolved include targets this router; got {:?}",
-            not_included,
+        let lead = with_code(&diags, "route/prefix-no-leading-slash");
+        let trail = with_code(&diags, "route/prefix-trailing-slash");
+        assert_eq!(lead.len(), 1);
+        assert_eq!(lead[0].range, rng(1, 20, 23));
+        assert_eq!(trail.len(), 1);
+        assert_eq!(trail[0].range, rng(4, 30, 35));
+        assert_eq!(diags.len(), 2, "mount prefix is not checked: {diags:?}");
+    }
+
+    // ── route/include-before-routes ───────────────────────────────────────────
+
+    fn include_order_state(
+        include_line: u32,
+        route_line: u32,
+        include_scope: Option<&str>,
+        route_target: &str,
+    ) -> (std::sync::Arc<WorkspaceState>, Uri) {
+        use crate::state::{IncludeCall, RouteFact, RouterDecl};
+        let uri = file_uri("app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.routers.push(RouterDecl {
+            name: "router".to_owned(),
+            range: rng(0, 0, 10),
+            ..Default::default()
+        });
+        f.includes.push(IncludeCall {
+            target: "router".to_owned(),
+            app_name: "app".to_owned(),
+            scope: include_scope.map(str::to_owned),
+            range: rng(include_line, 0, 30),
+            ..Default::default()
+        });
+        f.routes.push(RouteFact {
+            object_name: route_target.to_owned(),
+            handler_range: Range {
+                start: Position::new(route_line, 0),
+                end: Position::new(route_line + 2, 0),
+            },
+            ..Default::default()
+        });
+        let state = state_for(vec![f], vec![], |l| {
+            l.included_routers
+                .insert((uri.clone(), "router".to_owned()));
+        });
+        (state, uri)
+    }
+
+    #[test]
+    fn include_before_routes_fires_when_route_registered_after_include() {
+        let (state, uri) = include_order_state(5, 8, None, "router");
+        let diags = compute(&state, &uri, &[]);
+        let d = with_code(&diags, "route/include-before-routes");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].range, rng(5, 0, 30));
+        assert_eq!(
+            d[0].related_information.as_ref().unwrap()[0]
+                .location
+                .range
+                .start
+                .line,
+            8
         );
+    }
+
+    #[test]
+    fn include_before_routes_silent_for_other_order_scope_or_router() {
+        for (inc, route, scope, target) in [
+            (8, 2, None, "router"),               // route added first (correct order)
+            (5, 8, Some("create_app"), "router"), // include inside a function
+            (5, 8, None, "other_router"),         // different router
+        ] {
+            let (state, uri) = include_order_state(inc, route, scope, target);
+            let diags = compute(&state, &uri, &[]);
+            assert!(
+                with_code(&diags, "route/include-before-routes").is_empty(),
+                "{inc} {route} {scope:?} {target}: {diags:?}"
+            );
+        }
+    }
+
+    // ── H6: prefix params are path params ─────────────────────────────────────
+
+    fn prefixed_item_route(uri: &Uri) -> RouteRecord {
+        RouteRecord {
+            resolved_path: ResolvedPath::Resolved("/orgs/{org_id}/items/{item_id}".to_owned()),
+            decorator_path: "/items/{item_id}".to_owned(),
+            path_params: vec![
+                PathParam {
+                    name: "org_id".to_owned(),
+                    converter: PathConverter::Str,
+                },
+                PathParam {
+                    name: "item_id".to_owned(),
+                    converter: PathConverter::Str,
+                },
+            ],
+            handler_params: vec!["item_id".to_owned()],
+            ..rec(uri, "get_item", 0, 3, Method::Get, "/items/{item_id}")
+        }
+    }
+
+    #[test]
+    fn param_missing_arg_uses_resolved_path_params() {
+        let uri = file_uri("r.py");
+        let r = prefixed_item_route(&uri);
+        let anchor = r.path_range.unwrap();
+        let state = state_for(vec![FileFacts::new(uri.clone())], vec![r], |_| {});
+        let diags = compute(&state, &uri, &[]);
+        let d = with_code(&diags, "route/param-missing-arg");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].message.contains("org_id"));
+        assert_eq!(
+            d[0].range, anchor,
+            "prefix param is not in the decorator literal"
+        );
+        assert_eq!(d[0].data.as_ref().unwrap()["param"], "org_id");
+    }
+
+    #[test]
+    fn url_param_mismatch_counts_prefix_params_and_links_route() {
+        use crate::state::UrlForSite;
+        let uri = file_uri("r.py");
+        let r = prefixed_item_route(&uri);
+        let route_anchor_range = r.path_range.unwrap();
+        let rid = r.id.clone();
+        let site = |kwargs: &[&str]| UrlForSite {
+            name: "get_item".to_owned(),
+            kwarg_names: kwargs.iter().map(|k| (*k).to_owned()).collect(),
+            has_splat_kwargs: false,
+            range: rng(20, 0, 40),
+            name_range: Some(rng(20, 14, 22)),
+        };
+        let caller = file_uri("caller.py");
+        let mut f = FileFacts::new(caller.clone());
+        f.url_for_sites.push(site(&["org_id", "item_id"]));
+        let state = state_for(vec![f, FileFacts::new(uri.clone())], vec![r.clone()], |l| {
+            l.route_names
+                .insert("get_item".to_owned(), vec![rid.clone()]);
+        });
+        assert!(
+            with_code(&compute(&state, &caller, &[]), "url/param-mismatch").is_empty(),
+            "org_id comes from the router prefix"
+        );
+
+        let mut f = FileFacts::new(caller.clone());
+        f.url_for_sites.push(site(&["item_id"]));
+        let state = state_for(vec![f, FileFacts::new(uri.clone())], vec![r], |l| {
+            l.route_names
+                .insert("get_item".to_owned(), vec![rid.clone()]);
+        });
+        let diags = compute(&state, &caller, &[]);
+        let d = with_code(&diags, "url/param-mismatch");
+        assert_eq!(d.len(), 1);
+        assert!(d[0].message.contains("missing: org_id"));
+        assert_eq!(d[0].range, rng(20, 14, 22), "anchored on the name string");
+        let related = &d[0].related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.uri, uri);
+        assert_eq!(related.location.range, route_anchor_range);
+    }
+
+    // ── env gating (H15) ──────────────────────────────────────────────────────
+
+    fn env_site(key: &str) -> crate::state::EnvLookupSite {
+        crate::state::EnvLookupSite {
+            key: key.to_owned(),
+            has_default: false,
+            loader: crate::state::EnvLoader::OsEnviron,
+            range: rng(1, 0, 20),
+            key_range: rng(1, 10, 18),
+            replace_range: rng(1, 11, 17),
+        }
+    }
+
+    fn settings_class(keys: &[&str]) -> crate::state::SettingsClassDecl {
+        crate::state::SettingsClassDecl {
+            class_name: "Settings".to_owned(),
+            superclass_names: vec!["BaseSettings".to_owned()],
+            env_prefix: None,
+            env_file: None,
+            fields: keys
+                .iter()
+                .map(|k| crate::state::SettingsField {
+                    field_name: k.to_lowercase(),
+                    env_key: Some((*k).to_owned()),
+                    has_default: false,
+                    range: rng(3, 4, 20),
+                })
+                .collect(),
+            range: rng(2, 0, 30),
+        }
+    }
+
+    #[test]
+    fn env_checks_silent_without_any_env_source() {
+        let uri = file_uri("app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.env_lookups.push(env_site("SENTRY_DSN"));
+        f.settings_classes
+            .push(settings_class(&["APP_DATABASE_URL"]));
+        let state = state_for(vec![f], vec![], |_| {});
+        let diags = compute(&state, &uri, &[]);
+        assert!(
+            with_code(&diags, "env/undefined-key").is_empty(),
+            "{diags:?}"
+        );
+        assert!(
+            with_code(&diags, "settings/env-key-missing").is_empty(),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn env_checks_compare_keys_case_insensitively() {
+        let uri = file_uri("app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.env_lookups.push(env_site("SENTRY_DSN"));
+        f.env_lookups.push(env_site("OTHER_KEY"));
+        f.settings_classes
+            .push(settings_class(&["APP_DATABASE_URL", "APP_MISSING"]));
+        let state = state_for(vec![f], vec![], |l| {
+            l.env_index.insert(
+                "sentry_dsn".to_owned(),
+                crate::state::EnvEntry {
+                    value: "x".to_owned(),
+                    locations: vec![],
+                    from_process_env: false,
+                },
+            );
+            l.env_file_keys.insert("app_database_url".to_owned());
+        });
+        state.env_file_entries.insert(
+            file_uri(".env"),
+            vec![crate::parsing::dotenv::DotenvEntry {
+                key: "app_database_url".to_owned(),
+                value: "x".to_owned(),
+                line: 0,
+            }],
+        );
+        let diags = compute(&state, &uri, &[]);
+        let undefined = with_code(&diags, "env/undefined-key");
+        assert_eq!(undefined.len(), 1, "{undefined:?}");
+        assert!(undefined[0].message.contains("OTHER_KEY"));
+        assert_eq!(
+            undefined[0].data.as_ref().unwrap()["code"],
+            "env/undefined-key"
+        );
+        let missing = with_code(&diags, "settings/env-key-missing");
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].message.contains("APP_MISSING"));
+    }
+
+    // ── di/override-unused (H17) ──────────────────────────────────────────────
+
+    #[test]
+    fn override_unused_resolves_dotted_keys_and_aliases() {
+        use crate::state::OverrideSite;
+        let uri = file_uri("tests.py");
+        let mut f = FileFacts::new(uri.clone());
+        for (i, name) in ["deps.get_db", "db", "deps.gone"].into_iter().enumerate() {
+            f.override_sites.push(OverrideSite {
+                name: name.to_owned(),
+                range: rng(i as u32, 0, 10),
+            });
+        }
+        f.import_alias_originals
+            .insert("db".to_owned(), "get_db".to_owned());
+        let state = state_for(vec![f], vec![], |l| {
+            l.dep_params.insert("get_db".to_owned(), vec![]);
+        });
+        let diags = compute(&state, &uri, &[]);
+        let unused = with_code(&diags, "di/override-unused");
+        assert_eq!(unused.len(), 1, "{unused:?}");
+        assert!(unused[0].message.contains("deps.gone"));
+    }
+
+    // ── oauth2 / test-path gating ─────────────────────────────────────────────
+
+    fn oauth_diag_count(tweak: impl FnOnce(&mut Linked, &Uri)) -> usize {
+        let uri = file_uri("app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.security_scheme_sites
+            .push(crate::state::SecuritySchemeSite {
+                path: "/token".to_owned(),
+                range: rng(1, 0, 10),
+                replace_range: rng(1, 1, 9),
+            });
+        let state = state_for(vec![f], vec![], |l| tweak(l, &uri));
+        with_code(&compute(&state, &uri, &[]), "oauth2/unknown-token-url").len()
+    }
+
+    #[test]
+    fn oauth2_unknown_token_url_gated_on_includes_and_mounts_only() {
+        assert_eq!(oauth_diag_count(|_, _| {}), 1);
+        // A single unresolved route no longer silences it.
+        assert_eq!(
+            oauth_diag_count(|l, uri| {
+                let r = RouteRecord {
+                    resolved_path: ResolvedPath::Unresolved,
+                    ..rec(uri, "v", 0, 5, Method::Get, "/x")
+                };
+                l.route_index.insert(r.id.clone(), vec![r]);
+            }),
+            1
+        );
+        assert_eq!(oauth_diag_count(|l, _| l.has_unresolved_include = true), 0);
+        assert_eq!(oauth_diag_count(|l, _| l.unresolvable_mounts = true), 0);
+        // A matching route silences it.
+        assert_eq!(
+            oauth_diag_count(|l, uri| {
+                let r = rec(uri, "token", 0, 5, Method::Post, "/token");
+                l.route_index.insert(r.id.clone(), vec![r]);
+            }),
+            0
+        );
+    }
+
+    fn client_call(path: &str) -> crate::state::ClientCall {
+        crate::state::ClientCall {
+            fixture_name: "client".to_owned(),
+            method: Method::Get,
+            path: path.to_owned(),
+            is_prefix: false,
+            path_depth: None,
+            fstring_segments: None,
+            range: rng(6, 4, 40),
+            path_range: rng(6, 20, 20 + path.len() as u32),
+        }
+    }
+
+    fn test_path_diags(path: &str, tweak: impl FnOnce(&mut Linked, &Uri)) -> Vec<Diagnostic> {
+        let uri = file_uri("test_app.py");
+        let mut f = FileFacts::new(uri.clone());
+        f.client_calls.push(client_call(path));
+        let route_uri = file_uri("app.py");
+        let items = rec(&route_uri, "get_item", 0, 3, Method::Get, "/items/{id}");
+        let state = state_for(vec![f], vec![items], |l| tweak(l, &uri));
+        if let Ok(mut cfg) = state.config.try_write() {
+            cfg.features.test_unknown_paths = true;
+        }
+        compute(&state, &uri, &[])
+    }
+
+    #[test]
+    fn test_unknown_path_anchors_on_path_literal_with_suggestion() {
+        let diags = test_path_diags("/itms/5", |_, _| {});
+        let d = with_code(&diags, "test/unknown-path");
+        assert_eq!(d.len(), 1, "{diags:?}");
+        assert_eq!(d[0].range, rng(6, 20, 27));
+        assert!(
+            d[0].message.contains("Did you mean `/items/{id}`"),
+            "{}",
+            d[0].message
+        );
+
+        let diags = test_path_diags("/completely/else", |_, _| {});
+        let d = with_code(&diags, "test/unknown-path");
+        assert_eq!(d.len(), 1);
+        assert!(!d[0].message.contains("Did you mean"));
+    }
+
+    #[test]
+    fn test_unknown_path_skips_ambiguous_calls_and_opaque_includes() {
+        let diags = test_path_diags("/itms/5", |l, uri| {
+            l.ambiguous_client_calls
+                .insert((uri.clone(), rng(6, 4, 40)));
+        });
+        assert!(with_code(&diags, "test/unknown-path").is_empty());
+        let diags = test_path_diags("/itms/5", |l, _| l.has_unresolved_include = true);
+        assert!(with_code(&diags, "test/unknown-path").is_empty());
+        let diags = test_path_diags("/itms/5", |l, _| l.unresolvable_mounts = true);
+        assert!(with_code(&diags, "test/unknown-path").is_empty());
+    }
+
+    #[test]
+    fn apply_noqa_is_case_insensitive() {
+        let source = "a  # NOQA\nb  # NoQA: ROUTE/DUPLICATE\nc  # NOQA: di/cycle";
+        let kept = apply_noqa(
+            vec![
+                make_diag_on_line(0, "route/duplicate"),
+                make_diag_on_line(1, "route/duplicate"),
+                make_diag_on_line(2, "route/duplicate"),
+            ],
+            source,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].range.start.line, 2);
     }
 
     // ── Issue 1: route/duplicate-name gated on url_for usage ─────────────────
@@ -3186,9 +4245,10 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
                 handler_has_splat_args: false,
                 handler_params_known: true,
+                ..crate::state::RouteRecord::test_default()
             };
             (id, rec)
         };
@@ -3304,9 +4364,10 @@ mod tests {
             path_quote_width: None,
             handler_params,
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..crate::state::RouteRecord::test_default()
         };
 
         let mut linked = Linked::default();
@@ -3354,7 +4415,9 @@ mod tests {
             }
         }
         state.file_facts.insert(uri.clone(), facts);
-        state.linked.store(Arc::new(linked));
+        state
+            .linked
+            .store(Arc::new(with_param_caches(&state, linked)));
 
         (state, uri)
     }
@@ -3455,7 +4518,9 @@ mod tests {
         linked
             .dep_params
             .insert("fetch_project".to_owned(), vec!["id".to_owned()]);
-        state.linked.store(Arc::new(linked));
+        state
+            .linked
+            .store(Arc::new(with_param_caches(&state, linked)));
 
         let diags = compute(&state, &uri, &[]);
         let missing: Vec<_> = diags
@@ -3480,7 +4545,10 @@ mod tests {
             start: Position::new(5, 10),
             end: Position::new(5, 30),
         };
-        let d = test_unknown_path_diag("/api/missing", range);
+        let d = test_unknown_path_diag("/api/missing", None, range);
+        assert!(!d.message.contains("Did you mean"));
+        let d = test_unknown_path_diag("/api/missing", Some("/api/messing"), range);
+        assert!(d.message.contains("Did you mean `/api/messing`"));
         assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
         assert_eq!(
             d.code,

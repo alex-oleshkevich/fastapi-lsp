@@ -56,6 +56,8 @@ pub struct FileFacts {
     pub plain_typed_params: Vec<PlainTypedParam>,
     /// OAuth2 security scheme sites — `OAuth2PasswordBearer(tokenUrl=...)` etc.
     pub security_scheme_sites: Vec<SecuritySchemeSite>,
+    /// Classes with bases that are not direct model subclasses; candidates for transitive models.
+    pub derived_classes: Vec<DerivedClassFact>,
 }
 
 impl FileFacts {
@@ -88,6 +90,7 @@ impl FileFacts {
             dep_type_alias_ranges: std::collections::HashMap::new(),
             plain_typed_params: vec![],
             security_scheme_sites: vec![],
+            derived_classes: vec![],
         }
     }
 }
@@ -138,36 +141,74 @@ pub struct AnnotatedParam {
     pub has_extra_args: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AppDecl {
     pub name: String,
+    pub dependencies: Vec<String>,
+    pub tags: Vec<String>,
+    pub scope: Option<String>,
     pub range: Range,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RouterDecl {
     pub name: String,
     pub prefix: PrefixValue,
+    /// Range of the `prefix=` string literal content (excluding quotes), if literal.
+    pub prefix_range: Option<Range>,
     pub tags: Vec<String>,
+    /// Names from `dependencies=[Depends(x), ...]` on the router constructor.
+    pub dependencies: Vec<String>,
+    /// Enclosing function name when declared inside a function; `None` at module level.
+    pub scope: Option<String>,
     pub range: Range,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IncludeCall {
     pub target: String,
     pub prefix: PrefixValue,
+    pub prefix_range: Option<Range>,
     pub app_name: String,
     pub dependencies: Vec<String>,
+    pub tags: Vec<String>,
+    /// True for `app.mount(path, target)` (Starlette mount) rather than `include_router`.
+    pub is_mount: bool,
+    /// `name=` of a named mount; route names under it are qualified `"{mount_name}:{route}"`.
+    pub mount_name: Option<String>,
+    /// Enclosing function name when the call is inside a function; `None` at module level.
+    pub scope: Option<String>,
     pub range: Range,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum PrefixValue {
     Literal(String),
+    #[default]
     Unresolved,
 }
 
-#[derive(Debug, Clone)]
+/// Edit that inserts a new handler parameter named by the caller: insert
+/// `before + "<name>: <type>" + after` at `position` (in the negotiated encoding).
+/// The extractor picks the position so the result is valid Python: before the first defaulted
+/// parameter (or `*`), without producing `,,` when a trailing comma exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParamInsert {
+    pub position: Position,
+    pub before: String,
+    pub after: String,
+}
+
+/// A handler param whose default is a non-path marker, e.g. `q: int = Query(...)`.
+#[derive(Debug, Clone, Default)]
+pub struct ParamMarker {
+    pub name: String,
+    /// `"Query"`, `"Body"`, `"Header"`, `"Cookie"`, `"Form"`, `"File"`.
+    pub kind: String,
+    pub range: Range,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RouteFact {
     pub handler_name: String,
     pub handler_range: Range,
@@ -192,9 +233,17 @@ pub struct RouteFact {
     /// Per-param source ranges, aligned with `handler_params` (same indices).
     /// Used by the `route/arg-missing-param` rename quick fix.
     pub handler_param_ranges: Vec<Range>,
-    /// Position just before the closing `)` of the parameter list.
-    /// Used by the `route/param-missing-arg` add-parameter quick fix.
-    pub params_insert_pos: Option<tower_lsp_server::ls_types::Position>,
+    /// Edit to insert a new handler parameter (see [`ParamInsert`]); `None` when unknown.
+    pub param_insert: Option<ParamInsert>,
+    /// Full span of the decorated definition: first decorator line start .. end of body.
+    pub block_range: Range,
+    pub operation_id: Option<String>,
+    pub operation_id_range: Option<Range>,
+    pub tags: Vec<String>,
+    /// Handler params whose default is `Query()/Body()/Header()/Cookie()/...`.
+    pub param_markers: Vec<ParamMarker>,
+    /// Enclosing function name when declared inside a function; `None` at module level.
+    pub scope: Option<String>,
     pub handler_has_splat_args: bool,
     pub handler_params_known: bool,
 }
@@ -205,8 +254,9 @@ pub struct ViewResponseFact {
     pub non_none_return_ranges: Vec<Range>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum Method {
+    #[default]
     Get,
     Post,
     Put,
@@ -238,6 +288,8 @@ impl std::fmt::Display for Method {
 
 #[derive(Debug, Clone)]
 pub struct DepDef {
+    /// True when the dependency is a class (parameters = `__init__` params).
+    pub is_class: bool,
     pub name: String,
     pub node_id: NodeId,
     pub has_yield: bool,
@@ -290,6 +342,16 @@ pub struct ModelFact {
     pub is_settings: bool,
 }
 
+/// A top-level class with bases that does not directly inherit a known model base.
+/// The linker decides whether it is a model by following its bases transitively.
+#[derive(Debug, Clone)]
+pub struct DerivedClassFact {
+    pub name: String,
+    pub range: Range,
+    /// Simple base names as written (`pkg.Base` → `Base`, `Base[T]` → `Base`); aliases unresolved.
+    pub bases: Vec<String>,
+}
+
 /// A segment in a parsed f-string path. Used for precise best-effort matching (REQ-TLINK-03).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FStringSegment {
@@ -322,6 +384,9 @@ pub struct ClientCall {
 
 #[derive(Debug, Clone)]
 pub struct MiddlewareCall {
+    /// True for entries of the `FastAPI(middleware=[...])` / `Starlette(middleware=[...])`
+    /// constructor list (kept in list order); false for `add_middleware`/decorator (prepended).
+    pub from_constructor: bool,
     pub app_name: String,
     pub source: MwSource,
     pub range: Range,
@@ -433,7 +498,7 @@ pub struct SettingsClassDecl {
 
 // ── Pass-2 Linked snapshot ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RouteId(pub String);
 
 impl RouteId {
@@ -454,9 +519,10 @@ pub struct Location {
     pub range: Range,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum ResolvedPath {
     Resolved(String),
+    #[default]
     Unresolved,
 }
 
@@ -475,6 +541,8 @@ pub enum PathConverter {
     Path,
 }
 
+/// One hop of a route's include chain. `prefix` is everything that hop adds to the path
+/// (include/mount prefix plus the router's own prefix; empty for the root app).
 #[derive(Debug, Clone)]
 pub struct ChainLink {
     pub prefix: String,
@@ -489,6 +557,9 @@ pub struct RouteRecord {
     pub method: Method,
     pub resolved_path: ResolvedPath,
     pub decorator_path: String,
+    /// Include chain, outermost first (root app, …, the route's router). For an unresolved
+    /// route only the hops whose prefix is known (a suffix of the chain, REQ-ROUTE-05):
+    /// `join(chain prefixes) + decorator_path` is the known part of the path.
     pub chain: Vec<ChainLink>,
     pub handler: Location,
     pub path_params: Vec<PathParam>,
@@ -504,11 +575,61 @@ pub struct RouteRecord {
     pub handler_params: Vec<String>,
     /// Per-param source ranges, aligned with `handler_params`.
     pub handler_param_ranges: Vec<Range>,
-    /// Position just before the closing `)` of the parameter list.
-    pub params_insert_pos: Option<tower_lsp_server::ls_types::Position>,
+    /// Edit to insert a new handler parameter (see [`ParamInsert`]); `None` when unknown.
+    pub param_insert: Option<ParamInsert>,
+    /// Full span of the decorated definition: first decorator line start .. end of body.
+    pub block_range: Range,
+    pub operation_id: Option<String>,
+    pub operation_id_range: Option<Range>,
+    pub tags: Vec<String>,
+    /// Handler params whose default is `Query()/Body()/Header()/Cookie()/...`.
+    pub param_markers: Vec<ParamMarker>,
+    /// Key `"{uri}#{app_name}"` of the root app this route is reachable from; `None` when no
+    /// app reaches it (orphan router). Duplicate/shadow checks compare only same-root records.
+    pub root_app: Option<String>,
     pub handler_has_splat_args: bool,
     /// True for decorator routes (params extracted from source); false for table-style routes.
     pub handler_params_known: bool,
+}
+
+#[cfg(test)]
+impl RouteRecord {
+    /// Test-only baseline: use `RouteRecord { field: .., ..RouteRecord::test_default() }`.
+    pub fn test_default() -> Self {
+        let uri: Uri = "file:///test.py".parse().expect("static test uri");
+        Self {
+            id: RouteId::default(),
+            ordinal: 0,
+            name: String::new(),
+            method: Method::Get,
+            resolved_path: ResolvedPath::Unresolved,
+            decorator_path: String::new(),
+            chain: vec![],
+            handler: Location {
+                uri,
+                range: Range::default(),
+            },
+            path_params: vec![],
+            response_model: None,
+            response_model_range: None,
+            return_annotation: None,
+            dependencies: vec![],
+            middleware: vec![],
+            path_range: None,
+            path_quote_width: None,
+            handler_params: vec![],
+            handler_param_ranges: vec![],
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
+            handler_has_splat_args: false,
+            handler_params_known: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -577,11 +698,31 @@ pub struct Linked {
     pub test_refs: HashMap<RouteId, Vec<ClientCallSite>>,
     /// Inverted index: call-site location → matched RouteIds (REQ-NAV-01 O(1) goto).
     pub call_site_index: HashMap<(Uri, Range), Vec<RouteId>>,
+    /// Client calls `(file, ClientCall.range)` whose path is too dynamic to match a route
+    /// (f-string with a dynamic first segment, empty dynamic prefix, several candidate
+    /// routes). `test_unknown_paths` must stay silent for them (REQ-TLINK-03).
+    pub ambiguous_client_calls: std::collections::HashSet<(Uri, Range)>,
     /// Dependency function names that are "proven" (have a yield or are bare refs).
     /// Precomputed at link time to avoid scanning all file_facts on every diagnostic request.
     pub proven_dep_names: std::collections::HashSet<String>,
     /// dep_name → param_names, precomputed for route/param-missing-arg checks.
     pub dep_params: HashMap<String, Vec<String>>,
+    /// containing_func → dep fn names from handler-signature `Depends(...)` (nested-dep BFS).
+    pub sig_deps_map: HashMap<String, Vec<String>>,
+    /// Workspace-wide `X = Annotated[T, Depends(fn)]` aliases: alias → dep fn name.
+    pub dep_type_aliases: HashMap<String, String>,
+    /// containing_func → plain identifier param types (resolved through `dep_type_aliases`).
+    pub plain_typed_params: HashMap<String, Vec<String>>,
+    /// `(declaring file, router variable name)` pairs bound by at least one include
+    /// (`include_router`, `mount`, `routes=[...]`). Used by `route/router-not-included`.
+    pub included_routers: std::collections::HashSet<(Uri, String)>,
+    /// True when at least one include target could not be resolved to a workspace router/app
+    /// (dynamic expression, loop variable, attribute chain with no known binding).
+    /// Suppresses `route/router-not-included` workspace-wide (REQ-DIAG-08).
+    pub has_unresolved_include: bool,
+    /// True when at least one `mount(...)` target is not a workspace-defined app/router
+    /// (library app, imported ASGI app). Gates `url/unknown-name` (REQ-DIAG-06).
+    pub unresolvable_mounts: bool,
 }
 
 // ── WorkspaceState ────────────────────────────────────────────────────────────
@@ -613,6 +754,8 @@ pub struct WorkspaceState {
     pub encoding: std::sync::atomic::AtomicU8,
     pub show_document_supported: std::sync::atomic::AtomicBool,
     pub code_lens_refresh_supported: std::sync::atomic::AtomicBool,
+    /// Client advertised `completionItem.snippetSupport`.
+    pub snippet_support: std::sync::atomic::AtomicBool,
     pub file_watch_dynamic_registration: std::sync::atomic::AtomicBool,
     pub work_done_progress_supported: std::sync::atomic::AtomicBool,
     pub can_create_files: std::sync::atomic::AtomicBool,
@@ -638,6 +781,7 @@ impl WorkspaceState {
             encoding: std::sync::atomic::AtomicU8::new(1), // 0=utf8, 1=utf16
             show_document_supported: std::sync::atomic::AtomicBool::new(false),
             code_lens_refresh_supported: std::sync::atomic::AtomicBool::new(false),
+            snippet_support: std::sync::atomic::AtomicBool::new(false),
             file_watch_dynamic_registration: std::sync::atomic::AtomicBool::new(false),
             work_done_progress_supported: std::sync::atomic::AtomicBool::new(false),
             can_create_files: std::sync::atomic::AtomicBool::new(false),

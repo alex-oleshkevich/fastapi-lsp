@@ -1,5 +1,7 @@
 # Merge into ~/.config/helix/languages.toml
-# Order in language-servers matters: pyright first keeps its hover/goto primary.
+# Order in language-servers matters: pyright first keeps its hover/goto primary,
+# which means fastapi-lsp's hover and goto are not used for python files.
+# Helix has no codeLens or documentLink UI, so those features are not visible here.
 
 [language-server.fastapi-lsp]
 command = "fastapi-lsp"
@@ -8,3 +10,11 @@ args = ["lsp"]
 [[language]]
 name = "python"
 language-servers = ["pyright", "fastapi-lsp"]
+
+[[language]]
+name = "html"
+language-servers = ["vscode-html-language-server", "fastapi-lsp"]
+
+[[language]]
+name = "jinja"
+language-servers = ["fastapi-lsp"]

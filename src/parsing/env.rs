@@ -2,7 +2,7 @@
 /// Covers REQ-ENV-02, REQ-ENV-03, REQ-ENV-08.
 use tree_sitter::{Node, Tree};
 
-use tower_lsp_server::ls_types::{Position, Range};
+use tower_lsp_server::ls_types::Range;
 
 use super::unquote;
 use crate::state::{
@@ -165,7 +165,7 @@ fn extract_subscript_site(
         loader,
         range: range_from_node(node, src, enc),
         key_range: range_from_node(key_node, src, enc),
-        replace_range: key_replace_range(src, key_node),
+        replace_range: key_replace_range(src, key_node, enc),
     });
 }
 
@@ -224,7 +224,7 @@ fn extract_call_site(
                 loader: EnvLoader::OsEnviron,
                 range: range_from_node(node, src, enc),
                 key_range: range_from_node(key_node, src, enc),
-                replace_range: key_replace_range(src, key_node),
+                replace_range: key_replace_range(src, key_node, enc),
             });
         }
         return;
@@ -245,7 +245,7 @@ fn extract_call_site(
                     loader: EnvLoader::StarletteConfig,
                     range: range_from_node(node, src, enc),
                     key_range: range_from_node(key_node, src, enc),
-                    replace_range: key_replace_range(src, key_node),
+                    replace_range: key_replace_range(src, key_node, enc),
                 });
             }
             return;
@@ -282,7 +282,7 @@ fn extract_call_site(
                             loader: EnvLoader::Environs,
                             range: range_from_node(node, src, enc),
                             key_range: range_from_node(key_node, src, enc),
-                            replace_range: key_replace_range(src, key_node),
+                            replace_range: key_replace_range(src, key_node, enc),
                         });
                     }
                     return;
@@ -360,24 +360,35 @@ fn first_string_arg(src: &[u8], args: Node<'_>) -> Option<String> {
 
 /// Compute the replace Range for textEdit: content only, excluding opening/closing quote chars.
 /// Handles `"key"`, `'key'`, `"""key"""`, `f"key"`, `r'key'`, etc.
-fn key_replace_range(src: &[u8], key_node: Node<'_>) -> Range {
+fn key_replace_range(src: &[u8], key_node: Node<'_>, enc: crate::offset::Encoding) -> Range {
     let text = key_node.utf8_text(src).unwrap_or("");
-    // Count leading string-prefix chars (f, r, b, etc.)
+    // Count leading string-prefix chars (f, r, b, etc.); all are ASCII, so bytes == chars here.
     let after_prefix = text.trim_start_matches(['f', 'r', 'b', 'F', 'R', 'B']);
-    let prefix_chars = (text.len() - after_prefix.len()) as u32;
-    let quote_chars: u32 = if after_prefix.starts_with("\"\"\"") || after_prefix.starts_with("'''")
-    {
-        3
-    } else {
-        1
-    };
-    let open_offset = prefix_chars + quote_chars;
+    let prefix_bytes = text.len() - after_prefix.len();
+    let quote_bytes: usize =
+        if after_prefix.starts_with("\"\"\"") || after_prefix.starts_with("'''") {
+            3
+        } else {
+            1
+        };
 
-    let start = key_node.start_position();
-    let end = key_node.end_position();
     Range {
-        start: Position::new(start.row as u32, start.column as u32 + open_offset),
-        end: Position::new(end.row as u32, end.column as u32 - quote_chars),
+        start: crate::offset::offset_to_position(
+            src,
+            key_node.start_byte() + prefix_bytes + quote_bytes,
+            enc,
+        ),
+        end: crate::offset::offset_to_position(src, key_node.end_byte() - quote_bytes, enc),
+    }
+}
+
+/// Compare env var names. Case-insensitive (ASCII) unless `case_sensitive`, matching
+/// pydantic-settings' default behaviour.
+pub fn env_key_eq(a: &str, b: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
     }
 }
 
@@ -899,5 +910,34 @@ class Settings(BaseSettings):
         let cls = &facts.settings_classes[0];
         let db = cls.fields.iter().find(|f| f.field_name == "db").unwrap();
         assert_eq!(db.env_key.as_deref(), Some("DATABASE_URL"));
+    }
+
+    #[test]
+    fn env_key_eq_respects_case_sensitivity() {
+        assert!(env_key_eq("DATABASE_URL", "DATABASE_URL", true));
+        assert!(!env_key_eq("database_url", "DATABASE_URL", true));
+        assert!(env_key_eq("database_url", "DATABASE_URL", false));
+        assert!(!env_key_eq("DATABASE_URL", "DATABASE_HOST", false));
+    }
+
+    #[test]
+    fn replace_range_is_encoding_aware_on_non_ascii_line() {
+        // `é` is 2 UTF-8 bytes / 1 UTF-16 unit; `😀` is 4 bytes / 2 units.
+        let prefix = "s = \"é😀\"; v = os.environ[\"";
+        let src = format!("{prefix}KEY\"]");
+        for (enc, start) in [
+            (crate::offset::Encoding::Utf8, prefix.len()),
+            (
+                crate::offset::Encoding::Utf16,
+                prefix.encode_utf16().count(),
+            ),
+        ] {
+            let tree = parse_file(src.as_bytes());
+            let mut facts = FileFacts::new(uri());
+            extract(src.as_bytes(), &tree, &mut facts, enc);
+            let r = facts.env_lookups[0].replace_range;
+            assert_eq!(r.start.character, start as u32, "{enc:?}");
+            assert_eq!(r.end.character, start as u32 + 3, "{enc:?}");
+        }
     }
 }

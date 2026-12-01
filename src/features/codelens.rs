@@ -3,6 +3,25 @@ use tower_lsp_server::ls_types::{CodeLens, Command, Range, Uri};
 
 use crate::state::{RouteId, WorkspaceState};
 
+// Every lens command is registered by the server under this prefix and takes exactly one
+// argument: an array of LSP `Location` JSON objects the server shows (`showLocations`) or
+// resolves further (`showTestRefs` carries the test call sites).
+const SHOW_LOCATIONS: &str = "fastapi-lsp.showLocations";
+const ROUTER_ROUTES: &str = "fastapi-lsp.routerRoutes";
+const DEP_CYCLE: &str = "fastapi-lsp.depCycle";
+const MODEL_ROUTES: &str = "fastapi-lsp.modelRoutes";
+const DEP_OVERRIDES: &str = "fastapi-lsp.depOverrides";
+const SHOW_TEST_REFS: &str = "fastapi-lsp.showTestRefs";
+
+/// Command arguments: a single array of `Location` JSON values.
+fn locations_args<'a>(
+    locs: impl IntoIterator<Item = (&'a str, &'a Range)>,
+) -> Option<Vec<serde_json::Value>> {
+    Some(vec![serde_json::Value::Array(
+        locs.into_iter().map(|(u, r)| loc_json(u, r)).collect(),
+    )])
+}
+
 #[derive(Serialize, Deserialize)]
 struct LensData {
     route_ids: Vec<String>,
@@ -46,7 +65,7 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
     // holding two DashMap refs in the same shard simultaneously.
     //
     // Each map: name → Vec<(uri_string, range)> — gives both count and locations for
-    // the `editor.showReferences` command arguments.
+    // the `fastapi-lsp.showLocations` command arguments.
 
     // alias_name → dep_fn_name, workspace-wide.
     // Built before dep_usage_locs so we can extend it with alias-chain usages in one pass.
@@ -82,6 +101,9 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                 }
             }
         }
+        for locs in map.values_mut() {
+            sort_locs(locs);
+        }
         map
     };
 
@@ -97,13 +119,17 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                     .push((uri_str.clone(), param.annotation_range));
             }
         }
+        for locs in map.values_mut() {
+            sort_locs(locs);
+        }
         map
     };
 
-    // model_name → number of routes that use it as response_model (or return annotation fallback).
-    // Uses first record per RouteId only, so multi-mount routes count once.
-    let model_route_counts: std::collections::HashMap<String, usize> = {
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // model_name → handler locations of the routes that use it as response_model (or return
+    // annotation fallback). Uses first record per RouteId only, so multi-mount routes count once.
+    let model_route_locs: std::collections::HashMap<String, Vec<(String, Range)>> = {
+        let mut map: std::collections::HashMap<String, Vec<(String, Range)>> =
+            std::collections::HashMap::new();
         for records in linked.route_index.values() {
             if let Some(record) = records.first() {
                 let model = record
@@ -111,11 +137,16 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                     .as_ref()
                     .or(record.return_annotation.as_ref());
                 if let Some(name) = model {
-                    *counts.entry(name.clone()).or_default() += 1;
+                    map.entry(name.clone())
+                        .or_default()
+                        .push((record.handler.uri.as_str().to_owned(), record.handler.range));
                 }
             }
         }
-        counts
+        for locs in map.values_mut() {
+            sort_locs(locs);
+        }
+        map
     };
 
     if let Some(facts) = state.file_facts.get(uri) {
@@ -128,19 +159,12 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
             if refs.len() < 2 {
                 continue;
             }
-            let pos = dep_def.node_id.range.start;
             lenses.push(CodeLens {
                 range: dep_def.node_id.range,
                 command: Some(Command {
                     title: format!("{} usages", refs.len()),
-                    command: "editor.showReferences".to_owned(),
-                    arguments: Some(vec![
-                        serde_json::Value::String(dep_def.node_id.uri.as_str().to_owned()),
-                        serde_json::json!({"line": pos.line, "character": pos.character}),
-                        serde_json::Value::Array(
-                            refs.iter().map(|(u, r)| loc_json(u, r)).collect(),
-                        ),
-                    ]),
+                    command: SHOW_LOCATIONS.to_owned(),
+                    arguments: locations_args(refs.iter().map(|(u, r)| (u.as_str(), r))),
                 }),
                 data: None,
             });
@@ -148,11 +172,13 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
 
         // ── 3. Router route count ─────────────────────────────────────────────
         for router_decl in &facts.routers {
-            let n = facts
+            let handlers: Vec<Range> = facts
                 .routes
                 .iter()
                 .filter(|r| r.object_name == router_decl.name)
-                .count();
+                .map(|r| r.handler_range)
+                .collect();
+            let n = handlers.len();
             if n == 0 {
                 continue;
             }
@@ -161,8 +187,8 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                 range: router_decl.range,
                 command: Some(Command {
                     title: format!("{n} route{suffix}"),
-                    command: "fastapi-lsp.routerRoutes".to_owned(),
-                    arguments: None,
+                    command: ROUTER_ROUTES.to_owned(),
+                    arguments: locations_args(handlers.iter().map(|r| (uri.as_str(), r))),
                 }),
                 data: None,
             });
@@ -170,15 +196,15 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
 
         // ── 4. Dependency cycle warning ───────────────────────────────────────
         for dep_def in &facts.dep_defs {
-            if !linked.dep_cycle_map.contains_key(&dep_def.node_id) {
+            let Some(cycle) = linked.dep_cycle_map.get(&dep_def.node_id) else {
                 continue;
-            }
+            };
             lenses.push(CodeLens {
                 range: dep_def.node_id.range,
                 command: Some(Command {
                     title: "⚠ in dependency cycle".to_owned(),
-                    command: "fastapi-lsp.depCycle".to_owned(),
-                    arguments: None,
+                    command: DEP_CYCLE.to_owned(),
+                    arguments: locations_args(cycle.iter().map(|n| (n.uri.as_str(), &n.range))),
                 }),
                 data: None,
             });
@@ -189,10 +215,11 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
             if model_fact.is_settings {
                 continue; // BaseSettings subclasses are not response models
             }
-            let n = model_route_counts
+            let routes = model_route_locs
                 .get(&model_fact.name)
-                .copied()
-                .unwrap_or(0);
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let n = routes.len();
             if n == 0 {
                 continue;
             }
@@ -201,8 +228,8 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                 range: model_fact.range,
                 command: Some(Command {
                     title: format!("used in {n} route{suffix}"),
-                    command: "fastapi-lsp.modelRoutes".to_owned(),
-                    arguments: None,
+                    command: MODEL_ROUTES.to_owned(),
+                    arguments: locations_args(routes.iter().map(|(u, r)| (u.as_str(), r))),
                 }),
                 data: None,
             });
@@ -210,11 +237,13 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
 
         // ── 6. Dependency test override count ─────────────────────────────────
         for dep_def in &facts.dep_defs {
-            let n = linked
+            let sites = linked
                 .dep_graph
                 .override_sites
                 .get(&dep_def.node_id)
-                .map_or(0, |v| v.len());
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let n = sites.len();
             if n == 0 {
                 continue;
             }
@@ -223,8 +252,8 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
                 range: dep_def.node_id.range,
                 command: Some(Command {
                     title: format!("{n} test override{suffix}"),
-                    command: "fastapi-lsp.depOverrides".to_owned(),
-                    arguments: None,
+                    command: DEP_OVERRIDES.to_owned(),
+                    arguments: locations_args(sites.iter().map(|l| (l.uri.as_str(), &l.range))),
                 }),
                 data: None,
             });
@@ -241,19 +270,12 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
             if refs.len() < 2 {
                 continue;
             }
-            let pos = def_range.start;
             lenses.push(CodeLens {
                 range: *def_range,
                 command: Some(Command {
                     title: format!("{} usages", refs.len()),
-                    command: "editor.showReferences".to_owned(),
-                    arguments: Some(vec![
-                        serde_json::Value::String(uri.as_str().to_owned()),
-                        serde_json::json!({"line": pos.line, "character": pos.character}),
-                        serde_json::Value::Array(
-                            refs.iter().map(|(u, r)| loc_json(u, r)).collect(),
-                        ),
-                    ]),
+                    command: SHOW_LOCATIONS.to_owned(),
+                    arguments: locations_args(refs.iter().map(|(u, r)| (u.as_str(), r))),
                 }),
                 data: None,
             });
@@ -275,6 +297,16 @@ fn loc_json(uri: &str, range: &Range) -> serde_json::Value {
     })
 }
 
+fn sort_locs(locs: &mut [(String, Range)]) {
+    locs.sort_by(|a, b| {
+        (&a.0, a.1.start.line, a.1.start.character).cmp(&(
+            &b.0,
+            b.1.start.line,
+            b.1.start.character,
+        ))
+    });
+}
+
 /// Fills in the command for a code lens previously returned by `code_lenses`.
 pub fn resolve(state: &WorkspaceState, lens: CodeLens) -> CodeLens {
     let data = match &lens.data {
@@ -287,29 +319,27 @@ pub fn resolve(state: &WorkspaceState, lens: CodeLens) -> CodeLens {
     };
 
     let linked = state.linked.load();
-    let n: usize = lens_data
+    let sites: Vec<&crate::state::ClientCallSite> = lens_data
         .route_ids
         .iter()
-        .map(|id| {
-            linked
-                .test_refs
-                .get(&RouteId(id.clone()))
-                .map_or(0, |s| s.len())
-        })
-        .sum();
-
+        .filter_map(|id| linked.test_refs.get(&RouteId(id.clone())))
+        .flatten()
+        .collect();
+    let n = sites.len();
     if n == 0 {
         return lens;
     }
 
     let suffix = if n == 1 { "" } else { "s" };
-    let ids_arg =
-        serde_json::to_value(&lens_data.route_ids).unwrap_or(serde_json::Value::Array(vec![]));
     CodeLens {
         command: Some(Command {
             title: format!("▶ {n} test reference{suffix}"),
-            command: "fastapi-lsp.showTestRefs".to_owned(),
-            arguments: Some(vec![ids_arg]),
+            command: SHOW_TEST_REFS.to_owned(),
+            arguments: locations_args(
+                sites
+                    .iter()
+                    .map(|s| (s.location.uri.as_str(), &s.location.range)),
+            ),
         }),
         ..lens
     }
@@ -358,7 +388,13 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
             handler_has_splat_args: false,
             handler_params_known: false,
         };
@@ -548,6 +584,7 @@ mod tests {
             end: Position::new(row, 4 + name.len() as u32),
         };
         DepDef {
+            is_class: false,
             name: name.to_owned(),
             node_id: NodeId {
                 uri: uri.clone(),
@@ -587,7 +624,13 @@ mod tests {
             route_name_range: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            scope: None,
             handler_has_splat_args: false,
             handler_params_known: true,
         }
@@ -619,7 +662,7 @@ mod tests {
         let usage_lens = lenses.iter().find(|l| {
             l.command
                 .as_ref()
-                .is_some_and(|c| c.command == "editor.showReferences")
+                .is_some_and(|c| c.command == "fastapi-lsp.showLocations")
         });
         assert!(usage_lens.is_some(), "expected a dep-usage lens");
         assert_eq!(
@@ -641,7 +684,7 @@ mod tests {
             lenses.iter().all(|l| l
                 .command
                 .as_ref()
-                .is_none_or(|c| c.command != "editor.showReferences")),
+                .is_none_or(|c| c.command != "fastapi-lsp.showLocations")),
             "no usage lens expected when dep is unreferenced"
         );
     }
@@ -660,7 +703,7 @@ mod tests {
             lenses.iter().all(|l| l
                 .command
                 .as_ref()
-                .is_none_or(|c| c.command != "editor.showReferences")),
+                .is_none_or(|c| c.command != "fastapi-lsp.showLocations")),
             "single usage must not produce a lens"
         );
     }
@@ -684,7 +727,7 @@ mod tests {
             .find(|l| {
                 l.command
                     .as_ref()
-                    .is_some_and(|c| c.command == "editor.showReferences")
+                    .is_some_and(|c| c.command == "fastapi-lsp.showLocations")
             })
             .unwrap();
         assert_eq!(l.command.as_ref().unwrap().title, "2 usages");
@@ -705,6 +748,7 @@ mod tests {
                 start: Position::new(2, 0),
                 end: Position::new(2, 6),
             },
+            ..Default::default()
         });
         facts.routes.push(make_route_fact("router"));
         facts.routes.push(make_route_fact("router"));
@@ -733,6 +777,7 @@ mod tests {
             prefix: PrefixValue::Unresolved,
             tags: vec![],
             range: Range::default(),
+            ..Default::default()
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -819,7 +864,13 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
             handler_has_splat_args: false,
             handler_params_known: true,
         };
@@ -1042,7 +1093,7 @@ mod tests {
             .find(|l| {
                 l.command
                     .as_ref()
-                    .is_some_and(|c| c.command == "editor.showReferences")
+                    .is_some_and(|c| c.command == "fastapi-lsp.showLocations")
             })
             .unwrap();
         assert_eq!(l.command.as_ref().unwrap().title, "12 usages");
@@ -1068,7 +1119,7 @@ mod tests {
             lenses.iter().all(|l| l
                 .command
                 .as_ref()
-                .is_none_or(|c| c.command != "editor.showReferences")),
+                .is_none_or(|c| c.command != "fastapi-lsp.showLocations")),
             "no alias lens when no handler params use it"
         );
     }
@@ -1096,7 +1147,7 @@ mod tests {
             lenses.iter().all(|l| l
                 .command
                 .as_ref()
-                .is_none_or(|c| c.command != "editor.showReferences")),
+                .is_none_or(|c| c.command != "fastapi-lsp.showLocations")),
             "single usage must not produce an alias lens"
         );
     }
@@ -1137,5 +1188,134 @@ mod tests {
         let resolved = resolve(&state, lenses.into_iter().next().unwrap());
         let cmd = resolved.command.unwrap();
         assert_eq!(cmd.title, "▶ 3 test references");
+    }
+
+    // ── Command names and payload shape (P9) ──────────────────────────────────
+
+    const ALLOWED: [&str; 7] = [
+        "fastapi-lsp.routerRoutes",
+        "fastapi-lsp.depCycle",
+        "fastapi-lsp.modelRoutes",
+        "fastapi-lsp.depOverrides",
+        "fastapi-lsp.showTestRefs",
+        "fastapi-lsp.openFileAt",
+        "fastapi-lsp.showLocations",
+    ];
+
+    /// The single argument of a lens command: an array of `{uri, range}` objects.
+    fn location_args(cmd: &Command) -> Vec<serde_json::Value> {
+        let args = cmd.arguments.as_ref().expect("lens command has arguments");
+        assert_eq!(args.len(), 1, "exactly one argument");
+        let locs = args[0].as_array().expect("argument is a Location array");
+        for l in locs {
+            assert!(l["uri"].is_string(), "{l}");
+            assert!(l["range"]["start"]["line"].is_u64(), "{l}");
+            assert!(l["range"]["end"]["character"].is_u64(), "{l}");
+        }
+        locs.clone()
+    }
+
+    #[test]
+    fn every_lens_command_is_registered_and_carries_locations() {
+        let uri: Uri = "file:///app/deps.py".parse().unwrap();
+        let caller: Uri = "file:///app/routes.py".parse().unwrap();
+        let state = make_state();
+
+        let cyc = make_dep_def("cyc", &uri, 1);
+        let used = make_dep_def("used", &uri, 5);
+        let cyc_id = cyc.node_id.clone();
+        let used_id = used.node_id.clone();
+        let mut facts = FileFacts::new(uri.clone());
+        facts.dep_defs.push(cyc);
+        facts.dep_defs.push(used);
+        facts.routers.push(RouterDecl {
+            name: "router".to_owned(),
+            range: Range::new(Position::new(9, 0), Position::new(9, 6)),
+            ..Default::default()
+        });
+        facts.routes.push(make_route_fact("router"));
+        facts.models.push(ModelFact {
+            name: "Item".to_owned(),
+            range: Range::new(Position::new(12, 0), Position::new(12, 4)),
+            is_settings: false,
+        });
+        state.file_facts.insert(uri.clone(), facts);
+
+        let mut caller_facts = FileFacts::new(caller.clone());
+        caller_facts.dep_refs.push(make_dep_ref("used", &caller));
+        caller_facts.dep_refs.push(make_dep_ref("used", &caller));
+        state.file_facts.insert(caller.clone(), caller_facts);
+
+        let mut linked = Linked::default();
+        linked
+            .dep_cycle_map
+            .insert(cyc_id.clone(), vec![cyc_id.clone()]);
+        linked.dep_graph.override_sites.insert(
+            used_id,
+            vec![StateLocation {
+                uri: caller.clone(),
+                range: Range::default(),
+            }],
+        );
+        let (rid, rec) = make_route_record_with_model("r:GET", &caller, "Item");
+        linked.route_index.insert(rid, vec![rec]);
+        state.linked.store(Arc::new(linked));
+
+        let lenses = code_lenses(&state, &uri);
+        let names: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref())
+            .map(|c| c.command.as_str())
+            .collect();
+        for expected in [
+            "fastapi-lsp.showLocations",
+            "fastapi-lsp.routerRoutes",
+            "fastapi-lsp.depCycle",
+            "fastapi-lsp.modelRoutes",
+            "fastapi-lsp.depOverrides",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        for c in lenses.iter().filter_map(|l| l.command.as_ref()) {
+            assert!(ALLOWED.contains(&c.command.as_str()), "{}", c.command);
+            assert!(
+                !location_args(c).is_empty(),
+                "{} has no locations",
+                c.command
+            );
+        }
+        let router = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref())
+            .find(|c| c.command == "fastapi-lsp.routerRoutes")
+            .unwrap();
+        assert_eq!(location_args(router)[0]["uri"], uri.as_str());
+    }
+
+    #[test]
+    fn resolved_test_refs_command_carries_call_site_locations() {
+        let uri: Uri = "file:///app.py".parse().unwrap();
+        let uri_test: Uri = "file:///tests/test_api.py".parse().unwrap();
+        let state = make_state();
+        let (rid, record) = make_route(
+            "app.ping:GET",
+            "ping",
+            "/ping",
+            &uri,
+            Range::new(Position::new(3, 4), Position::new(3, 12)),
+        );
+        let mut linked = Linked::default();
+        linked
+            .test_refs
+            .insert(rid.clone(), vec![make_site(&uri_test)]);
+        linked.route_index.insert(rid, vec![record]);
+        state.linked.store(Arc::new(linked));
+
+        let lens = code_lenses(&state, &uri).into_iter().next().unwrap();
+        let cmd = resolve(&state, lens).command.unwrap();
+        assert_eq!(cmd.command, "fastapi-lsp.showTestRefs");
+        let locs = location_args(&cmd);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0]["uri"], uri_test.as_str());
     }
 }

@@ -13,12 +13,18 @@ pub mod url_for;
 
 pub use python::parse_file;
 
-/// Strip Python string prefixes (f/r/b and uppercase variants) and surrounding
+/// Strip Python string prefixes (f/r/b/u and uppercase variants) and surrounding
 /// quotes. Returns the inner content, or the input unchanged if no quotes are
 /// detected. Guards against bare `"""` / `'''` (length == 3) which would
 /// otherwise produce a reversed slice range and panic.
 pub(crate) fn unquote(s: &str) -> String {
-    let s = s.trim().trim_start_matches(['f', 'r', 'b', 'F', 'R', 'B']);
+    let s = s.trim();
+    // Only letters directly before the opening quote are a prefix; `user` stays `user`.
+    let prefix_len = s
+        .find(['"', '\''])
+        .filter(|&i| i <= 2 && s[..i].chars().all(|c| "frbuFRBU".contains(c)))
+        .unwrap_or(0);
+    let s = &s[prefix_len..];
     if s.len() >= 6
         && ((s.starts_with("\"\"\"") && s.ends_with("\"\"\""))
             || (s.starts_with("'''") && s.ends_with("'''")))
@@ -72,5 +78,18 @@ mod tests {
     #[test]
     fn unquote_empty_string_literal() {
         assert_eq!(unquote("\"\""), "");
+    }
+
+    #[test]
+    fn unquote_strips_u_and_combined_prefixes() {
+        assert_eq!(unquote("u\"hi\""), "hi");
+        assert_eq!(unquote("U'hi'"), "hi");
+        assert_eq!(unquote("rb\"hi\""), "hi");
+    }
+
+    #[test]
+    fn unquote_keeps_unquoted_text_intact() {
+        assert_eq!(unquote("user"), "user");
+        assert_eq!(unquote("b"), "b");
     }
 }

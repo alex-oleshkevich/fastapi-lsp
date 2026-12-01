@@ -2,11 +2,6 @@ use tower_lsp_server::ls_types::Position;
 use tree_sitter::{Node, Point};
 
 #[allow(dead_code)]
-pub fn ts_point_to_position(p: Point) -> Position {
-    Position::new(p.row as u32, p.column as u32)
-}
-
-#[allow(dead_code)]
 pub fn position_to_ts_point(p: Position) -> Point {
     Point {
         row: p.line as usize,
@@ -44,8 +39,11 @@ pub fn is_secret_key(key: &str) -> bool {
 }
 
 /// Extract `{name}` and `{name:converter}` path parameters from a path string.
+///
+/// Like Starlette, only identifier names count (`{item-id}` is literal text) and a name that
+/// appears twice is reported once.
 pub fn extract_path_params(path: &str) -> Vec<crate::state::PathParam> {
-    let mut params = vec![];
+    let mut params: Vec<crate::state::PathParam> = vec![];
     let mut rest = path;
     while let Some(start) = rest.find('{') {
         rest = &rest[start + 1..];
@@ -57,9 +55,8 @@ pub fn extract_path_params(path: &str) -> Vec<crate::state::PathParam> {
         rest = &rest[end + 1..];
 
         let (name, converter) = if let Some(colon) = inner.find(':') {
-            let name = inner[..colon].trim().to_owned();
-            let conv_str = inner[colon + 1..].trim();
-            let converter = match conv_str {
+            let name = &inner[..colon];
+            let converter = match &inner[colon + 1..] {
                 "int" => crate::state::PathConverter::Int,
                 "float" => crate::state::PathConverter::Float,
                 "uuid" => crate::state::PathConverter::Uuid,
@@ -68,12 +65,54 @@ pub fn extract_path_params(path: &str) -> Vec<crate::state::PathParam> {
             };
             (name, converter)
         } else {
-            (inner.trim().to_owned(), crate::state::PathConverter::Str)
+            (inner, crate::state::PathConverter::Str)
         };
 
-        if !name.is_empty() {
-            params.push(crate::state::PathParam { name, converter });
+        if is_identifier(name) && !params.iter().any(|p| p.name == name) {
+            params.push(crate::state::PathParam {
+                name: name.to_owned(),
+                converter,
+            });
         }
     }
     params
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PathConverter;
+
+    fn names(path: &str) -> Vec<String> {
+        extract_path_params(path)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    }
+
+    #[test]
+    fn non_identifier_names_are_literal_text() {
+        assert_eq!(names("/a/{item-id}/{ok}/{1x}/{ spaced }/{}"), vec!["ok"]);
+    }
+
+    #[test]
+    fn duplicate_names_are_reported_once() {
+        assert_eq!(names("/{id}/x/{id}"), vec!["id"]);
+    }
+
+    #[test]
+    fn converters_are_parsed() {
+        let params = extract_path_params("/{a:int}/{b:path}/{c}");
+        assert!(matches!(params[0].converter, PathConverter::Int));
+        assert!(matches!(params[1].converter, PathConverter::Path));
+        assert!(matches!(params[2].converter, PathConverter::Str));
+    }
 }

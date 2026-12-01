@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use owo_colors::OwoColorize;
-use tower_lsp_server::ls_types::{DiagnosticSeverity, Range};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
 
 use crate::cli::{CheckArgs, OutputFormat};
 use crate::{config, linking, state::WorkspaceState};
@@ -13,48 +13,118 @@ use crate::{config, linking, state::WorkspaceState};
 /// 1 — at least one Warning or Error diagnostic emitted
 /// 2 — usage or config error
 pub async fn run(args: CheckArgs) -> i32 {
-    if !args.path.exists() {
+    let Ok(target) = args.path.canonicalize() else {
         eprintln!("error: path does not exist: {}", args.path.display());
         return 2;
-    }
+    };
 
-    let root = find_workspace_root(&args.path);
-    let cfg = config::load(&root, None);
-    let env_ignore = cfg.env_ignore.clone();
-    let state = WorkspaceState::new(cfg);
-
-    scan(&state, &root).await;
-    linking::relink(&state).await;
+    let root = find_workspace_root(&target);
+    // When PATH is a single file, only report diagnostics for that file.
+    let file_scope = if target.is_file() {
+        let Some(uri) = crate::uri::path_to_uri(&target) else {
+            eprintln!("error: cannot form a file URI for {}", target.display());
+            return 2;
+        };
+        Some(uri.as_str().to_owned())
+    } else {
+        None
+    };
 
     let only_codes: Vec<&str> = args.only.iter().map(|c| c.0.as_str()).collect();
     let ignore_codes: Vec<&str> = args.ignore.iter().map(|c| c.0.as_str()).collect();
 
-    let mut all_diags: Vec<(String, tower_lsp_server::ls_types::Diagnostic)> = vec![];
-    let target_uri_prefix = crate::uri::path_to_uri(&args.path).map(|u| u.as_str().to_owned());
+    let (state, mut all_diags) =
+        analyze(&root, file_scope.as_deref(), &only_codes, &ignore_codes).await;
+
+    if args.fix {
+        let all_fixes = crate::fixes::collect_fixes(&state);
+
+        // Match fixes to the filtered diagnostic set; group edits by file.
+        let mut edits_by_path: HashMap<
+            PathBuf,
+            (Vec<(tower_lsp_server::ls_types::Range, String)>, usize),
+        > = HashMap::new();
+        for fix in all_fixes.iter().filter(|fix| {
+            all_diags
+                .iter()
+                .any(|(uri, d)| uri == &fix.uri && d.range == fix.diag_range)
+        }) {
+            let entry = edits_by_path.entry(fix.path.clone()).or_default();
+            entry.0.extend(fix.edits.iter().cloned());
+            entry.1 += 1;
+        }
+
+        let mut applied = 0usize;
+        for (path, (edits, count)) in &edits_by_path {
+            match crate::fixes::apply_fixes_to_file(path, edits) {
+                Ok(()) => applied += count,
+                Err(e) => eprintln!("warning: could not apply fix to {}: {}", path.display(), e),
+            }
+        }
+
+        // Fixed findings no longer exist: re-analyze the rewritten files and report what remains.
+        if applied > 0 {
+            eprintln!(
+                "Applied {} fix{}.",
+                applied,
+                if applied == 1 { "" } else { "es" }
+            );
+            all_diags = analyze(&root, file_scope.as_deref(), &only_codes, &ignore_codes)
+                .await
+                .1;
+        }
+    }
+
+    match args.format {
+        OutputFormat::Json => print_json(&all_diags, args.fix),
+        OutputFormat::Text => print_text(&all_diags),
+    }
+
+    let has_findings = all_diags.iter().any(|(_, d)| {
+        matches!(
+            d.severity,
+            Some(DiagnosticSeverity::ERROR) | Some(DiagnosticSeverity::WARNING)
+        )
+    });
+    if has_findings { 1 } else { 0 }
+}
+
+/// Scan `root`, link, and compute the filtered diagnostics (sorted by file, line, column,
+/// code). `file_scope` restricts output to one file URI.
+async fn analyze(
+    root: &Path,
+    file_scope: Option<&str>,
+    only_codes: &[&str],
+    ignore_codes: &[&str],
+) -> (Arc<WorkspaceState>, Vec<(String, Diagnostic)>) {
+    let cfg = config::load(root, None);
+    let env_ignore = cfg.env_ignore.clone();
+    let state = WorkspaceState::new(cfg);
+
+    scan(&state, root).await;
+    linking::relink(&state).await;
+
+    let mut all_diags: Vec<(String, Diagnostic)> = vec![];
 
     // Collect URIs first: compute() iterates file_facts internally, so holding this
     // iterator's guard across it would nest same-map iteration (REQ-ARCH-08).
     let uris: Vec<tower_lsp_server::ls_types::Uri> =
         state.file_facts.iter().map(|e| e.key().clone()).collect();
     for uri in uris {
-        // When PATH is a single file, only report diagnostics for that file.
-        if let Some(ref prefix) = target_uri_prefix
-            && args.path.is_file()
-            && uri.as_str() != prefix.as_str()
+        if let Some(scope) = file_scope
+            && uri.as_str() != scope
         {
             continue;
         }
 
         let raw_diags = crate::features::diagnostics::compute(&state, &uri, &env_ignore);
-        let source = uri
-            .as_str()
-            .strip_prefix("file://")
+        let source = crate::uri::uri_to_path(&uri)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
         let diags = crate::features::diagnostics::apply_noqa(raw_diags, &source);
         for d in diags {
             let code = match &d.code {
-                Some(tower_lsp_server::ls_types::NumberOrString::String(s)) => s.as_str(),
+                Some(NumberOrString::String(s)) => s.as_str(),
                 _ => "",
             };
             if !only_codes.is_empty() && !only_codes.contains(&code) {
@@ -67,71 +137,17 @@ pub async fn run(args: CheckArgs) -> i32 {
         }
     }
 
-    let has_findings = all_diags.iter().any(|(_, d)| {
-        matches!(
-            d.severity,
-            Some(DiagnosticSeverity::ERROR) | Some(DiagnosticSeverity::WARNING)
-        )
+    all_diags.sort_by(|(ua, a), (ub, b)| {
+        ua.cmp(ub)
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+            .then_with(|| code_str(&a.code).cmp(code_str(&b.code)))
     });
 
-    if args.fix {
-        let all_fixes = crate::fixes::collect_fixes(&state);
-
-        // Match fixes to the filtered diagnostic set
-        let applicable: Vec<&crate::fixes::FileFix> = all_fixes
-            .iter()
-            .filter(|fix| {
-                all_diags
-                    .iter()
-                    .any(|(uri, d)| uri == &fix.uri && d.range == fix.diag_range)
-            })
-            .collect();
-
-        // Group edits by file path
-        let mut edits_by_path: HashMap<PathBuf, Vec<(Range, String)>> = HashMap::new();
-        for fix in &applicable {
-            edits_by_path
-                .entry(fix.path.clone())
-                .or_default()
-                .push((fix.edit_range, fix.new_text.clone()));
-        }
-
-        // Apply edits to files in-place
-        for (path, edits) in &edits_by_path {
-            if let Err(e) = crate::fixes::apply_fixes_to_file(path, edits) {
-                eprintln!("warning: could not apply fix to {}: {}", path.display(), e);
-            }
-        }
-
-        // Build applied set: (uri_str, diag_range)
-        let applied: Vec<(String, Range)> = applicable
-            .iter()
-            .map(|fix| (fix.uri.clone(), fix.diag_range))
-            .collect();
-
-        match args.format {
-            OutputFormat::Json => print_json_with_applied(&all_diags, &applied),
-            OutputFormat::Text => print_text_with_applied(&all_diags, &applied),
-        }
-
-        let has_unfixed_warnings = all_diags.iter().any(|(uri, d)| {
-            matches!(
-                d.severity,
-                Some(DiagnosticSeverity::ERROR) | Some(DiagnosticSeverity::WARNING)
-            ) && !applied.iter().any(|(u, r)| u == uri && *r == d.range)
-        });
-        return if has_unfixed_warnings { 1 } else { 0 };
-    }
-
-    match args.format {
-        OutputFormat::Json => print_json(&all_diags),
-        OutputFormat::Text => print_text(&all_diags),
-    }
-
-    if has_findings { 1 } else { 0 }
+    (state, all_diags)
 }
 
-fn print_text(diags: &[(String, tower_lsp_server::ls_types::Diagnostic)]) {
+fn print_text(diags: &[(String, Diagnostic)]) {
     use std::io::IsTerminal;
     let color = std::io::stdout().is_terminal();
 
@@ -225,179 +241,7 @@ fn print_text(diags: &[(String, tower_lsp_server::ls_types::Diagnostic)]) {
     }
 }
 
-fn print_text_with_applied(
-    diags: &[(String, tower_lsp_server::ls_types::Diagnostic)],
-    applied: &[(String, Range)],
-) {
-    use std::io::IsTerminal;
-    let color = std::io::stdout().is_terminal();
-
-    let mut errors: u32 = 0;
-    let mut warnings: u32 = 0;
-    let mut fixed_count: u32 = 0;
-
-    for (uri, d) in diags {
-        let path = uri_to_display_path(uri);
-        let code = code_str(&d.code);
-        let is_fixed = applied.iter().any(|(u, r)| u == uri && *r == d.range);
-        match d.severity {
-            Some(DiagnosticSeverity::ERROR) => errors += 1,
-            Some(DiagnosticSeverity::WARNING) => warnings += 1,
-            _ => {}
-        }
-        if is_fixed {
-            fixed_count += 1;
-        }
-        if color {
-            let colored_code = match d.severity {
-                Some(DiagnosticSeverity::ERROR) => code.red().bold().to_string(),
-                Some(DiagnosticSeverity::WARNING) => code.yellow().bold().to_string(),
-                Some(DiagnosticSeverity::INFORMATION) => code.cyan().to_string(),
-                Some(DiagnosticSeverity::HINT) => code.blue().to_string(),
-                _ => code.to_string(),
-            };
-            let fixed_marker = if is_fixed {
-                format!(" {}", "[fixed]".green())
-            } else {
-                String::new()
-            };
-            println!(
-                "{}:{}:{}: {} {}{}",
-                path.bold(),
-                d.range.start.line + 1,
-                d.range.start.character + 1,
-                colored_code,
-                d.message,
-                fixed_marker,
-            );
-        } else {
-            let fixed_marker = if is_fixed { " [fixed]" } else { "" };
-            println!(
-                "{}:{}:{}: {} {}{}",
-                path,
-                d.range.start.line + 1,
-                d.range.start.character + 1,
-                code,
-                d.message,
-                fixed_marker,
-            );
-        }
-    }
-
-    let unfixed_errors = errors.saturating_sub(
-        applied
-            .iter()
-            .filter(|(u, r)| {
-                diags.iter().any(|(uri, d)| {
-                    uri == u
-                        && d.range == *r
-                        && matches!(d.severity, Some(DiagnosticSeverity::ERROR))
-                })
-            })
-            .count() as u32,
-    );
-    let unfixed_warnings = warnings.saturating_sub(
-        applied
-            .iter()
-            .filter(|(u, r)| {
-                diags.iter().any(|(uri, d)| {
-                    uri == u
-                        && d.range == *r
-                        && matches!(d.severity, Some(DiagnosticSeverity::WARNING))
-                })
-            })
-            .count() as u32,
-    );
-
-    let summary = if fixed_count == 0 && unfixed_errors == 0 && unfixed_warnings == 0 {
-        "All checks passed.".to_owned()
-    } else if fixed_count > 0 && unfixed_errors == 0 && unfixed_warnings == 0 {
-        format!(
-            "Applied {} fix{}. All checks passed.",
-            fixed_count,
-            if fixed_count == 1 { "" } else { "es" }
-        )
-    } else {
-        let mut parts = Vec::new();
-        if fixed_count > 0 {
-            parts.push(format!(
-                "Applied {} fix{}.",
-                fixed_count,
-                if fixed_count == 1 { "" } else { "es" }
-            ));
-        }
-        if unfixed_errors > 0 {
-            parts.push(format!(
-                "{} error{} remain{}.",
-                unfixed_errors,
-                if unfixed_errors == 1 { "" } else { "s" },
-                if unfixed_errors == 1 { "s" } else { "" },
-            ));
-        }
-        if unfixed_warnings > 0 {
-            parts.push(format!(
-                "{} warning{} remain{}.",
-                unfixed_warnings,
-                if unfixed_warnings == 1 { "" } else { "s" },
-                if unfixed_warnings == 1 { "s" } else { "" },
-            ));
-        }
-        parts.join(" ")
-    };
-
-    if color {
-        if unfixed_errors > 0 {
-            eprintln!("{}", summary.as_str().red().bold());
-        } else if unfixed_warnings > 0 {
-            eprintln!("{}", summary.as_str().yellow().bold());
-        } else {
-            eprintln!("{}", summary.as_str().green().bold());
-        }
-    } else {
-        eprintln!("{}", summary);
-    }
-}
-
-fn print_json_with_applied(
-    diags: &[(String, tower_lsp_server::ls_types::Diagnostic)],
-    applied: &[(String, Range)],
-) {
-    for (uri, d) in diags {
-        let is_applied = applied.iter().any(|(u, r)| u == uri && *r == d.range);
-        let related: Vec<serde_json::Value> = d
-            .related_information
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "uri": r.location.uri.as_str(),
-                    "range": {
-                        "start": { "line": r.location.range.start.line, "character": r.location.range.start.character },
-                        "end": { "line": r.location.range.end.line, "character": r.location.range.end.character },
-                    },
-                    "message": r.message,
-                })
-            })
-            .collect();
-
-        let obj = serde_json::json!({
-            "file": uri,
-            "range": {
-                "start": { "line": d.range.start.line, "character": d.range.start.character },
-                "end": { "line": d.range.end.line, "character": d.range.end.character },
-            },
-            "severity": severity_str(d.severity),
-            "code": code_str(&d.code),
-            "message": d.message,
-            "related": related,
-            "applied": is_applied,
-        });
-        println!("{}", serde_json::to_string(&obj).unwrap_or_default());
-    }
-}
-
-fn print_json(diags: &[(String, tower_lsp_server::ls_types::Diagnostic)]) {
+fn print_json(diags: &[(String, Diagnostic)], fix_mode: bool) {
     for (uri, d) in diags {
         let related: Vec<serde_json::Value> = d
             .related_information
@@ -416,7 +260,7 @@ fn print_json(diags: &[(String, tower_lsp_server::ls_types::Diagnostic)]) {
             })
             .collect();
 
-        let obj = serde_json::json!({
+        let mut obj = serde_json::json!({
             "file": uri,
             "range": {
                 "start": { "line": d.range.start.line, "character": d.range.start.character },
@@ -427,6 +271,10 @@ fn print_json(diags: &[(String, tower_lsp_server::ls_types::Diagnostic)]) {
             "message": d.message,
             "related": related,
         });
+        if fix_mode {
+            // Fixed findings are re-analyzed away, so every reported finding is unapplied.
+            obj["applied"] = serde_json::Value::Bool(false);
+        }
         println!("{}", serde_json::to_string(&obj).unwrap_or_default());
     }
 }
@@ -441,7 +289,7 @@ fn severity_str(sev: Option<DiagnosticSeverity>) -> &'static str {
     }
 }
 
-fn code_str(code: &Option<tower_lsp_server::ls_types::NumberOrString>) -> &str {
+fn code_str(code: &Option<NumberOrString>) -> &str {
     match code {
         Some(tower_lsp_server::ls_types::NumberOrString::String(s)) => s.as_str(),
         _ => "",
@@ -461,23 +309,22 @@ pub fn uri_to_display_path(uri: &str) -> String {
     abs.to_owned()
 }
 
-/// Locate the workspace root: nearest ancestor that has pyproject.toml or .git,
-/// or the path itself if it's a directory.
-pub fn find_workspace_root(path: &std::path::Path) -> PathBuf {
-    let dir = if path.is_file() {
-        path.parent().unwrap_or(path).to_path_buf()
-    } else {
-        path.to_path_buf()
-    };
-    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-    let mut cursor = canonical.as_path();
+/// Locate the workspace root. A directory is the root itself (no climbing, so only that
+/// tree is analysed); a file climbs to the nearest ancestor with pyproject.toml or .git.
+pub fn find_workspace_root(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canonical.is_dir() {
+        return canonical;
+    }
+    let dir = canonical.parent().unwrap_or(&canonical);
+    let mut cursor = dir;
     loop {
         if cursor.join("pyproject.toml").exists() || cursor.join(".git").exists() {
             return cursor.to_path_buf();
         }
         match cursor.parent() {
             Some(p) => cursor = p,
-            None => return canonical,
+            None => return dir.to_path_buf(),
         }
     }
 }
@@ -502,24 +349,21 @@ pub async fn scan(state: &Arc<WorkspaceState>, root: &std::path::Path) {
         let filename = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
 
         if ext == "py" {
-            if let Ok(bytes) = std::fs::read(path) {
-                if !crate::server::has_indicators(&bytes) {
-                    continue;
-                }
-                if let Some(uri) = crate::uri::path_to_uri(path) {
-                    let is_test = crate::server::is_test_file(&uri);
-                    let tree = crate::parsing::parse_file(&bytes);
-                    let facts = crate::server::extract_all_facts(
-                        &bytes,
-                        &tree,
-                        &uri,
-                        is_test,
-                        &client_fixtures,
-                        enc,
-                    );
-                    state.file_facts.insert(uri, facts);
-                    state.bump_generation();
-                }
+            if let Ok(bytes) = std::fs::read(path)
+                && let Some(uri) = crate::uri::path_to_uri(path)
+            {
+                let is_test = crate::server::is_test_file(&uri, root);
+                let tree = crate::parsing::parse_file(&bytes);
+                let facts = crate::server::extract_all_facts(
+                    &bytes,
+                    &tree,
+                    &uri,
+                    is_test,
+                    &client_fixtures,
+                    enc,
+                );
+                state.file_facts.insert(uri, facts);
+                state.bump_generation();
             }
         } else if crate::server::is_env_filename(filename)
             && let Ok(src) = std::fs::read_to_string(path)
@@ -698,5 +542,109 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(parsed["code"].as_str().unwrap(), code_str(&d.code));
         }
+    }
+
+    const BAD_ROUTE: &str = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/items/{item_id}\")\ndef read(item_idd: str):\n    return item_idd\n";
+
+    fn args(path: PathBuf, fix: bool) -> CheckArgs {
+        CheckArgs {
+            path,
+            format: OutputFormat::Text,
+            only: vec![],
+            ignore: vec![],
+            fix,
+        }
+    }
+
+    #[tokio::test]
+    async fn single_file_with_dot_segments_matches_scan_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        std::fs::write(dir.path().join("main.py"), BAD_ROUTE).unwrap();
+        let path = dir.path().join(".").join("main.py");
+        assert_eq!(run(args(path, false)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn missing_path_exits_two() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(run(args(dir.path().join("nope.py"), false)).await, 2);
+    }
+
+    #[tokio::test]
+    async fn fix_renames_parameter_in_signature_and_body_then_exits_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let file = dir.path().join("main.py");
+        std::fs::write(&file, BAD_ROUTE).unwrap();
+        assert_eq!(run(args(file.clone(), true)).await, 0);
+        let fixed = std::fs::read_to_string(&file).unwrap();
+        assert!(fixed.contains("def read(item_id: str):"), "{fixed}");
+        assert!(fixed.contains("return item_id\n"), "{fixed}");
+    }
+
+    #[tokio::test]
+    async fn directory_argument_is_the_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("outside.py"), BAD_ROUTE).unwrap();
+        std::fs::write(sub.join("inside.py"), "x = 1\n").unwrap();
+
+        let root = find_workspace_root(&sub);
+        assert_eq!(root, sub.canonicalize().unwrap());
+        let (_, diags) = analyze(&root, None, &[], &[]).await;
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(run(args(sub, false)).await, 0);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_are_sorted_by_file_line_column_code() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.py", "a.py", "c.py"] {
+            std::fs::write(dir.path().join(name), BAD_ROUTE).unwrap();
+        }
+        let root = dir.path().canonicalize().unwrap();
+        let (_, diags) = analyze(&root, None, &[], &[]).await;
+        assert!(diags.len() >= 3, "{diags:?}");
+        let keys: Vec<_> = diags
+            .iter()
+            .map(|(u, d)| {
+                (
+                    u.clone(),
+                    d.range.start.line,
+                    d.range.start.character,
+                    code_str(&d.code).to_owned(),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[tokio::test]
+    async fn dependency_module_without_fastapi_import_is_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dep.py"),
+            "def get_db(item_id: str):\n    return item_id\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.py"),
+            "from fastapi import FastAPI, Depends\nfrom dep import get_db\n\napp = FastAPI()\n\n\n@app.get(\"/items/{item_id}\")\ndef read(db=Depends(get_db)):\n    return db\n",
+        )
+        .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (state, diags) = analyze(&root, None, &[], &[]).await;
+        assert_eq!(state.file_facts.len(), 2);
+        assert!(
+            !diags
+                .iter()
+                .any(|(_, d)| code_str(&d.code) == "route/param-missing-arg"),
+            "{diags:?}"
+        );
     }
 }

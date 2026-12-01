@@ -11,6 +11,7 @@ from conftest import MAXIMAL_CAPS, wait_for_diagnostics
 
 BOOKSHOP = Path(__file__).parent / "fixtures" / "bookshop"
 BOOKS_PY = BOOKSHOP / "app" / "routers" / "books.py"
+BROKEN_PY = BOOKSHOP / "app" / "routers" / "broken_routes.py"
 DEPS_PY = BOOKSHOP / "app" / "deps.py"
 
 
@@ -70,28 +71,53 @@ async def test_did_save_does_not_crash_server(client: pytest_lsp.LanguageClient)
     # (a crash would raise an exception before we get here)
 
 
-async def test_did_save_triggers_diagnostics_republish(client: pytest_lsp.LanguageClient):
-    """did_save with text must trigger the debounced linker which republishes diagnostics."""
-    # Use books.py (has FastAPI indicators → in file_facts → re-published after relink)
-    uri = _open(client, BOOKS_PY)
-    await wait_for_diagnostics(client, uri)
+@pytest_lsp.fixture(config=pytest_lsp.ClientServerConfig(
+    server_command=["./target/debug/fastapi-lsp"],
+))
+async def raw_client(lsp_client: pytest_lsp.LanguageClient):
+    """Un-initialized client; the test picks its own (temporary) root."""
+    yield lsp_client
+    await lsp_client.shutdown_session()
 
-    # Clear the cached diagnostics so we can detect the re-publish
-    client.diagnostics.pop(uri, None)
 
-    # Send did_save WITH text so the server calls index_file_forced → bumps generation
-    client.text_document_did_save(
-        types.DidSaveTextDocumentParams(
-            text_document=types.TextDocumentIdentifier(uri=uri),
-            text=BOOKS_PY.read_text(),
+async def test_did_save_with_changed_diagnostics_publishes_new_set(
+    raw_client: pytest_lsp.LanguageClient, tmp_path: Path
+):
+    """Saving an edit that changes the diagnostic set publishes the new set."""
+    client = raw_client
+    app = tmp_path / "main.py"
+    broken = (
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        '@app.get("/items/{item_id}")\ndef get_item():\n    pass\n'
+    )
+    fixed = broken.replace("def get_item():", "def get_item(item_id: int):")
+    app.write_text(broken)
+    await client.initialize_session(
+        types.InitializeParams(
+            capabilities=MAXIMAL_CAPS,
+            root_uri=tmp_path.as_uri(),
+            workspace_folders=[types.WorkspaceFolder(uri=tmp_path.as_uri(), name="p")],
         )
     )
-    # Debounce linker waits 300 ms then publishes; allow up to 5 s
-    diags = await wait_for_diagnostics(client, uri, timeout=5.0)
-    assert diags is not None, (
-        "publishDiagnostics must arrive after did_save with text "
-        "(debounce linker republishes for all files in file_facts)"
+    uri = _open(client, app)
+    diags = await wait_for_diagnostics(client, uri)
+    assert any(d.code == "route/param-missing-arg" for d in diags)
+    # Editor writes the buffer to disk, then notifies didSave with the text.
+    app.write_text(fixed)
+    client.text_document_did_save(
+        types.DidSaveTextDocumentParams(
+            text_document=types.TextDocumentIdentifier(uri=uri), text=fixed
+        )
     )
+
+    async def _wait():
+        while True:
+            ds = client.diagnostics.get(uri, [])
+            if not any(d.code == "route/param-missing-arg" for d in ds):
+                return ds
+            await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(_wait(), timeout=8.0)
 
 
 async def test_did_close_does_not_crash_server(client: pytest_lsp.LanguageClient):

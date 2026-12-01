@@ -1,10 +1,15 @@
+pub mod call_hierarchy;
 pub mod code_actions;
 pub mod codelens;
 pub mod completion;
 pub mod diagnostics;
 pub mod document_link;
 pub mod goto;
+pub mod highlight;
 pub mod hover;
 pub mod inlay_hints;
+pub mod linked_editing;
 pub mod references;
+pub mod rename;
 pub mod symbols;
+pub mod will_rename;

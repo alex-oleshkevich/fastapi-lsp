@@ -1,6 +1,6 @@
 use tree_sitter::{Node, Tree};
 
-use crate::state::{FileFacts, ModelFact, range_from_node};
+use crate::state::{DerivedClassFact, FileFacts, ModelFact, range_from_node};
 
 const PYDANTIC_BASE_NAMES: &[&str] = &[
     "BaseModel",
@@ -194,83 +194,91 @@ fn extract_imports(src: &[u8], root: Node<'_>, facts: &mut FileFacts) {
     }
 }
 
-/// Extract Pydantic-style model class definitions from the module top level.
+/// Extract class definitions from the module top level. Classes directly inheriting a known
+/// pydantic base become `ModelFact`s; every other class with bases is recorded as a
+/// `DerivedClassFact` so the linker can resolve transitive inheritance across files.
 fn extract_models(src: &[u8], root: Node<'_>, facts: &mut FileFacts, enc: crate::offset::Encoding) {
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
-        if child.kind() == "class_definition"
-            && let Some(fact) = try_extract_model(src, child, enc)
-        {
-            facts.models.push(fact);
+        if child.kind() == "class_definition" {
+            try_extract_class(src, child, facts, enc);
         }
     }
 }
 
-fn try_extract_model(
+fn try_extract_class(
     src: &[u8],
     node: Node<'_>,
+    facts: &mut FileFacts,
     enc: crate::offset::Encoding,
-) -> Option<ModelFact> {
-    let name_node = node.child_by_field_name("name")?;
+) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
     let class_name = node_text(src, name_node);
     if class_name.is_empty() {
-        return None;
+        return;
+    }
+    let Some(bases_node) = node.child_by_field_name("superclasses") else {
+        return;
+    };
+    let bases = base_names(src, bases_node);
+    if bases.is_empty() {
+        return;
     }
 
-    let bases = node.child_by_field_name("superclasses")?;
-    let is_model = inherits_from_known_base(src, bases);
-    if !is_model {
-        return None;
+    // `from pydantic import BaseModel as BM` → `BM` still names a known base.
+    let resolve = |b: &str| -> String {
+        facts
+            .import_alias_originals
+            .get(b)
+            .map_or_else(|| b.to_owned(), |o| o.clone())
+    };
+    let is_model = bases
+        .iter()
+        .any(|b| PYDANTIC_BASE_NAMES.contains(&resolve(b).as_str()));
+    let range = range_from_node(node, src, enc);
+    if is_model {
+        let is_settings = bases.iter().any(|b| resolve(b) == "BaseSettings");
+        facts.models.push(ModelFact {
+            name: class_name.to_owned(),
+            range,
+            is_settings,
+        });
+    } else {
+        facts.derived_classes.push(DerivedClassFact {
+            name: class_name.to_owned(),
+            range,
+            bases,
+        });
     }
-
-    let is_settings = inherits_from_settings_base(src, bases);
-
-    Some(ModelFact {
-        name: class_name.to_owned(),
-        range: range_from_node(node, src, enc),
-        is_settings,
-    })
 }
 
-fn inherits_from_known_base(src: &[u8], bases: Node<'_>) -> bool {
+/// Simple names of a class's bases: `Base` → `Base`, `pkg.Base` → `Base`, `Base[T]` → `Base`.
+/// Keyword arguments (`metaclass=…`) and other expressions are skipped.
+fn base_names(src: &[u8], bases: Node<'_>) -> Vec<String> {
+    let mut out = Vec::new();
     let mut cursor = bases.walk();
     for base in bases.children(&mut cursor) {
-        if base_name_matches(src, base, PYDANTIC_BASE_NAMES) {
-            return true;
+        let mut node = base;
+        if node.kind() == "subscript"
+            && let Some(value) = node.child_by_field_name("value")
+        {
+            node = value;
         }
-    }
-    false
-}
-
-fn inherits_from_settings_base(src: &[u8], bases: Node<'_>) -> bool {
-    const SETTINGS_BASES: &[&str] = &["BaseSettings"];
-    let mut cursor = bases.walk();
-    for base in bases.children(&mut cursor) {
-        if base_name_matches(src, base, SETTINGS_BASES) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Check if a base class node (identifier or attribute) matches any of the known names.
-fn base_name_matches(src: &[u8], base: Node<'_>, names: &[&str]) -> bool {
-    match base.kind() {
-        "identifier" => {
-            let text = node_text(src, base);
-            names.contains(&text)
-        }
-        "attribute" => {
-            // `pydantic.BaseModel` — check the attribute name (rightmost part)
-            if let Some(attr) = base.child_by_field_name("attribute") {
-                let text = node_text(src, attr);
-                names.contains(&text)
-            } else {
-                false
+        let name_node = match node.kind() {
+            "identifier" => Some(node),
+            "attribute" => node.child_by_field_name("attribute"),
+            _ => None,
+        };
+        if let Some(n) = name_node {
+            let text = node_text(src, n);
+            if !text.is_empty() {
+                out.push(text.to_owned());
             }
         }
-        _ => false,
     }
+    out
 }
 
 #[cfg(test)]
@@ -407,5 +415,25 @@ mod tests {
             !facts.imported_names.contains(&"_internal".to_owned()),
             "underscore-prefixed names should be excluded",
         );
+    }
+
+    #[test]
+    fn derived_class_recorded_with_simple_base_names() {
+        let facts = extract_from(
+            "class A(BaseModel): pass\nclass B(pkg.A, Generic[T], metaclass=M): pass\nclass C(A[int]): pass\nclass D: pass\n",
+        );
+        assert_eq!(facts.models.len(), 1);
+        let b = &facts.derived_classes[0];
+        assert_eq!(b.name, "B");
+        assert_eq!(b.bases, ["A", "Generic"]);
+        assert_eq!(facts.derived_classes[1].bases, ["A"]);
+        assert_eq!(facts.derived_classes.len(), 2);
+    }
+
+    #[test]
+    fn aliased_known_base_is_direct_model() {
+        let facts = extract_from("from pydantic import BaseModel as BM\nclass A(BM): pass\n");
+        assert_eq!(facts.models.len(), 1);
+        assert!(facts.derived_classes.is_empty());
     }
 }

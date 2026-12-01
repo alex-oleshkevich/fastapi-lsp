@@ -42,17 +42,34 @@ pub fn extract(
 // ── Pass 1: discover test-client variable names ───────────────────────────────
 
 fn collect_client_bindings(src: &[u8], node: Node<'_>, names: &mut HashSet<String>) {
-    if node.kind() == "assignment" {
-        if let (Some(lhs), Some(rhs)) = (
-            node.child_by_field_name("left"),
-            node.child_by_field_name("right"),
-        ) && lhs.kind() == "identifier"
-            && is_test_client_ctor(src, rhs)
-        {
-            names.insert(node_text(src, lhs).to_owned());
+    match node.kind() {
+        "assignment" => {
+            if let (Some(lhs), Some(rhs)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && lhs.kind() == "identifier"
+                && is_test_client_ctor(src, rhs)
+            {
+                names.insert(node_text(src, lhs).to_owned());
+            }
         }
-    } else if node.kind() == "typed_parameter" {
-        collect_typed_param_client(src, node, names);
+        // `with TestClient(app) as tc:` / `async with AsyncClient(...) as ac:`
+        "as_pattern" => {
+            if let (Some(ctor), Some(alias)) = (node.child(0), node.child_by_field_name("alias"))
+                && is_test_client_ctor(src, ctor)
+            {
+                let target = if alias.kind() == "identifier" {
+                    Some(alias)
+                } else {
+                    alias.child(0).filter(|c| c.kind() == "identifier")
+                };
+                if let Some(target) = target {
+                    names.insert(node_text(src, target).to_owned());
+                }
+            }
+        }
+        "typed_parameter" => collect_typed_param_client(src, node, names),
+        _ => {}
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -119,7 +136,7 @@ fn is_test_client_ctor(src: &[u8], node: Node<'_>) -> bool {
         None => return false,
     };
     match func.kind() {
-        "identifier" => node_text(src, func) == "TestClient",
+        "identifier" => matches!(node_text(src, func), "TestClient" | "AsyncClient"),
         "attribute" => {
             let obj_name = func
                 .child_by_field_name("object")
@@ -177,11 +194,14 @@ fn extract_http_call(
         .child_by_field_name("attribute")
         .map(|a| node_text(src, a))
         .unwrap_or("");
-    let method = verb_to_method(verb)?;
-
     let args = node.child_by_field_name("arguments")?;
+    let (method, path_index) = if verb == "request" {
+        (request_method(src, args)?, 1)
+    } else {
+        (verb_to_method(verb)?, 0)
+    };
     let (path, path_range, is_prefix, path_depth, fstring_segments) =
-        first_arg_path(src, args, enc)?;
+        first_arg_path(src, args, path_index, enc)?;
 
     Some(ClientCall {
         fixture_name: obj_name.to_owned(),
@@ -193,6 +213,16 @@ fn extract_http_call(
         range: range_from_node(node, src, enc),
         path_range,
     })
+}
+
+/// `client.request("GET", path)`: the HTTP method is the first positional string argument.
+fn request_method(src: &[u8], args: Node<'_>) -> Option<Method> {
+    let first = nth_positional(args, 0)?;
+    if first.kind() != "string" {
+        return None;
+    }
+    verb_to_method(&unquote(node_text(src, first)).to_ascii_lowercase())
+        .filter(|m| *m != Method::WebSocket)
 }
 
 fn verb_to_method(verb: &str) -> Option<Method> {
@@ -227,23 +257,42 @@ fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
 ///
 /// Returns `(path, range, is_prefix, path_depth, fstring_segments)`.
 /// `path_depth` is the total segment count when `is_prefix` is true.
-/// `fstring_segments` is populated for f-strings to enable segment-by-segment matching.
-fn first_arg_path(src: &[u8], args: Node<'_>, enc: crate::offset::Encoding) -> Option<PathResult> {
+/// `fstring_segments` is populated for f-strings (truncated at `?`) to enable
+/// segment-by-segment matching. `index` selects the positional argument holding the path.
+fn first_arg_path(
+    src: &[u8],
+    args: Node<'_>,
+    index: usize,
+    enc: crate::offset::Encoding,
+) -> Option<PathResult> {
+    let child = nth_positional(args, index)?;
+    match child.kind() {
+        "string" => extract_path_from_string(src, child, enc),
+        "call" => {
+            let r = extract_path_from_format_call(src, child, enc)?;
+            Some((r.0, r.1, r.2, r.3, None))
+        }
+        "binary_operator" => {
+            let r = extract_path_from_binary_op(src, child, enc)?;
+            Some((r.0, r.1, r.2, r.3, None))
+        }
+        _ => None,
+    }
+}
+
+/// The `n`th positional argument of a call; `None` when a keyword or splat argument
+/// comes first (positions after it are unknown).
+fn nth_positional(args: Node<'_>, n: usize) -> Option<Node<'_>> {
     let mut cursor = args.walk();
+    let mut seen = 0;
     for child in args.children(&mut cursor) {
         match child.kind() {
-            "(" | ")" | "," => continue,
-            "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
-            "string" => return extract_path_from_string(src, child, enc),
-            "call" => {
-                let r = extract_path_from_format_call(src, child, enc)?;
-                return Some((r.0, r.1, r.2, r.3, None));
+            "(" | ")" | "," | "comment" => {}
+            "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => {
+                return None;
             }
-            "binary_operator" => {
-                let r = extract_path_from_binary_op(src, child, enc)?;
-                return Some((r.0, r.1, r.2, r.3, None));
-            }
-            _ => continue,
+            _ if seen < n => seen += 1,
+            _ => return Some(child),
         }
     }
     None
@@ -260,17 +309,17 @@ fn extract_path_from_string(
         node.children(&mut c).any(|n| n.kind() == "interpolation")
     };
     if has_interpolation {
-        let prefix = string_content_before_interpolation(src, node);
-        if prefix.is_empty() {
-            return None;
-        }
-        let depth = count_all_static_slashes_in_fstring(src, node) + 1;
-        let segments = extract_fstring_segments(src, node);
+        let parts = fstring_parts(src, node);
         // path_range covers only the static prefix before the first interpolation.
         // This prevents goto/hover on interpolation expressions (e.g. `{uuid.uuid4()}`)
         // from hijacking normal goto-definition.
-        let prefix_range = fstring_prefix_range(src, node, enc);
-        Some((prefix, prefix_range, true, Some(depth), Some(segments)))
+        let range = fstring_prefix_range(src, node, parts.query_byte, enc);
+        if !parts.interpolated {
+            // The query string starts before any interpolation: the path is fully static.
+            return Some((parts.prefix, range, false, None, None));
+        }
+        let depth = parts.slashes + 1;
+        Some((parts.prefix, range, true, Some(depth), Some(parts.segments)))
     } else {
         let raw = node_text(src, node);
         let text = unquote(raw);
@@ -279,64 +328,80 @@ fn extract_path_from_string(
     }
 }
 
-/// Extract ordered segments from an f-string node for segment-by-segment trie matching.
-/// Alternates between `string_content` (Literal) and `interpolation` (Wildcard) children.
-fn extract_fstring_segments(src: &[u8], node: Node<'_>) -> Vec<FStringSegment> {
-    let mut segments = Vec::new();
+/// Static content of an f-string, truncated at the first `?` (the query string never
+/// takes part in route matching).
+struct FStringParts {
+    segments: Vec<FStringSegment>,
+    /// Literal text before the first interpolation.
+    prefix: String,
+    /// Slashes in all static content up to the query.
+    slashes: usize,
+    /// True when an interpolation occurs before the query (or the end).
+    interpolated: bool,
+    /// Byte offset of the `?` that starts the query, when present.
+    query_byte: Option<usize>,
+}
+
+/// Split an f-string into ordered literal/wildcard segments for segment-by-segment matching.
+fn fstring_parts(src: &[u8], node: Node<'_>) -> FStringParts {
+    let mut parts = FStringParts {
+        segments: Vec::new(),
+        prefix: String::new(),
+        slashes: 0,
+        interpolated: false,
+        query_byte: None,
+    };
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
             "string_content" => {
-                let text = node_text(src, child).to_owned();
-                if !text.is_empty() {
-                    segments.push(FStringSegment::Literal(text));
+                let text = node_text(src, child);
+                let (kept, query) = match text.find('?') {
+                    Some(i) => (&text[..i], Some(child.start_byte() + i)),
+                    None => (text, None),
+                };
+                if !kept.is_empty() {
+                    parts
+                        .segments
+                        .push(FStringSegment::Literal(kept.to_owned()));
+                    parts.slashes += kept.chars().filter(|&c| c == '/').count();
+                    if !parts.interpolated {
+                        parts.prefix.push_str(kept);
+                    }
+                }
+                if query.is_some() {
+                    parts.query_byte = query;
+                    break;
                 }
             }
             "interpolation" => {
-                segments.push(FStringSegment::Wildcard);
+                parts.interpolated = true;
+                parts.segments.push(FStringSegment::Wildcard);
             }
             _ => {}
         }
     }
-    segments
-}
-
-/// Collect string_content text up to the first `interpolation` child.
-fn string_content_before_interpolation(src: &[u8], node: Node<'_>) -> String {
-    let mut buf = String::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "string_content" => buf.push_str(node_text(src, child)),
-            "interpolation" => break,
-            _ => {}
-        }
-    }
-    buf
-}
-
-/// Count slashes across ALL `string_content` children of an f-string node.
-/// Used to determine the total path segment depth including segments after interpolations.
-fn count_all_static_slashes_in_fstring(src: &[u8], node: Node<'_>) -> usize {
-    let mut count = 0usize;
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "string_content" {
-            count += node_text(src, child).chars().filter(|&c| c == '/').count();
-        }
-    }
-    count
+    parts
 }
 
 /// Compute the range covering the f-string from its start to the end of the first
-/// `string_content` node (the static prefix before the first interpolation).
+/// `string_content` node (the static prefix before the first interpolation), cut at the
+/// query string when one starts inside it.
 /// This is used as `path_range` so that goto/hover does NOT fire on `{interpolation}` nodes.
-fn fstring_prefix_range(src: &[u8], node: Node<'_>, enc: crate::offset::Encoding) -> Range {
+fn fstring_prefix_range(
+    src: &[u8],
+    node: Node<'_>,
+    query_byte: Option<usize>,
+    enc: crate::offset::Encoding,
+) -> Range {
     let string_start = range_from_node(node, src, enc).start;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "string_content" {
-            let end = range_from_node(child, src, enc).end;
+            let end = match query_byte.filter(|q| child.byte_range().contains(q)) {
+                Some(q) => crate::offset::offset_to_position(src, q, enc),
+                None => range_from_node(child, src, enc).end,
+            };
             return Range {
                 start: string_start,
                 end,
@@ -930,5 +995,90 @@ other.post('/b')
         assert_eq!(path_range.start, Position::new(0, 12));
         // Content "/api/items" is 10 chars; closing quote at column 22
         assert_eq!(path_range.end, Position::new(0, 22));
+    }
+
+    #[test]
+    fn with_test_client_binds_alias() {
+        let src = "with TestClient(app) as tc:\n    tc.get('/users')\n";
+        let facts = extract_test(src, &[]);
+        assert_eq!(facts.client_calls.len(), 1);
+        assert_eq!(facts.client_calls[0].path, "/users");
+        assert_eq!(facts.client_calls[0].fixture_name, "tc");
+    }
+
+    #[test]
+    fn async_with_async_client_binds_alias() {
+        let src = "async def t():\n    async with AsyncClient(app=app) as ac:\n        await ac.post('/items')\n";
+        let facts = extract_test(src, &[]);
+        assert_eq!(facts.client_calls.len(), 1);
+        assert_eq!(facts.client_calls[0].method, Method::Post);
+        assert_eq!(facts.client_calls[0].fixture_name, "ac");
+    }
+
+    #[test]
+    fn request_method_call_extracted() {
+        let facts = extract_test("client.request('DELETE', '/items/1')", &["client"]);
+        assert_eq!(facts.client_calls.len(), 1);
+        assert_eq!(facts.client_calls[0].method, Method::Delete);
+        assert_eq!(facts.client_calls[0].path, "/items/1");
+    }
+
+    #[test]
+    fn request_with_unknown_method_skipped() {
+        let facts = extract_test("client.request(verb, '/items/1')", &["client"]);
+        assert!(facts.client_calls.is_empty());
+    }
+
+    #[test]
+    fn fstring_query_string_stripped_to_exact_path() {
+        let facts = extract_test("client.get(f'/users?id={uid}')", &["client"]);
+        assert_eq!(facts.client_calls.len(), 1);
+        let call = &facts.client_calls[0];
+        assert_eq!(call.path, "/users");
+        assert!(!call.is_prefix);
+        assert!(call.fstring_segments.is_none());
+        // path_range ends right before `?`: `client.get(f'/users` is 19 chars.
+        assert_eq!(call.path_range.end.character, 19);
+    }
+
+    #[test]
+    fn fstring_query_after_interpolation_truncates_segments() {
+        let facts = extract_test("client.get(f'/users/{uid}/?a={b}')", &["client"]);
+        let call = &facts.client_calls[0];
+        assert!(call.is_prefix);
+        assert_eq!(
+            call.fstring_segments.as_deref(),
+            Some(
+                &[
+                    FStringSegment::Literal("/users/".to_owned()),
+                    FStringSegment::Wildcard,
+                    FStringSegment::Literal("/".to_owned()),
+                ][..]
+            )
+        );
+        assert_eq!(call.path_depth, Some(4));
+    }
+
+    #[test]
+    fn fstring_leading_interpolation_yields_wildcard_first() {
+        let facts = extract_test("client.get(f'{base}/users/{uid}')", &["client"]);
+        assert_eq!(facts.client_calls.len(), 1);
+        let segs = facts.client_calls[0].fstring_segments.as_ref().unwrap();
+        assert_eq!(segs[0], FStringSegment::Wildcard);
+    }
+
+    #[test]
+    fn fstring_interpolated_literal_segment_is_wildcard() {
+        let facts = extract_test("client.get(f\"/{'users'}/{iid}\")", &["client"]);
+        let segs = facts.client_calls[0].fstring_segments.as_ref().unwrap();
+        assert_eq!(
+            segs,
+            &[
+                FStringSegment::Literal("/".to_owned()),
+                FStringSegment::Wildcard,
+                FStringSegment::Literal("/".to_owned()),
+                FStringSegment::Wildcard,
+            ]
+        );
     }
 }

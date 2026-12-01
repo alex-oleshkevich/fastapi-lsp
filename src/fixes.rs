@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use tower_lsp_server::ls_types::{Position, Range};
+use tower_lsp_server::ls_types::Range;
 
-use crate::features::diagnostics::{edit_distance, handler_param_range};
+use crate::features::code_actions::param_rename_edits;
+use crate::features::diagnostics::{edit_distance, handler_param_range, param_segment_range};
+use crate::offset::{Encoding, position_to_offset};
 use crate::state::{ResolvedPath, WorkspaceState};
 use crate::uri::uri_to_path;
 
@@ -13,12 +15,10 @@ pub struct FileFix {
     pub uri: String,
     /// Range of the diagnostic this fix resolves (used to match diag → fix).
     pub diag_range: Range,
-    /// Filesystem path for applying the edit.
+    /// Filesystem path for applying the edits.
     pub path: PathBuf,
-    /// Range in the file to replace.
-    pub edit_range: Range,
-    /// Replacement text.
-    pub new_text: String,
+    /// `(range, replacement)` edits that together resolve the diagnostic.
+    pub edits: Vec<(Range, String)>,
 }
 
 /// Collect all auto-fixable diagnostics from workspace state.
@@ -59,12 +59,15 @@ pub fn collect_fixes(state: &WorkspaceState) -> Vec<FileFix> {
                 uri: uri_str.clone(),
                 diag_range: dep_ref.range,
                 path: path.clone(),
-                edit_range: callee_range,
-                new_text: dep_ref.name.clone(),
+                edits: vec![(callee_range, dep_ref.name.clone())],
             });
         }
 
+        // Parsed lazily, once per file, for the rename fix (signature + body edits).
+        let mut parsed = None;
+
         // route/arg-missing-param: rename handler param to match path param (is_preferred fix)
+        // route/param-missing-arg: add the unbound path param as `name: str`
         for record in linked
             .route_index
             .values()
@@ -76,9 +79,6 @@ pub fn collect_fixes(state: &WorkspaceState) -> Vec<FileFix> {
                 continue;
             }
             if record.path_params.is_empty() {
-                continue;
-            }
-            if record.handler_param_ranges.len() != record.handler_params.len() {
                 continue;
             }
 
@@ -95,46 +95,95 @@ pub fn collect_fixes(state: &WorkspaceState) -> Vec<FileFix> {
                 .filter(|p| !bound.contains(&p.name))
                 .map(|p| p.name.as_str())
                 .collect();
-            if unbound_path_params.len() != 1 {
+            if unbound_path_params.is_empty() {
                 continue;
             }
-            let target_param = unbound_path_params[0];
 
-            let dep_contributed: HashSet<&str> = record
-                .dependencies
-                .iter()
-                .flat_map(|dep_name| {
-                    dep_params
-                        .get(dep_name)
-                        .into_iter()
-                        .flat_map(|v| v.iter().map(|s| s.as_str()))
-                })
-                .collect();
-            let path_param_names: HashSet<&str> =
-                record.path_params.iter().map(|p| p.name.as_str()).collect();
+            let mut renamed = false;
+            if unbound_path_params.len() == 1
+                && record.handler_param_ranges.len() == record.handler_params.len()
+            {
+                let target_param = unbound_path_params[0];
+                let dep_contributed: HashSet<&str> = record
+                    .dependencies
+                    .iter()
+                    .flat_map(|dep_name| {
+                        dep_params
+                            .get(dep_name)
+                            .into_iter()
+                            .flat_map(|v| v.iter().map(|s| s.as_str()))
+                    })
+                    .collect();
+                let path_param_names: HashSet<&str> =
+                    record.path_params.iter().map(|p| p.name.as_str()).collect();
 
-            for (idx, handler_param) in record.handler_params.iter().enumerate() {
-                if path_param_names.contains(handler_param.as_str())
-                    || dep_contributed.contains(handler_param.as_str())
-                {
-                    continue;
+                for (idx, handler_param) in record.handler_params.iter().enumerate() {
+                    if path_param_names.contains(handler_param.as_str())
+                        || dep_contributed.contains(handler_param.as_str())
+                    {
+                        continue;
+                    }
+                    if edit_distance(handler_param, target_param) > 2 {
+                        continue;
+                    }
+                    if parsed.is_none() {
+                        let Ok(src) = std::fs::read_to_string(&path) else {
+                            break;
+                        };
+                        let tree = crate::parsing::parse_file(src.as_bytes());
+                        parsed = Some((src, tree));
+                    }
+                    let Some((src, tree)) = &parsed else {
+                        break;
+                    };
+                    let hp_range = record
+                        .handler_param_ranges
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| handler_param_range(record, handler_param));
+                    // `None` means the rename is not provably safe: skip the fix entirely.
+                    if let Some(text_edits) = param_rename_edits(
+                        src,
+                        tree,
+                        record.handler.range,
+                        handler_param,
+                        target_param,
+                        Encoding::Utf8,
+                    ) {
+                        fixes.push(FileFix {
+                            uri: uri_str.clone(),
+                            diag_range: hp_range,
+                            path: path.clone(),
+                            edits: text_edits
+                                .into_iter()
+                                .map(|e| (e.range, e.new_text))
+                                .collect(),
+                        });
+                        renamed = true;
+                    }
+                    break;
                 }
-                if edit_distance(handler_param, target_param) > 2 {
-                    continue;
-                }
-                let hp_range = record
-                    .handler_param_ranges
-                    .get(idx)
-                    .copied()
-                    .unwrap_or_else(|| handler_param_range(record, handler_param));
+            }
+            if renamed {
+                continue;
+            }
+
+            let Some(insert) = &record.param_insert else {
+                continue;
+            };
+            for name in unbound_path_params {
                 fixes.push(FileFix {
                     uri: uri_str.clone(),
-                    diag_range: hp_range,
+                    diag_range: param_segment_range(record, name, Encoding::Utf8),
                     path: path.clone(),
-                    edit_range: hp_range,
-                    new_text: target_param.to_owned(),
+                    edits: vec![(
+                        Range {
+                            start: insert.position,
+                            end: insert.position,
+                        },
+                        format!("{}{name}: str{}", insert.before, insert.after),
+                    )],
                 });
-                break;
             }
         }
     }
@@ -156,8 +205,8 @@ pub fn apply_fixes_to_file(path: &PathBuf, edits: &[(Range, String)]) -> std::io
     });
 
     for (range, new_text) in sorted {
-        let start = position_to_offset(&content, range.start);
-        let end = position_to_offset(&content, range.end);
+        let start = position_to_offset(&content, range.start, Encoding::Utf8);
+        let end = position_to_offset(&content, range.end, Encoding::Utf8);
         if start > content.len() || end > content.len() || start > end {
             continue;
         }
@@ -170,45 +219,78 @@ pub fn apply_fixes_to_file(path: &PathBuf, edits: &[(Range, String)]) -> std::io
     std::fs::write(path, &content)
 }
 
-/// Convert an LSP Position (UTF-8 character = byte) to a byte offset in `content`.
-fn position_to_offset(content: &[u8], pos: Position) -> usize {
-    let mut current_line = 0u32;
-    let mut i = 0;
-    while i < content.len() {
-        if current_line == pos.line {
-            return (i + pos.character as usize).min(content.len());
-        }
-        if content[i] == b'\n' {
-            current_line += 1;
-        }
-        i += 1;
-    }
-    i
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{FileFacts, ParamInsert, PathConverter, PathParam, RouteRecord};
     use tower_lsp_server::ls_types::Position;
 
-    #[test]
-    fn position_to_offset_first_line() {
-        let content = b"hello\nworld\n";
-        assert_eq!(position_to_offset(content, Position::new(0, 0)), 0);
-        assert_eq!(position_to_offset(content, Position::new(0, 5)), 5);
+    fn state_with_route(
+        file: &std::path::Path,
+        handler_params: &[&str],
+        param_insert: Option<ParamInsert>,
+        path_param: &str,
+    ) -> std::sync::Arc<WorkspaceState> {
+        let uri = crate::uri::path_to_uri(file).unwrap();
+        let root = file.parent().unwrap();
+        let state = WorkspaceState::new(crate::config::load(root, None));
+        state
+            .file_facts
+            .insert(uri.clone(), FileFacts::new(uri.clone()));
+        let record = RouteRecord {
+            handler: crate::state::Location {
+                uri,
+                range: Range::default(),
+            },
+            resolved_path: ResolvedPath::Resolved("/x".to_owned()),
+            path_params: vec![PathParam {
+                name: path_param.to_owned(),
+                converter: PathConverter::Str,
+            }],
+            handler_params: handler_params.iter().map(|s| (*s).to_owned()).collect(),
+            param_insert,
+            handler_params_known: true,
+            ..RouteRecord::test_default()
+        };
+        let mut linked = crate::state::Linked::default();
+        linked
+            .route_index
+            .insert(crate::state::RouteId("k".to_owned()), vec![record]);
+        state.linked.store(std::sync::Arc::new(linked));
+        state
     }
 
     #[test]
-    fn position_to_offset_second_line() {
-        let content = b"hello\nworld\n";
-        assert_eq!(position_to_offset(content, Position::new(1, 0)), 6);
-        assert_eq!(position_to_offset(content, Position::new(1, 3)), 9);
+    fn missing_arg_fix_inserts_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.py");
+        std::fs::write(&file, "def h():\n    pass\n").unwrap();
+        let state = state_with_route(
+            &file,
+            &[],
+            Some(ParamInsert {
+                position: Position::new(0, 6),
+                before: String::new(),
+                after: String::new(),
+            }),
+            "item_id",
+        );
+        let fixes = collect_fixes(&state);
+        assert_eq!(fixes.len(), 1);
+        apply_fixes_to_file(&fixes[0].path, &fixes[0].edits).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "def h(item_id: str):\n    pass\n"
+        );
     }
 
     #[test]
-    fn position_to_offset_clamps_past_end() {
-        let content = b"hi";
-        assert_eq!(position_to_offset(content, Position::new(0, 100)), 2);
+    fn missing_arg_fix_skipped_without_insert_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.py");
+        std::fs::write(&file, "def h():\n    pass\n").unwrap();
+        let state = state_with_route(&file, &[], None, "item_id");
+        assert!(collect_fixes(&state).is_empty());
     }
 
     #[test]

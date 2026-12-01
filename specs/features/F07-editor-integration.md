@@ -2,7 +2,7 @@
 
 > **Status:** Draft
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-12
+> **Version:** 0.3   ·   **Last updated:** 2026-08-04
 >
 > **Purpose:** How the server reaches users: the Zed extension, Neovim and Helix configuration, and the Arch package.
 >
@@ -58,11 +58,13 @@ A README snippet — no plugin needed:
 ```lua
 -- nvim-lspconfig
 vim.lsp.config('fastapi_lsp', {
-  cmd = { 'fastapi-lsp', '--stdio' },
+  cmd = { 'fastapi-lsp', 'lsp' },
   filetypes = { 'python', 'html', 'htmldjango' },
-  root_markers = { 'pyproject.toml', '.git' },
+  root_markers = { 'pyproject.toml', 'fastapi-lsp.toml', '.git' },
 })
 vim.lsp.enable('fastapi_lsp')
+vim.lsp.codelens.enable(true)
+vim.lsp.inlay_hint.enable(true)
 ```
 
 The template filetypes are load-bearing: without them the server is never attached to `.html` buffers, and the template features ([F05](F05-templates.md), [F11](F11-completion.md), [F13](F13-navigation.md)) never fire inside templates.
@@ -75,7 +77,7 @@ A README snippet adding the server *alongside* the user's Python LSP — and to 
 # ~/.config/helix/languages.toml
 [language-server.fastapi-lsp]
 command = "fastapi-lsp"
-args = ["--stdio"]
+args = ["lsp"]
 
 [[language]]
 name = "python"
@@ -101,6 +103,14 @@ Most Python developers install tools with `pip`, not `cargo` — so the distribu
 - **mason.nvim registry submission** — so Neovim users get it through `:Mason` like their other servers.
 - **cargo-binstall-compatible release artifacts** — `cargo binstall fastapi-lsp` resolves prebuilt binaries instead of compiling.
 - **Arch `PKGBUILD`** building from source, and plain `cargo install` from crates.io.
+
+### 3.5 Capabilities the editor sees
+
+- **Push diagnostics only.** The server does not advertise `diagnosticProvider`; diagnostics are published on open, on change, and when dependent files change, and republished only when their content changes.
+- **Position encoding.** The server negotiates UTF-8 positions when the client offers them, otherwise UTF-16.
+- **File watching.** When the client supports dynamic registration for `workspace/didChangeWatchedFiles`, the server registers its watcher with that client; otherwise it uses a native file watcher.
+- **Commands.** Server-side commands are exposed through `workspace/executeCommand`: `fastapi-lsp.openFileAt`, `fastapi-lsp.showTestRefs`, `fastapi-lsp.showLocations`, `fastapi-lsp.routerRoutes`, `fastapi-lsp.depCycle`, `fastapi-lsp.modelRoutes`, and `fastapi-lsp.depOverrides`.
+- **Code lenses.** Served; the server supports code lens refresh requests.
 
 ## 4. Edge Cases & Failure Modes
 
@@ -128,5 +138,6 @@ README.md                         # Neovim / Helix snippets + troubleshooting
 
 ## 6. Changelog
 
+- **2026-08-04** — v0.3: resynced snippets with the shipped `editors/` configs. Neovim uses the `lsp` subcommand (`--stdio` is no longer a valid `lsp` flag), adds `fastapi-lsp.toml` as a root marker, and enables code lens and inlay hints. Helix uses `args = ["lsp"]`. New §3.5 documents the capabilities the server advertises to editors.
 - **2026-06-12** — v0.2: Zed opt-in settings + init-options passing, Helix first-server routing trade-off, template filetypes in every snippet, distribution channels — PyPI wheels via maturin, Zed registry, mason.nvim, cargo-binstall artifacts.
 - **2026-06-12** — Initial draft: Zed extension, Neovim/Helix snippets, PKGBUILD.

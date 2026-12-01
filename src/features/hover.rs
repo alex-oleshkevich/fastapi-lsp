@@ -1,54 +1,41 @@
 use tower_lsp_server::ls_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Uri};
 
-use crate::state::{EnvEntry, FileFacts, ResolvedPath, RouteRecord, WorkspaceState};
+use crate::state::{EnvEntry, ResolvedPath, RouteRecord, WorkspaceState};
 use crate::util::{is_secret_key, position_in_range};
 
+/// Route card, only while the cursor is on the decorator lines or the `def` line of a handler
+/// (not inside its body). A handler mounted several times lists every record.
 pub fn hover(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Hover> {
     let linked = state.linked.load();
-    let facts = state.file_facts.get(uri)?;
 
-    // Check if cursor is on a route handler or its decorator
-    let record = route_record_at(state, uri, pos, &facts)?;
-
-    let md = route_card(&linked, record);
-    Some(Hover {
-        contents: HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: md,
-        }),
-        range: None,
-    })
-}
-
-fn route_record_at(
-    state: &WorkspaceState,
-    uri: &Uri,
-    pos: Position,
-    _facts: &FileFacts,
-) -> Option<RouteRecord> {
-    let linked = state.linked.load();
-    // Find a RouteRecord whose handler range contains the position
-    linked
+    let mut records: Vec<&RouteRecord> = linked
         .route_index
         .values()
         .flat_map(|records| records.iter())
-        .find(|r| {
-            &r.handler.uri == uri
-                && position_in_range(pos, r.handler.range.start, r.handler.range.end)
-        })
-        .cloned()
+        .filter(|r| &r.handler.uri == uri && on_route_header(r, pos))
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    records.sort_by(|a, b| a.id.cmp(&b.id).then(a.ordinal.cmp(&b.ordinal)));
+
+    let cards: Vec<String> = records.into_iter().map(route_card).collect();
+    Some(make_hover(cards.join("\n\n---\n\n")))
 }
 
-fn route_card(_linked: &crate::state::Linked, record: RouteRecord) -> String {
-    let path_str = match &record.resolved_path {
-        ResolvedPath::Resolved(p) => p.clone(),
-        ResolvedPath::Unresolved => format!("⟨unresolved⟩{}", record.decorator_path),
-    };
+/// Cursor line is between the first decorator line and the `def` line (inclusive).
+fn on_route_header(r: &RouteRecord, pos: Position) -> bool {
+    let def_line = r.handler.range.start.line;
+    let first = r.block_range.start.line.min(def_line);
+    (first..=def_line).contains(&pos.line)
+}
 
-    let mut lines = vec![format!("**{}** `{}`", record.method, path_str)];
-    lines.push(String::new()); // blank line after heading
-
-    let chain_parts: Vec<String> = record
+/// `app `/api` → router `/v1`` — the include chain from the app down to the route's router.
+pub(crate) fn chain_line(record: &RouteRecord) -> Option<String> {
+    if record.chain.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = record
         .chain
         .iter()
         .map(|link| {
@@ -59,11 +46,35 @@ fn route_card(_linked: &crate::state::Linked, record: RouteRecord) -> String {
             }
         })
         .collect();
-    if !chain_parts.is_empty() {
-        lines.push(format!("- chain: {}", chain_parts.join(" → ")));
+    Some(parts.join(" → "))
+}
+
+fn route_card(record: &RouteRecord) -> String {
+    let path_str = match &record.resolved_path {
+        ResolvedPath::Resolved(p) => p.clone(),
+        ResolvedPath::Unresolved => format!("⟨unresolved⟩{}", record.decorator_path),
+    };
+
+    let mut lines = vec![format!("**{}** `{}`", record.method, path_str)];
+    lines.push(String::new()); // blank line after heading
+
+    if let Some(chain) = chain_line(record) {
+        lines.push(format!("- chain: {chain}"));
     }
 
-    if let Some(model) = &record.response_model {
+    if let Some(id) = &record.operation_id {
+        lines.push(format!("- operation id: `{id}`"));
+    }
+
+    if !record.tags.is_empty() {
+        lines.push(format!("- tags: {}", record.tags.join(", ")));
+    }
+
+    if let Some(model) = record
+        .response_model
+        .as_ref()
+        .or(record.return_annotation.as_ref())
+    {
         lines.push(format!("- response model: `{model}`"));
     }
 
@@ -492,7 +503,13 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
             handler_has_splat_args: false,
             handler_params_known: false,
         };
@@ -509,6 +526,7 @@ mod tests {
 
         let mut facts = FileFacts::new(uri.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "get_db".to_owned(),
             node_id: NodeId {
                 uri: uri.clone(),
@@ -556,6 +574,7 @@ mod tests {
         };
         let mut facts = FileFacts::new(uri.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "unused_dep".to_owned(),
             node_id: NodeId {
                 uri: uri.clone(),
@@ -605,6 +624,7 @@ mod tests {
 
         let mut facts = FileFacts::new(uri_app.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "get_db".to_owned(),
             node_id: NodeId {
                 uri: uri_app.clone(),
@@ -662,6 +682,7 @@ mod tests {
 
         let mut facts = FileFacts::new(uri_app.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "get_db".to_owned(),
             node_id: NodeId {
                 uri: uri_app.clone(),
@@ -720,6 +741,7 @@ mod tests {
 
         let mut facts = FileFacts::new(uri.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "_fetch_private_contract".to_owned(),
             node_id: NodeId {
                 uri: uri.clone(),
@@ -782,6 +804,7 @@ mod tests {
 
         let mut facts = FileFacts::new(uri.clone());
         facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "_fetch_contract".to_owned(),
             node_id: NodeId {
                 uri: uri.clone(),
@@ -828,7 +851,13 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
             handler_has_splat_args: false,
             handler_params_known: false,
         };
@@ -952,6 +981,7 @@ mod tests {
             app_name: "app".to_owned(),
             dependencies: vec![],
             range: inc_range,
+            ..Default::default()
         });
         state.file_facts.insert(main_uri.clone(), main_facts);
 
@@ -973,7 +1003,13 @@ mod tests {
             route_name_range: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            scope: None,
             handler_has_splat_args: false,
             handler_params_known: true,
         });
@@ -1002,7 +1038,13 @@ mod tests {
             path_quote_width: None,
             handler_params: vec![],
             handler_param_ranges: vec![],
-            params_insert_pos: None,
+            param_insert: None,
+            block_range: Range::default(),
+            operation_id: None,
+            operation_id_range: None,
+            tags: vec![],
+            param_markers: vec![],
+            root_app: None,
             handler_has_splat_args: false,
             handler_params_known: true,
         };
@@ -1019,5 +1061,91 @@ mod tests {
             md.contains("1 route"),
             "aliased router import must count routes from the declaring file; got: {md}"
         );
+    }
+
+    // ── route card (M1) ───────────────────────────────────────────────────────
+
+    fn card_state(
+        records: Vec<RouteRecord>,
+    ) -> (
+        Arc<crate::state::WorkspaceState>,
+        tower_lsp_server::ls_types::Uri,
+    ) {
+        let uri: tower_lsp_server::ls_types::Uri = "file:///app.py".parse().unwrap();
+        let state = make_state();
+        let mut linked = Linked::default();
+        for mut r in records {
+            r.handler = StateLocation {
+                uri: uri.clone(),
+                // `def` on line 3, body through line 6; decorator on line 2
+                range: Range::new(Position::new(3, 0), Position::new(6, 12)),
+            };
+            r.block_range = Range::new(Position::new(2, 0), Position::new(6, 12));
+            linked.route_index.entry(r.id.clone()).or_default().push(r);
+        }
+        state.linked.store(Arc::new(linked));
+        (state, uri)
+    }
+
+    fn md_of(h: tower_lsp_server::ls_types::Hover) -> String {
+        match h.contents {
+            tower_lsp_server::ls_types::HoverContents::Markup(m) => m.value,
+            _ => panic!("expected markup"),
+        }
+    }
+
+    #[test]
+    fn route_card_only_on_decorator_and_def_line() {
+        let (_, r) = make_route("h", "file:///app.py", vec![]);
+        let (state, uri) = card_state(vec![r]);
+        assert!(
+            super::hover(&state, &uri, Position::new(2, 3)).is_some(),
+            "decorator"
+        );
+        assert!(
+            super::hover(&state, &uri, Position::new(3, 5)).is_some(),
+            "def line"
+        );
+        assert!(
+            super::hover(&state, &uri, Position::new(5, 4)).is_none(),
+            "body"
+        );
+        assert!(
+            super::hover(&state, &uri, Position::new(1, 0)).is_none(),
+            "above"
+        );
+    }
+
+    #[test]
+    fn route_card_lists_chain_tags_and_every_mount() {
+        use crate::state::ChainLink;
+        let (_, base) = make_route("h", "file:///app.py", vec![]);
+        let mk = |ordinal: u32, resolved: &str, prefix: &str| RouteRecord {
+            ordinal,
+            resolved_path: ResolvedPath::Resolved(resolved.to_owned()),
+            chain: vec![
+                ChainLink {
+                    prefix: prefix.to_owned(),
+                    object_name: "app".to_owned(),
+                },
+                ChainLink {
+                    prefix: "/items".to_owned(),
+                    object_name: "router".to_owned(),
+                },
+            ],
+            tags: vec!["items".to_owned()],
+            ..base.clone()
+        };
+        let (state, uri) = card_state(vec![
+            mk(0, "/v1/items/h", "/v1"),
+            mk(1, "/v2/items/h", "/v2"),
+        ]);
+        let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
+        assert!(
+            md.contains("/v1/items/h") && md.contains("/v2/items/h"),
+            "{md}"
+        );
+        assert!(md.contains("- chain: app `/v1` → router `/items`"), "{md}");
+        assert!(md.contains("- tags: items"), "{md}");
     }
 }

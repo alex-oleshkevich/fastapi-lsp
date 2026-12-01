@@ -127,8 +127,9 @@ fn extract_mw_call(
     }
 
     let present_kwargs = extract_existing_kwargs(src, args);
-    let kwargs_start = first_positional_end(args);
+    let kwargs_start = first_positional_end(src, args, enc);
     facts.middlewares.push(MiddlewareCall {
+        from_constructor: false,
         app_name,
         source: MwSource::Class(class_name),
         range: range_from_node(call, src, enc),
@@ -205,6 +206,7 @@ fn extract_mw_decorator(
             .unwrap_or_default();
 
         facts.middlewares.push(MiddlewareCall {
+            from_constructor: false,
             app_name,
             source: MwSource::DecoratorFn(fn_name.clone()),
             range: range_from_node(expr, src, enc),
@@ -415,13 +417,13 @@ fn first_positional_node(args: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// Returns the position just past the first positional argument (i.e., where kwargs begin).
-fn first_positional_end(args: Node<'_>) -> Option<tower_lsp_server::ls_types::Position> {
+fn first_positional_end(
+    src: &[u8],
+    args: Node<'_>,
+    enc: crate::offset::Encoding,
+) -> Option<tower_lsp_server::ls_types::Position> {
     let node = first_positional_node(args)?;
-    let end = node.end_position();
-    Some(tower_lsp_server::ls_types::Position::new(
-        end.row as u32,
-        end.column as u32,
-    ))
+    Some(crate::offset::offset_to_position(src, node.end_byte(), enc))
 }
 
 fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
@@ -502,8 +504,9 @@ fn extract_from_app_constructor(
             continue;
         }
         let present_kwargs = extract_existing_kwargs(src, item_args);
-        let kwargs_start = first_positional_end(item_args);
+        let kwargs_start = first_positional_end(src, item_args, enc);
         facts.middlewares.push(MiddlewareCall {
+            from_constructor: true,
             app_name: app_name.clone(),
             source: MwSource::Class(class_name),
             range: range_from_node(item, src, enc),
@@ -666,5 +669,54 @@ class TimingMiddleware:
         assert_eq!(cls.kwargs[1].name, "log_slow");
         assert!(cls.kwargs[0].detail.is_some());
         assert!(cls.kwargs[1].detail.is_some());
+    }
+
+    #[test]
+    fn from_constructor_marks_only_constructor_entries() {
+        let facts = run(r#"
+app = FastAPI(middleware=[
+    Middleware(CORSMiddleware, allow_origins=["*"]),
+])
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+@app.middleware("http")
+async def add_timing(request, call_next):
+    return await call_next(request)
+"#);
+        let by_class = |name: &str| {
+            facts
+                .middlewares
+                .iter()
+                .find(|m| matches!(&m.source, MwSource::Class(n) if n == name))
+                .map(|m| m.from_constructor)
+        };
+        assert_eq!(by_class("CORSMiddleware"), Some(true));
+        assert_eq!(by_class("GZipMiddleware"), Some(false));
+        let decorator = facts
+            .middlewares
+            .iter()
+            .find(|m| matches!(&m.source, MwSource::DecoratorFn(_)))
+            .expect("decorator middleware recorded");
+        assert!(!decorator.from_constructor);
+    }
+
+    #[test]
+    fn kwargs_start_is_encoding_aware_on_non_ascii_line() {
+        // `é` is 2 UTF-8 bytes / 1 UTF-16 unit; `😀` is 4 bytes / 2 units.
+        let head = "s = \"é😀\"; app.add_middleware(CORSMiddleware";
+        let src = format!("{head}, allow_origins=[])");
+        let bytes = src.as_bytes();
+        let tree = parse_file(bytes);
+        for (enc, expected) in [
+            (crate::offset::Encoding::Utf8, head.len()),
+            (crate::offset::Encoding::Utf16, head.encode_utf16().count()),
+        ] {
+            let mut facts = FileFacts::new(uri());
+            extract(bytes, &tree, &mut facts, enc);
+            let ks = facts.middlewares[0]
+                .kwargs_start
+                .expect("kwargs_start should be set");
+            assert_eq!(ks.character, expected as u32, "{enc:?}");
+        }
     }
 }

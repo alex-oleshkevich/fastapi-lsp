@@ -9,13 +9,21 @@ Language server for FastAPI and Starlette — routes, `Depends()` graph, `url_fo
 
 | | |
 |---|---|
-| **Diagnostics** | param mismatches, shadowed routes, unincluded routers, `Depends(fn())`, dep cycles, broken `url_for`, missing templates, undefined env keys |
+| **Diagnostics** | param mismatches, shadowed routes, unincluded routers, `Depends(fn())`, dep cycles, broken `url_for`, missing templates, undefined env keys, include before routes, prefix without or with trailing slash, path param marker, duplicate operation IDs, missing settings env keys |
 | **Navigation** | test call → handler, `Depends()` chains both ways, template files, `.env` lines |
 | **Hover** | route card: resolved path, router chain, response model, deps, middleware |
-| **Completions** | route paths, `url_for` names, template paths, env keys |
+| **Completions** | route paths, `url_for` names, template paths, env keys; snippet stubs for routes, `Depends()` and `url_for` when the client supports snippets |
 | **Symbols** | `GET /api/books/{book_id}` in the symbol picker |
 | **Code lenses** | test count, dep usage, override count per handler |
+| **Linked editing** | `{item_id}` in a path and the handler's `item_id` parameter are edited together |
+| **Rename** | route `name=` (updates `url_for` and template references), path parameters, dependency functions; other symbols return no rename so pyright handles them |
+| **Call hierarchy** | incoming and outgoing calls over the `Depends()` graph |
+| **Highlight** | route name and `url_for` sites; path parameter and handler parameter, within one file |
+| **Implementation** | dependency → its `dependency_overrides` sites |
+| **File renames** | template renames rewrite `TemplateResponse("x.html")` and `{% extends %}` / `{% include %}` references (`workspace/willRenameFiles`) |
 | **`check` CLI** | same diagnostics as a linter — `fastapi-lsp check .` |
+
+Diagnostics are push-only: the server publishes them with `textDocument/publishDiagnostics` and does not offer pull diagnostics. They are republished only when their content changes. When the client does not support dynamic file-watch registration, the server watches project files itself.
 
 ## Installation
 
@@ -37,12 +45,19 @@ Or download a pre-built binary from the [releases page](https://github.com/alex-
 
 ```lua
 vim.lsp.config('fastapi_lsp', {
-  cmd = { 'fastapi-lsp', '--stdio' },
+  cmd = { 'fastapi-lsp', 'lsp' },
   filetypes = { 'python', 'html', 'htmldjango' },
-  root_markers = { 'pyproject.toml', '.git' },
+  root_markers = { 'pyproject.toml', 'fastapi-lsp.toml', '.git' },
+  -- init_options = { entrypoint = 'app/main.py', source_roots = { 'src' }, features = { code_lens = false } },
 })
 vim.lsp.enable('fastapi_lsp')
+
+-- Code lenses and inlay hints are opt-in in Neovim.
+vim.lsp.codelens.enable(true)
+vim.lsp.inlay_hint.enable(true)
 ```
+
+Neovim 0.12 has no document link UI, so the document-link feature is not visible there.
 
 ### Helix
 
@@ -50,7 +65,7 @@ vim.lsp.enable('fastapi_lsp')
 # ~/.config/helix/languages.toml
 [language-server.fastapi-lsp]
 command = "fastapi-lsp"
-args = ["--stdio"]
+args = ["lsp"]
 
 [[language]]
 name = "python"
@@ -65,16 +80,42 @@ name = "jinja"
 language-servers = ["fastapi-lsp"]
 ```
 
+Pyright is listed first, so its hover and goto stay primary for Python files and fastapi-lsp's hover and goto are not used there. Helix has no code lens or document link UI, so those features are not visible.
+
 ### Zed
 
-Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-lsp** and click Install. It activates automatically for Python, HTML, and Jinja2 files.
-
-To control server order alongside other language servers or pass initialization options, add to `~/.config/zed/settings.json`:
+Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-lsp** and click Install. The extension only declares the server; Zed starts a non-default language server only for languages that list it. Add the server to each language you want it on in `~/.config/zed/settings.json` (the `"..."` entry keeps Zed's default servers running):
 
 ```jsonc
 {
-  "languages": { "Python": { "language_servers": ["fastapi-lsp", "..."] } },
-  "lsp": { "fastapi-lsp": { "initialization_options": { "templates": ["app/templates"] } } }
+  "languages": {
+    "Python": { "language_servers": ["fastapi-lsp", "..."] },
+    "HTML": { "language_servers": ["fastapi-lsp", "..."] },
+    "Jinja2": { "language_servers": ["fastapi-lsp", "..."] }
+  }
+}
+```
+
+Without this, the server never starts.
+
+Configure the server under `lsp.fastapi-lsp.initialization_options`. This is the supported configuration path; the `settings` key is not a supported configuration path for this server:
+
+```jsonc
+{
+  "lsp": {
+    "fastapi-lsp": {
+      "initialization_options": { "templates": ["app/templates"] }
+    }
+  }
+}
+```
+
+Zed turns code lenses and inlay hints off by default. To see the lenses and hints, enable them:
+
+```jsonc
+{
+  "code_lens": "on",
+  "inlay_hints": { "enabled": true }
 }
 ```
 
@@ -110,6 +151,8 @@ Feature toggles — all `true` by default except `test_unknown_paths`:
 | `document_links` | `true` |
 | `test_unknown_paths` | `false` |
 
+Initialization options use the same keys. For example, `features = { code_lens = false }` turns code lenses off.
+
 ```toml
 # fastapi-lsp.toml
 entrypoint = "app/main.py"
@@ -129,10 +172,12 @@ ignore = [".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".playwright
 ## CLI
 
 ```
-fastapi-lsp lsp [--stdio | --tcp --address 127.0.0.1 --port 9257]
+fastapi-lsp lsp [--tcp --address 127.0.0.1 --port 9257]
 fastapi-lsp check PATH [--only CODES] [--ignore CODES] [--format text|json] [--fix]
 fastapi-lsp routes [PATH] [--format text|json]
 ```
+
+`fastapi-lsp lsp` serves over stdio by default; `--tcp` switches to TCP.
 
 ## Development
 

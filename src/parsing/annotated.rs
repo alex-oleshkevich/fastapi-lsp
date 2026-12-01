@@ -92,6 +92,28 @@ fn extract_params(
                     has_extra_args: false,
                 });
             }
+            "default_parameter" => {
+                // Untyped `user=Depends(verify_owner)`: no annotation to convert.
+                let (Some(name_node), Some(value_node)) = (
+                    param.child_by_field_name("name"),
+                    param.child_by_field_name("value"),
+                ) else {
+                    continue;
+                };
+                if !is_depends_call(src, value_node) {
+                    continue;
+                }
+                facts.annotated_params.push(AnnotatedParam {
+                    containing_func: func_name.to_owned(),
+                    param_name: node_text(src, name_node).to_owned(),
+                    is_annotated: false,
+                    annotation_range: range_from_node(name_node, src, enc),
+                    default_range: Some(range_from_node(value_node, src, enc)),
+                    type_text: String::new(),
+                    depends_text: node_text(src, value_node).to_owned(),
+                    has_extra_args: false,
+                });
+            }
             "typed_parameter" => {
                 let Some(name_node) = first_identifier(param) else {
                     continue;
@@ -160,6 +182,7 @@ fn first_identifier(node: Node<'_>) -> Option<Node<'_>> {
         .find(|c| c.kind() == "identifier")
 }
 
+/// `Depends(...)` and `Security(...)` (a `Depends` subclass) declare dependencies identically.
 fn is_depends_call(src: &[u8], node: Node<'_>) -> bool {
     if node.kind() != "call" {
         return false;
@@ -167,14 +190,15 @@ fn is_depends_call(src: &[u8], node: Node<'_>) -> bool {
     let Some(func) = node.child_by_field_name("function") else {
         return false;
     };
-    match func.kind() {
-        "identifier" => node_text(src, func) == "Depends",
+    let name = match func.kind() {
+        "identifier" => node_text(src, func),
         "attribute" => func
             .child_by_field_name("attribute")
-            .map(|a| node_text(src, a) == "Depends")
-            .unwrap_or(false),
-        _ => false,
-    }
+            .map(|a| node_text(src, a))
+            .unwrap_or(""),
+        _ => return false,
+    };
+    matches!(name, "Depends" | "Security")
 }
 
 /// For a `generic_type` node that is `Annotated[T, Depends(fn), ...]`, extract
@@ -439,6 +463,46 @@ mod tests {
                 .iter()
                 .any(|p| p.param_name == "project" && p.type_name == "CurrentProject"),
             "plain_typed_params must include project:CurrentProject"
+        );
+    }
+
+    #[test]
+    fn untyped_default_depends_param_recorded() {
+        let facts = extract_from("def view(user=Depends(verify_owner)): pass\n");
+        assert_eq!(facts.annotated_params.len(), 1);
+        let p = &facts.annotated_params[0];
+        assert_eq!(p.param_name, "user");
+        assert_eq!(p.containing_func, "view");
+        assert!(!p.is_annotated);
+        assert_eq!(p.depends_text, "Depends(verify_owner)");
+    }
+
+    #[test]
+    fn untyped_default_non_depends_ignored() {
+        let facts = extract_from("def view(user=None, n=Query(1)): pass\n");
+        assert!(facts.annotated_params.is_empty());
+    }
+
+    #[test]
+    fn security_default_treated_like_depends() {
+        let facts = extract_from("def view(user: User = Security(get_user, scopes=['a'])): pass\n");
+        assert_eq!(facts.annotated_params.len(), 1);
+        assert_eq!(facts.annotated_params[0].type_text, "User");
+    }
+
+    #[test]
+    fn security_inside_annotated_detected() {
+        let facts = extract_from("def view(user: Annotated[User, Security(get_user)]): pass\n");
+        assert_eq!(facts.annotated_params.len(), 1);
+        assert!(facts.annotated_params[0].is_annotated);
+    }
+
+    #[test]
+    fn security_annotated_alias_captured() {
+        let facts = extract_from("Me = Annotated[User, Security(get_user)]\n");
+        assert_eq!(
+            facts.dep_type_aliases.get("Me").map(|s| s.as_str()),
+            Some("get_user")
         );
     }
 }

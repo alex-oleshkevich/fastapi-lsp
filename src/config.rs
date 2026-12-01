@@ -8,13 +8,20 @@ pub const DEFAULT_IGNORED_SCAN_DIRECTORIES: &[&str] = &[
     ".codegraph",
     ".git",
     ".mypy_cache",
+    ".nox",
     ".playwright-mcp",
     ".pytest_cache",
     ".ruff_cache",
+    ".tox",
     ".venv",
     "__pycache__",
+    "build",
+    "dist",
+    "env",
     "node_modules",
+    "site-packages",
     "target",
+    "venv",
 ];
 
 fn default_scan_ignore() -> Vec<String> {
@@ -30,7 +37,6 @@ pub struct RawConfig {
     pub entrypoint: Option<String>,
     pub templates: Vec<String>,
     pub source_roots: Vec<String>,
-    pub env_files: Vec<String>,
     /// Env file basenames checked for required BaseSettings fields (settings/env-key-missing).
     pub settings_env_files: Vec<String>,
     pub process_env: bool,
@@ -49,7 +55,6 @@ impl Default for RawConfig {
             entrypoint: None,
             templates: vec![],
             source_roots: vec![],
-            env_files: vec![".env".into(), ".env.example".into()],
             settings_env_files: vec![".env".into(), ".env.example".into(), ".env.unittest".into()],
             process_env: false,
             process_env_show_values: false,
@@ -128,7 +133,6 @@ pub struct ResolvedConfig {
     pub entrypoint: Option<PathBuf>,
     pub template_roots: Vec<PathBuf>,
     pub source_roots: Vec<PathBuf>,
-    pub env_files: Vec<PathBuf>,
     /// Basenames of env files that must declare required BaseSettings fields.
     pub settings_env_files: Vec<String>,
     pub process_env: bool,
@@ -147,7 +151,6 @@ impl ResolvedConfig {
             entrypoint: None,
             template_roots: vec![],
             source_roots: vec![],
-            env_files: vec![".env".into(), ".env.example".into()],
             settings_env_files: vec![".env".into(), ".env.example".into(), ".env.unittest".into()],
             process_env: false,
             process_env_show_values: false,
@@ -211,10 +214,16 @@ pub fn load(workspace_root: &Path, init_options: Option<serde_json::Value>) -> R
     }
 
     // InitializationOptions / didChangeConfiguration (highest precedence, REQ-CFG-04/06)
-    if let Some(opts) = init_options {
-        match serde_json::from_value::<RawConfig>(opts) {
-            Ok(session_cfg) => merge(&mut raw, session_cfg),
-            Err(e) => tracing::warn!("initializationOptions parse error: {e}"),
+    if let Some(patch) = init_options {
+        match serde_json::to_value(&raw) {
+            Ok(mut merged) => {
+                deep_merge(&mut merged, patch);
+                match serde_json::from_value::<RawConfig>(merged) {
+                    Ok(cfg) => raw = cfg,
+                    Err(e) => tracing::warn!("initializationOptions parse error: {e}"),
+                }
+            }
+            Err(e) => tracing::warn!("config serialization error: {e}"),
         }
     }
 
@@ -230,9 +239,6 @@ fn merge(base: &mut RawConfig, over: RawConfig) {
     }
     if !over.source_roots.is_empty() {
         base.source_roots = over.source_roots;
-    }
-    if !over.env_files.is_empty() {
-        base.env_files = over.env_files;
     }
     if !over.settings_env_files.is_empty() {
         base.settings_env_files = over.settings_env_files;
@@ -265,6 +271,28 @@ fn merge(base: &mut RawConfig, over: RawConfig) {
     }
     if !over.scan.ignore.is_empty() {
         base.scan.ignore = over.scan.ignore;
+    }
+}
+
+/// Recursively merge `patch` over `base` key by key. Objects merge; any other value
+/// (including arrays) replaces the base value; `null` in the patch is ignored.
+pub fn deep_merge(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    continue;
+                }
+                match b.get_mut(&k) {
+                    Some(slot) => deep_merge(slot, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (_, serde_json::Value::Null) => {}
+        (slot, v) => *slot = v,
     }
 }
 
@@ -317,11 +345,6 @@ fn resolve(root: &Path, raw: RawConfig) -> ResolvedConfig {
                 .filter_map(|p| safe_join(root, p))
                 .collect()
         },
-        env_files: raw
-            .env_files
-            .iter()
-            .filter_map(|p| safe_join(root, p))
-            .collect(),
         settings_env_files: raw.settings_env_files,
         process_env: raw.process_env,
         process_env_show_values: raw.process_env_show_values,
@@ -669,5 +692,66 @@ entrypoint = "should/not/win.py"
             cfg.entrypoint.is_none(),
             "absolute entrypoint must be rejected"
         );
+    }
+
+    #[test]
+    fn overlay_merges_key_by_key_over_file_config() {
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("fastapi-lsp.toml"),
+            "templates = [\"own/tpl\"]\nprocess_env = true\n[features]\nhover = false\n",
+        )
+        .unwrap();
+        let opts = serde_json::json!({ "features": { "completion": false } });
+        let cfg = load(&dir, Some(opts));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.template_roots, vec![dir.join("own/tpl")]);
+        assert!(
+            cfg.process_env,
+            "file value must survive an unrelated overlay"
+        );
+        assert!(!cfg.features.hover, "file toggle must survive");
+        assert!(!cfg.features.completion, "overlay toggle must apply");
+        assert!(cfg.features.diagnostics);
+    }
+
+    #[test]
+    fn overlay_can_disable_file_enabled_flag() {
+        let dir = tmp_dir();
+        std::fs::write(dir.join("fastapi-lsp.toml"), "process_env = true\n").unwrap();
+        let cfg = load(&dir, Some(serde_json::json!({ "process_env": false })));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!cfg.process_env);
+    }
+
+    #[test]
+    fn deep_merge_ignores_null_and_replaces_arrays() {
+        let mut base = serde_json::json!({ "a": { "x": 1, "y": [1, 2] }, "b": 1 });
+        deep_merge(
+            &mut base,
+            serde_json::json!({ "a": { "y": [3] }, "b": null, "c": 2 }),
+        );
+        assert_eq!(
+            base,
+            serde_json::json!({ "a": { "x": 1, "y": [3] }, "b": 1, "c": 2 })
+        );
+    }
+
+    #[test]
+    fn default_scan_ignore_covers_virtualenvs_and_build_dirs() {
+        let cfg = ResolvedConfig::default_for_root(PathBuf::from("/p"));
+        for d in [
+            "venv",
+            "env",
+            "site-packages",
+            ".tox",
+            ".nox",
+            "build",
+            "dist",
+            ".venv",
+            "node_modules",
+        ] {
+            assert!(cfg.scan_ignore.iter().any(|s| s == d), "missing {d}");
+        }
     }
 }

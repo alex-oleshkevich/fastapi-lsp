@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tower_lsp_server::ls_types::{Range, Uri};
 use tree_sitter::{Node, Tree};
 
 use super::unquote;
+use crate::offset::{Encoding, offset_to_position};
 use crate::state::{
-    AppDecl, FileFacts, IncludeCall, Method, PrefixValue, RouteFact, RouterDecl, ViewResponseFact,
-    range_from_node,
+    AppDecl, FileFacts, IncludeCall, Method, ParamInsert, ParamMarker, PrefixValue, RouteFact,
+    RouterDecl, ViewResponseFact, range_from_node,
 };
 
 const ROUTE_METHODS: &[&str] = &[
@@ -19,199 +20,1159 @@ const ROUTE_METHODS: &[&str] = &[
     "head",
     "trace",
     "websocket",
+    "websocket_route",
     "api_route",
 ];
 
 const APP_CTORS: &[&str] = &["FastAPI", "Starlette"];
 const ROUTER_CTORS: &[&str] = &["APIRouter"];
 
-pub fn extract(src: &[u8], tree: &Tree, uri: &Uri, enc: crate::offset::Encoding) -> FileFacts {
-    let mut facts = FileFacts::new(uri.clone());
+/// Parameter default markers that move a handler parameter out of the path.
+const MARKER_KINDS: &[&str] = &["Query", "Body", "Header", "Cookie", "Form", "File"];
+
+/// Receiver names that are test doubles, never apps or routers (`@mock.patch(...)`).
+const MOCK_ROOTS: &[&str] = &["mock", "mocker", "monkeypatch", "unittest", "pytest"];
+/// Top-level modules whose imports are test doubles.
+const MOCK_MODULES: &[&str] = &["unittest", "mock", "pytest"];
+
+/// Maximum nesting of `routes=` lists followed through names and `Mount`s.
+const MAX_ROUTE_LIST_DEPTH: usize = 8;
+
+pub fn extract(src: &[u8], tree: &Tree, uri: &Uri, enc: Encoding) -> FileFacts {
     let root = tree.root_node();
 
-    // First pass: collect module-level string constants for prefix resolution
-    let constants = collect_module_constants(src, root);
+    // First pass: per-scope bindings (constants, instances, route lists), imports,
+    // known apps/routers and function/class definitions.
+    let mut tables = Tables::default();
+    tables.scopes.entry(root.id()).or_default();
+    tables.collect(src, root, root.id());
 
     // Second pass: extract facts
-    walk(src, root, &constants, &mut facts, enc);
-    facts
-}
-
-// ── String constant collection (all scopes) ──────────────────────────────────
-
-/// Collect all `NAME = "string"` / `NAME: type = "string"` assignments in the
-/// entire tree. This covers both module-level constants and function-local ones
-/// (e.g., `PREFIX = "/v2"` inside a factory), enabling prefix resolution at
-/// any nesting depth (REQ-ROUTE-12). When the same name is assigned different
-/// values at different scopes, last-write wins — an acceptable approximation
-/// for the common single-value-per-name case.
-fn collect_module_constants(src: &[u8], root: Node<'_>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    collect_constants_recursive(src, root, &mut map);
-    map
-}
-
-fn collect_constants_recursive(src: &[u8], node: Node<'_>, map: &mut HashMap<String, String>) {
-    match node.kind() {
-        "assignment" => {
-            maybe_collect_constant(src, node, map);
-            // Still recurse — an assignment's RHS could contain lambdas etc.
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_constants_recursive(src, child, map);
-            }
-        }
-        "expression_statement" => {
-            if let Some(inner) = node.child(0)
-                && inner.kind() == "assignment"
-            {
-                maybe_collect_constant(src, inner, map);
-            }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_constants_recursive(src, child, map);
-            }
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_constants_recursive(src, child, map);
-            }
-        }
-    }
-}
-
-fn maybe_collect_constant(src: &[u8], assign: Node<'_>, map: &mut HashMap<String, String>) {
-    // Plain:      PREFIX = "/api"           → left=identifier, right=string
-    // Annotated:  PREFIX: str = "/api"      → left=identifier, type=..., right=string
-    let lhs = match assign.child_by_field_name("left") {
-        Some(n) if n.kind() == "identifier" => n,
-        _ => return,
+    let mut extractor = Extractor {
+        src,
+        enc,
+        t: tables,
+        facts: FileFacts::new(uri.clone()),
+        frames: vec![Frame {
+            id: root.id(),
+            class: false,
+            name: None,
+        }],
+        depth: 0,
     };
-    let rhs = match assign.child_by_field_name("right") {
-        Some(n) => n,
-        None => return,
-    };
-    if let Some(s) = string_value(src, rhs) {
-        map.insert(node_text(src, lhs).to_owned(), s);
-    }
+    extractor.walk(root);
+    extractor.facts
 }
 
-// ── Main tree walker ──────────────────────────────────────────────────────────
+// ── First pass: scope tables ──────────────────────────────────────────────────
 
-fn walk(
-    src: &[u8],
-    node: Node<'_>,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    match node.kind() {
-        "decorated_definition" => {
-            extract_decorated_definition(src, node, consts, facts, enc);
-            // Don't recurse into it — the function body may contain nested defs
-        }
-        "assignment" => {
-            extract_assignment(src, node, consts, facts, enc);
-            recurse(src, node, consts, facts, enc);
-        }
-        "expression_statement" => {
-            if let Some(inner) = node.child(0) {
-                extract_expression(src, inner, consts, facts, enc);
+/// What a name is bound to in one scope. A name assigned more than once, or to anything
+/// not modelled here, is [`Binding::Other`], so it never resolves.
+#[derive(Clone)]
+enum Binding<'t> {
+    /// Assigned exactly once to a plain (non-f) string literal.
+    Const(String),
+    /// Assigned exactly once to a call `Class(...)`; holds the class name.
+    Instance(String),
+    /// Assigned exactly once to a list literal (e.g. a Starlette `routes` table).
+    List(Node<'t>),
+    Other,
+}
+
+#[derive(Default)]
+struct Tables<'t> {
+    /// Bindings per scope node id (module, function or class definition).
+    scopes: HashMap<usize, HashMap<String, Binding<'t>>>,
+    /// Class name → scope id of its body; `None` when the name is defined more than once.
+    classes: HashMap<String, Option<usize>>,
+    /// Function/class name → definition; `None` when the name is defined more than once.
+    defs: HashMap<String, Option<Node<'t>>>,
+    /// Local name → module path of every import.
+    imports: HashMap<String, String>,
+    /// Variables assigned from an app or router constructor (`app`, `self.router`).
+    known: HashSet<String>,
+}
+
+impl<'t> Tables<'t> {
+    fn bind(&mut self, scope: usize, name: &str, binding: Binding<'t>) {
+        use std::collections::hash_map::Entry;
+        match self.scopes.entry(scope).or_default().entry(name.to_owned()) {
+            Entry::Occupied(mut e) => {
+                e.insert(Binding::Other);
             }
-            recurse(src, node, consts, facts, enc);
-        }
-        _ => {
-            recurse(src, node, consts, facts, enc);
+            Entry::Vacant(e) => {
+                e.insert(binding);
+            }
         }
     }
-}
 
-fn recurse(
-    src: &[u8],
-    node: Node<'_>,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(src, child, consts, facts, enc);
-    }
-}
-
-// ── Decorated function: route decorators ─────────────────────────────────────
-
-fn extract_decorated_definition(
-    src: &[u8],
-    node: Node<'_>,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    // Find the function_definition child
-    let mut func_node = None;
-    let mut decorators = vec![];
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "decorator" => decorators.push(child),
-            "function_definition" | "async_function_definition" => func_node = Some(child),
+    fn bind_targets(&mut self, src: &[u8], target: Node<'t>, scope: usize) {
+        match target.kind() {
+            "identifier" => self.bind(scope, node_text(src, target), Binding::Other),
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+                let mut cursor = target.walk();
+                for child in target.named_children(&mut cursor) {
+                    self.bind_targets(src, child, scope);
+                }
+            }
             _ => {}
         }
     }
 
-    let func = match func_node {
-        Some(f) => f,
-        None => return,
-    };
-
-    let handler_name = match func.child_by_field_name("name") {
-        Some(n) => node_text(src, n).to_owned(),
-        None => return,
-    };
-    let handler_range = range_from_node(func, src, enc);
-    let (handler_params, handler_param_ranges, params_insert_pos, handler_has_splat_args) =
-        extract_handler_params(src, func, enc);
-    let return_annotation = extract_return_annotation(src, func);
-
-    let mut routes = vec![];
-    for decorator in decorators {
-        // decorator → '@' expr  (the expr is the second child)
-        let expr = match decorator.child(1) {
-            Some(e) => e,
-            None => continue,
-        };
-
-        if let Some(mut route) = try_route_decorator(
-            src,
-            expr,
-            consts,
-            &handler_name,
-            handler_range,
-            handler_params.clone(),
-            handler_param_ranges.clone(),
-            params_insert_pos,
-            handler_has_splat_args,
-            enc,
-        ) {
-            route.return_annotation = return_annotation.clone();
-            routes.push(route);
+    fn note_def(&mut self, src: &[u8], def: Node<'t>) {
+        if let Some(name) = def.child_by_field_name("name") {
+            self.defs
+                .entry(node_text(src, name).to_owned())
+                .and_modify(|e| *e = None)
+                .or_insert(Some(def));
         }
     }
 
-    if routes.is_empty() {
-        return;
+    fn collect(&mut self, src: &[u8], node: Node<'t>, scope: usize) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "function_definition" | "async_function_definition" => {
+                    self.note_def(src, child);
+                    if let Some(name) = child.child_by_field_name("name") {
+                        self.bind(scope, node_text(src, name), Binding::Other);
+                    }
+                    self.scopes.entry(child.id()).or_default();
+                    if let Some(params) = child.child_by_field_name("parameters") {
+                        let mut pc = params.walk();
+                        for param in params.named_children(&mut pc) {
+                            if let Some(name) = param_name(src, param) {
+                                self.bind(child.id(), name, Binding::Other);
+                            }
+                        }
+                    }
+                    self.collect(src, child, child.id());
+                }
+                "class_definition" => {
+                    self.note_def(src, child);
+                    if let Some(name) = child.child_by_field_name("name") {
+                        let name = node_text(src, name);
+                        self.bind(scope, name, Binding::Other);
+                        self.classes
+                            .entry(name.to_owned())
+                            .and_modify(|e| *e = None)
+                            .or_insert(Some(child.id()));
+                    }
+                    self.scopes.entry(child.id()).or_default();
+                    self.collect(src, child, child.id());
+                }
+                "assignment" => {
+                    self.collect_assignment(src, child, scope);
+                    self.collect(src, child, scope);
+                }
+                "augmented_assignment" => {
+                    if let Some(left) = child.child_by_field_name("left") {
+                        self.bind_targets(src, left, scope);
+                    }
+                }
+                "for_statement" => {
+                    if let Some(left) = child.child_by_field_name("left") {
+                        self.bind_targets(src, left, scope);
+                    }
+                    self.collect(src, child, scope);
+                }
+                "import_statement" | "import_from_statement" => {
+                    self.collect_import(src, child, scope);
+                }
+                "lambda" => {}
+                _ => self.collect(src, child, scope),
+            }
+        }
     }
 
-    facts.view_responses.push(ViewResponseFact {
-        has_no_content_status: routes.iter().any(|route| route.status_code == Some(204))
-            || has_unconditional_no_content_status(src, func),
-        non_none_return_ranges: extract_non_none_return_ranges(src, func, enc),
-    });
-    facts.routes.extend(routes);
+    fn collect_assignment(&mut self, src: &[u8], assign: Node<'t>, scope: usize) {
+        let Some(left) = assign.child_by_field_name("left") else {
+            return;
+        };
+        let Some(right) = assign.child_by_field_name("right") else {
+            return; // bare annotation `x: int` binds nothing
+        };
+        if right.kind() == "call"
+            && callee_name(src, right)
+                .is_some_and(|c| APP_CTORS.contains(&c) || ROUTER_CTORS.contains(&c))
+            && matches!(left.kind(), "identifier" | "attribute")
+        {
+            self.known.insert(node_text(src, left).to_owned());
+        }
+        if left.kind() == "identifier" {
+            let binding = match right.kind() {
+                "string" | "concatenated_string" => {
+                    string_value(src, right).map_or(Binding::Other, Binding::Const)
+                }
+                "list" => Binding::List(right),
+                "call" => callee_name(src, right)
+                    .map_or(Binding::Other, |c| Binding::Instance(c.to_owned())),
+                _ => Binding::Other,
+            };
+            self.bind(scope, node_text(src, left), binding);
+        } else {
+            self.bind_targets(src, left, scope);
+        }
+    }
+
+    fn collect_import(&mut self, src: &[u8], node: Node<'t>, scope: usize) {
+        let from_module = (node.kind() == "import_from_statement")
+            .then(|| node.child_by_field_name("module_name"))
+            .flatten()
+            .map(|n| node_text(src, n));
+        let mut cursor = node.walk();
+        for name in node.children_by_field_name("name", &mut cursor) {
+            let (local, path) = match name.kind() {
+                "aliased_import" => {
+                    let (Some(real), Some(alias)) = (
+                        name.child_by_field_name("name"),
+                        name.child_by_field_name("alias"),
+                    ) else {
+                        continue;
+                    };
+                    (
+                        node_text(src, alias),
+                        from_module.unwrap_or_else(|| node_text(src, real)),
+                    )
+                }
+                _ => {
+                    let text = node_text(src, name);
+                    match from_module {
+                        Some(module) => (text, module),
+                        None => (text.split('.').next().unwrap_or(text), text),
+                    }
+                }
+            };
+            self.imports.insert(local.to_owned(), path.to_owned());
+            self.bind(scope, local, Binding::Other);
+        }
+    }
 }
+
+/// Name bound by a function parameter node, if any.
+fn param_name<'a>(src: &'a [u8], param: Node<'_>) -> Option<&'a str> {
+    let first = match param.kind() {
+        "identifier" => return Some(node_text(src, param)),
+        "list_splat_pattern" | "dictionary_splat_pattern" => param.named_child(0)?,
+        "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
+            let first = param.child(0)?;
+            if matches!(
+                first.kind(),
+                "list_splat_pattern" | "dictionary_splat_pattern"
+            ) {
+                first.named_child(0)?
+            } else {
+                first
+            }
+        }
+        _ => return None,
+    };
+    (first.kind() == "identifier").then(|| node_text(src, first))
+}
+
+// ── Second pass: extraction ───────────────────────────────────────────────────
+
+struct Frame {
+    id: usize,
+    class: bool,
+    name: Option<String>,
+}
+
+struct Extractor<'a, 't> {
+    src: &'a [u8],
+    enc: Encoding,
+    t: Tables<'t>,
+    facts: FileFacts,
+    frames: Vec<Frame>,
+    /// Current nesting of `routes=` lists (guards against self-referencing tables).
+    depth: usize,
+}
+
+/// Handler function (or endpoint) a route is anchored on.
+struct Handler {
+    name: String,
+    range: Range,
+    block_range: Range,
+    /// Signature of the handler; `None` when the definition is not in this file.
+    sig: Option<HandlerSig>,
+}
+
+impl Handler {
+    fn apply(&self, route: &mut RouteFact) {
+        route.handler_name = self.name.clone();
+        route.handler_range = self.range;
+        route.block_range = self.block_range;
+        if let Some(sig) = &self.sig {
+            route.handler_params = sig.names.clone();
+            route.handler_param_ranges = sig.ranges.clone();
+            route.param_insert = sig.insert.clone();
+            route.handler_has_splat_args = sig.has_splat;
+            route.param_markers = sig.markers.clone();
+            route.handler_params_known = true;
+        }
+    }
+}
+
+impl<'a, 't> Extractor<'a, 't> {
+    // ── Scope-aware lookups ──────────────────────────────────────────────────
+
+    /// Enclosing function name; `None` at module (or class-in-module) level.
+    fn scope_name(&self) -> Option<String> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| !f.class && f.name.is_some())
+            .and_then(|f| f.name.clone())
+    }
+
+    /// Innermost binding of `name`. Class bodies are only visible from their own level.
+    fn lookup(&self, name: &str) -> Option<&Binding<'t>> {
+        let last = self.frames.len().checked_sub(1)?;
+        self.frames
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, f)| !f.class || *i == last)
+            .find_map(|(_, f)| self.t.scopes.get(&f.id).and_then(|m| m.get(name)))
+    }
+
+    /// `settings.X` where `settings = Settings()` (or `Settings.X`) and `Settings` is a class of
+    /// this file whose attribute `X` is assigned exactly once to a string literal.
+    fn resolve_attr(&self, node: Node<'_>) -> Option<String> {
+        if node.kind() != "attribute" {
+            return None;
+        }
+        let obj = node.child_by_field_name("object")?;
+        if obj.kind() != "identifier" {
+            return None;
+        }
+        let attr = node_text(self.src, node.child_by_field_name("attribute")?);
+        let obj_name = node_text(self.src, obj);
+        let class = match self.lookup(obj_name) {
+            Some(Binding::Instance(class)) => class.as_str(),
+            Some(Binding::Other) if self.t.classes.contains_key(obj_name) => obj_name,
+            _ => return None,
+        };
+        let scope = (*self.t.classes.get(class)?)?;
+        match self.t.scopes.get(&scope)?.get(attr)? {
+            Binding::Const(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// String value of an expression: a literal, a once-assigned constant, a settings
+    /// attribute, or an f-string whose every interpolation is a settings attribute.
+    fn resolve_str(&self, node: Node<'_>) -> Option<String> {
+        match node.kind() {
+            "string" => {
+                let raw = node_text(self.src, node);
+                if is_fstring(raw) {
+                    self.fstring_value(node, raw)
+                } else {
+                    Some(unquote(raw))
+                }
+            }
+            "concatenated_string" => {
+                let mut s = String::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "comment" => {}
+                        "string" => s.push_str(&self.resolve_str(child)?),
+                        _ => return None,
+                    }
+                }
+                Some(s)
+            }
+            "identifier" => match self.lookup(node_text(self.src, node)) {
+                Some(Binding::Const(s)) => Some(s.clone()),
+                _ => None,
+            },
+            "attribute" => self.resolve_attr(node),
+            _ => None,
+        }
+    }
+
+    fn fstring_value(&self, node: Node<'_>, raw: &str) -> Option<String> {
+        let (prefix_len, quote_len) = quote_lens(raw);
+        let start = node.start_byte() + prefix_len + quote_len;
+        let end = node.end_byte().checked_sub(quote_len)?;
+        let mut out = String::new();
+        let mut at = start;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "interpolation" => {
+                    if child.child_by_field_name("type_conversion").is_some()
+                        || child.child_by_field_name("format_specifier").is_some()
+                    {
+                        return None;
+                    }
+                    out.push_str(utf8_slice(self.src, at, child.start_byte())?);
+                    let expr = child.child_by_field_name("expression")?;
+                    out.push_str(&self.resolve_attr(expr)?);
+                    at = child.end_byte();
+                }
+                "escape_interpolation" => return None,
+                _ => {}
+            }
+        }
+        out.push_str(utf8_slice(self.src, at, end)?);
+        Some(out)
+    }
+
+    fn prefix_value(&self, node: Node<'_>) -> PrefixValue {
+        self.resolve_str(node)
+            .map_or(PrefixValue::Unresolved, PrefixValue::Literal)
+    }
+
+    /// Range of a plain string literal's content (excluding prefix and quotes).
+    fn literal_content_range(&self, node: Node<'_>) -> Option<Range> {
+        if node.kind() != "string" {
+            return None;
+        }
+        let raw = node_text(self.src, node);
+        if is_fstring(raw) {
+            return None;
+        }
+        let (prefix_len, quote_len) = quote_lens(raw);
+        let start = node.start_byte() + prefix_len + quote_len;
+        let end = node.end_byte().checked_sub(quote_len)?;
+        (start <= end).then(|| Range {
+            start: offset_to_position(self.src, start, self.enc),
+            end: offset_to_position(self.src, end, self.enc),
+        })
+    }
+
+    fn range(&self, node: Node<'_>) -> Range {
+        range_from_node(node, self.src, self.enc)
+    }
+
+    // ── Receivers ────────────────────────────────────────────────────────────
+
+    fn is_mock_receiver(&self, obj: Node<'_>) -> bool {
+        let text = node_text(self.src, obj);
+        let root = text.split(['.', '(']).next().unwrap_or("");
+        MOCK_ROOTS.contains(&root)
+            || self.t.imports.get(root).is_some_and(|module| {
+                MOCK_MODULES.contains(&module.split('.').next().unwrap_or(""))
+            })
+    }
+
+    /// True when `@obj.<method>(...)` may register a route: never a test double, and the
+    /// ambiguous `patch` only on a known/imported/`self` receiver.
+    fn receiver_ok(&self, obj: Node<'_>, method: &str) -> bool {
+        if !matches!(obj.kind(), "identifier" | "attribute") || self.is_mock_receiver(obj) {
+            return false;
+        }
+        if method != "patch" {
+            return true;
+        }
+        let text = node_text(self.src, obj);
+        let root = text.split('.').next().unwrap_or("");
+        self.t.known.contains(text) || root == "self" || self.t.imports.contains_key(root)
+    }
+
+    // ── Walker ───────────────────────────────────────────────────────────────
+
+    fn walk(&mut self, node: Node<'t>) {
+        match node.kind() {
+            "decorated_definition" => self.extract_decorated_definition(node),
+            "function_definition" | "async_function_definition" => {
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| node_text(self.src, n).to_owned());
+                self.frames.push(Frame {
+                    id: node.id(),
+                    class: false,
+                    name,
+                });
+                self.recurse(node);
+                self.frames.pop();
+            }
+            "class_definition" => {
+                self.frames.push(Frame {
+                    id: node.id(),
+                    class: true,
+                    name: None,
+                });
+                self.recurse(node);
+                self.frames.pop();
+            }
+            "assignment" => {
+                self.extract_assignment(node);
+                self.recurse(node);
+            }
+            "expression_statement" => {
+                if let Some(inner) = node.child(0) {
+                    self.extract_expression(inner);
+                }
+                self.recurse(node);
+            }
+            _ => self.recurse(node),
+        }
+    }
+
+    fn recurse(&mut self, node: Node<'t>) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.walk(child);
+        }
+    }
+
+    // ── Decorated function: route decorators ─────────────────────────────────
+
+    fn extract_decorated_definition(&mut self, node: Node<'t>) {
+        let Some(definition) = node.child_by_field_name("definition") else {
+            return;
+        };
+        if matches!(
+            definition.kind(),
+            "function_definition" | "async_function_definition"
+        ) {
+            self.extract_decorated_routes(node, definition);
+        }
+        // Factories (`@lru_cache def create_app()`) and decorated classes (`@cbv(router)`)
+        // contain apps, routers, includes and routes of their own.
+        self.walk(definition);
+    }
+
+    fn extract_decorated_routes(&mut self, decorated: Node<'_>, func: Node<'_>) {
+        let Some(name_node) = func.child_by_field_name("name") else {
+            return;
+        };
+        let handler = Handler {
+            name: node_text(self.src, name_node).to_owned(),
+            range: self.range(func),
+            block_range: self.range(decorated),
+            sig: Some(extract_handler_sig(self.src, func, self.enc)),
+        };
+        let return_annotation = extract_return_annotation(self.src, func);
+
+        let mut routes = vec![];
+        let mut cursor = decorated.walk();
+        for decorator in decorated.children(&mut cursor) {
+            if decorator.kind() != "decorator" {
+                continue;
+            }
+            // decorator → '@' expr  (the expr is the second child)
+            let Some(expr) = decorator.child(1) else {
+                continue;
+            };
+            if let Some(mut route) = self.route_from_decorator(expr, &handler) {
+                route.return_annotation = return_annotation.clone();
+                routes.push(route);
+            }
+        }
+
+        if routes.is_empty() {
+            return;
+        }
+
+        self.facts.view_responses.push(ViewResponseFact {
+            has_no_content_status: routes.iter().any(|route| route.status_code == Some(204))
+                || has_unconditional_no_content_status(self.src, func),
+            non_none_return_ranges: extract_non_none_return_ranges(self.src, func, self.enc),
+        });
+        self.facts.routes.extend(routes);
+    }
+
+    fn route_from_decorator(&self, expr: Node<'_>, handler: &Handler) -> Option<RouteFact> {
+        // @obj.method(path, ...) → expr is a call
+        if expr.kind() != "call" {
+            return None;
+        }
+        let callee = expr.child_by_field_name("function")?;
+        if callee.kind() != "attribute" {
+            return None;
+        }
+        let obj = callee.child_by_field_name("object")?;
+        let method_name = node_text(self.src, callee.child_by_field_name("attribute")?);
+        if !ROUTE_METHODS.contains(&method_name) || !self.receiver_ok(obj, method_name) {
+            return None;
+        }
+        let args = expr.child_by_field_name("arguments")?;
+        let methods = match method_name {
+            "api_route" => {
+                extract_methods_kwarg(self.src, args).unwrap_or_else(|| vec![Method::Get])
+            }
+            "websocket" | "websocket_route" => vec![Method::WebSocket],
+            other => vec![method_from_name(other)?],
+        };
+        let mut route = self.base_route(args, node_text(self.src, obj));
+        route.methods = methods;
+        handler.apply(&mut route);
+        Some(route)
+    }
+
+    /// Route fields shared by every registration form; the caller sets methods and handler.
+    fn base_route(&self, args: Node<'_>, object_name: &str) -> RouteFact {
+        let (path, path_range, path_quote_width) = self.path_arg(args);
+        let (response_model, response_model_range) =
+            extract_response_model_kwarg(self.src, args, self.enc);
+        let (route_name, route_name_range) = self.kwarg_name(args, "name");
+        let (operation_id, operation_id_range) = self.kwarg_name(args, "operation_id");
+        RouteFact {
+            object_name: object_name.to_owned(),
+            path,
+            path_range,
+            path_quote_width,
+            response_model,
+            response_model_range,
+            status_code: extract_kwarg_u16(self.src, args),
+            dependencies: extract_dependencies_kwarg(self.src, args),
+            route_name,
+            route_name_range,
+            operation_id,
+            operation_id_range,
+            tags: extract_string_list_kwarg(self.src, args, "tags"),
+            scope: self.scope_name(),
+            ..Default::default()
+        }
+    }
+
+    // ── Assignments: APIRouter, FastAPI, Starlette ───────────────────────────
+
+    fn extract_assignment(&mut self, node: Node<'_>) {
+        // lhs = rhs
+        // Accept both plain identifiers (`router = APIRouter()`) and
+        // `self.attr` attribute assignments (`self.router = APIRouter()`), REQ-ROUTE-13.
+        let Some(lhs) = node.child_by_field_name("left").or_else(|| node.child(0)) else {
+            return;
+        };
+        let var_name = match lhs.kind() {
+            "identifier" => node_text(self.src, lhs).to_owned(),
+            "attribute" => {
+                // Only handle `self.X` — other attribute assignments are too dynamic.
+                let obj = lhs
+                    .child_by_field_name("object")
+                    .map(|n| node_text(self.src, n))
+                    .unwrap_or("");
+                let attr = lhs
+                    .child_by_field_name("attribute")
+                    .map(|n| node_text(self.src, n))
+                    .unwrap_or("");
+                if obj != "self" || attr.is_empty() {
+                    return;
+                }
+                format!("self.{attr}")
+            }
+            _ => return,
+        };
+        let Some(rhs) = node.child_by_field_name("right").or_else(|| node.child(2)) else {
+            return;
+        };
+        if rhs.kind() != "call" {
+            return;
+        }
+        let Some(callee) = callee_name(self.src, rhs) else {
+            return;
+        };
+        let is_app = APP_CTORS.contains(&callee);
+        if !is_app && !ROUTER_CTORS.contains(&callee) {
+            return;
+        }
+
+        let range = self.range(lhs);
+        let args = rhs.child_by_field_name("arguments");
+        let dependencies = args.map_or_else(Vec::new, |a| extract_dependencies_kwarg(self.src, a));
+        let tags = args.map_or_else(Vec::new, |a| extract_string_list_kwarg(self.src, a, "tags"));
+        if let Some(args) = args {
+            self.extract_table_routes(args, &var_name);
+        }
+        let scope = self.scope_name();
+        if is_app {
+            self.facts.apps.push(AppDecl {
+                name: var_name,
+                dependencies,
+                tags,
+                scope,
+                range,
+            });
+        } else {
+            let (prefix, prefix_range) = match args {
+                Some(a) => self.prefix_kwarg(a, "prefix"),
+                None => (PrefixValue::Literal(String::new()), None),
+            };
+            self.facts.routers.push(RouterDecl {
+                name: var_name,
+                prefix,
+                prefix_range,
+                tags,
+                dependencies,
+                scope,
+                range,
+            });
+        }
+    }
+
+    // ── Table-style routes: routes=[Route(...), WebSocketRoute(...)] ─────────
+
+    fn extract_table_routes(&mut self, args: Node<'_>, app_name: &str) {
+        if let Some(routes_val) = find_kwarg_node(self.src, args, "routes") {
+            self.extract_route_list(routes_val, app_name);
+        }
+    }
+
+    /// Entries of a `routes=` value: a list/tuple literal or a name bound once to a list.
+    fn extract_route_list(&mut self, val: Node<'_>, app_name: &str) {
+        if self.depth >= MAX_ROUTE_LIST_DEPTH {
+            return;
+        }
+        let named = match val.kind() {
+            "identifier" => match self.lookup(node_text(self.src, val)) {
+                Some(Binding::List(list)) => Some(*list),
+                _ => return,
+            },
+            "list" | "tuple" => None,
+            _ => return,
+        };
+        let list = named.unwrap_or(val);
+        self.depth += 1;
+        let mut cursor = list.walk();
+        for child in list.named_children(&mut cursor) {
+            if child.kind() == "call" {
+                self.route_entry(child, app_name);
+            }
+        }
+        self.depth -= 1;
+    }
+
+    fn route_entry(&mut self, call: Node<'_>, app_name: &str) {
+        let Some(name) = callee_name(self.src, call) else {
+            return;
+        };
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return;
+        };
+        let routes = match name {
+            "Route" => self.endpoint_routes(call, args, app_name, false, false),
+            "APIRoute" => self.endpoint_routes(call, args, app_name, false, true),
+            "WebSocketRoute" => self.endpoint_routes(call, args, app_name, true, false),
+            "APIWebSocketRoute" => self.endpoint_routes(call, args, app_name, true, true),
+            "Mount" => {
+                self.extract_mount(call, args, app_name);
+                return;
+            }
+            _ => return,
+        };
+        self.facts.routes.extend(routes);
+    }
+
+    /// Routes registered by `call(path, endpoint, ...)`: `Route`, `APIRoute`, `add_route`,
+    /// `add_api_route`, and the websocket variants. `api` marks FastAPI registrations, whose
+    /// endpoint parameters are validated against the path when the definition is local.
+    fn endpoint_routes(
+        &self,
+        call: Node<'_>,
+        args: Node<'_>,
+        app_name: &str,
+        websocket: bool,
+        api: bool,
+    ) -> Vec<RouteFact> {
+        let Some(endpoint) =
+            positional_arg(args, 1).or_else(|| find_kwarg_node(self.src, args, "endpoint"))
+        else {
+            return vec![];
+        };
+        let Some(handler) = self.endpoint_handler(endpoint, call, api) else {
+            return vec![];
+        };
+        let mut base = self.base_route(args, app_name);
+        handler.apply(&mut base);
+        // Starlette's runtime default is None (all methods), but the spec (REQ-STAR-01)
+        // calls for GET as the LSP default — intentional, not a bug.
+        let methods = if websocket {
+            vec![Method::WebSocket]
+        } else {
+            extract_methods_kwarg(self.src, args).unwrap_or_else(|| vec![Method::Get])
+        };
+        methods
+            .into_iter()
+            .map(|method| RouteFact {
+                methods: vec![method],
+                ..base.clone()
+            })
+            .collect()
+    }
+
+    /// Anchor a registered endpoint on its definition when that is unambiguous in this file;
+    /// otherwise on the endpoint expression itself.
+    fn endpoint_handler(
+        &self,
+        endpoint: Node<'_>,
+        call: Node<'_>,
+        with_params: bool,
+    ) -> Option<Handler> {
+        if !matches!(endpoint.kind(), "identifier" | "attribute") {
+            return None;
+        }
+        let name = node_text(self.src, endpoint).to_owned();
+        let block_range = self.range(call);
+        let def = (endpoint.kind() == "identifier")
+            .then(|| self.t.defs.get(name.as_str()).copied().flatten())
+            .flatten();
+        let Some(def) = def else {
+            return Some(Handler {
+                name,
+                range: self.range(endpoint),
+                block_range,
+                sig: None,
+            });
+        };
+        let sig = (with_params && def.kind() != "class_definition")
+            .then(|| extract_handler_sig(self.src, def, self.enc));
+        Some(Handler {
+            name,
+            range: self.range(def),
+            block_range,
+            sig,
+        })
+    }
+
+    /// Extract a `Mount(...)` / `app.mount(...)` call.
+    ///
+    /// Cases:
+    /// - `Mount(path, routes=[...])` → flatten nested route list with prefix prepended.
+    /// - target is a name or dotted attribute (`sub`, `x.app`) → mount include.
+    /// - target is a call (`StaticFiles(...)`) → terminal mount route.
+    fn extract_mount(&mut self, call: Node<'_>, args: Node<'_>, app_name: &str) {
+        let path = path_node(self.src, args);
+        let prefix = path.map_or(PrefixValue::Unresolved, |n| self.prefix_value(n));
+        let prefix_range = path.and_then(|n| self.literal_content_range(n));
+        let mount_name = self.kwarg_name(args, "name").0;
+
+        // `routes=` kwarg: nested route list — flatten with prefix prepended.
+        if let Some(routes_val) = find_kwarg_node(self.src, args, "routes") {
+            let before = self.facts.routes.len();
+            self.extract_route_list(routes_val, app_name);
+            for route in self.facts.routes[before..].iter_mut() {
+                route.path = prepend_prefix(&prefix, &route.path);
+            }
+            return;
+        }
+
+        // `app=` kwarg (positional arg 2 is also checked for compatibility).
+        let Some(app_val) =
+            find_kwarg_node(self.src, args, "app").or_else(|| positional_arg(args, 1))
+        else {
+            return;
+        };
+
+        match app_val.kind() {
+            "identifier" | "attribute" => {
+                self.facts.includes.push(IncludeCall {
+                    target: node_text(self.src, app_val).to_owned(),
+                    prefix,
+                    prefix_range,
+                    app_name: app_name.to_owned(),
+                    is_mount: true,
+                    mount_name,
+                    scope: self.scope_name(),
+                    range: self.range(call),
+                    ..Default::default()
+                });
+            }
+            "call" => {
+                // Terminal mount (StaticFiles, plain ASGI app, etc.)
+                let handler_name = mount_name.clone().unwrap_or_else(|| {
+                    node_text(
+                        self.src,
+                        app_val.child_by_field_name("function").unwrap_or(app_val),
+                    )
+                    .to_owned()
+                });
+                self.facts.routes.push(RouteFact {
+                    handler_name,
+                    handler_range: self.range(app_val),
+                    object_name: app_name.to_owned(),
+                    methods: vec![Method::Mount],
+                    path: prefix,
+                    route_name: mount_name,
+                    block_range: self.range(call),
+                    scope: self.scope_name(),
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // ── Expression statements: include_router, app.mount, app.add_route ──────
+
+    fn extract_expression(&mut self, node: Node<'_>) {
+        if node.kind() != "call" {
+            return;
+        }
+        let Some(callee) = node.child_by_field_name("function") else {
+            return;
+        };
+        if callee.kind() != "attribute" {
+            return;
+        }
+        let Some(obj) = callee.child_by_field_name("object") else {
+            return;
+        };
+        if self.is_mock_receiver(obj) {
+            return;
+        }
+        let attr_name = callee
+            .child_by_field_name("attribute")
+            .map(|n| node_text(self.src, n))
+            .unwrap_or("");
+        let Some(args) = node.child_by_field_name("arguments") else {
+            return;
+        };
+        let app_name = node_text(self.src, obj).to_owned();
+
+        match attr_name {
+            "include_router" => {
+                let target = positional_arg(args, 0)
+                    .or_else(|| find_kwarg_node(self.src, args, "router"))
+                    .map(|n| node_text(self.src, n).to_owned())
+                    .unwrap_or_default();
+                let (prefix, prefix_range) = self.prefix_kwarg(args, "prefix");
+                self.facts.includes.push(IncludeCall {
+                    target,
+                    prefix,
+                    prefix_range,
+                    app_name,
+                    dependencies: extract_dependencies_kwarg(self.src, args),
+                    tags: extract_string_list_kwarg(self.src, args, "tags"),
+                    scope: self.scope_name(),
+                    range: self.range(node),
+                    ..Default::default()
+                });
+            }
+            "mount" => self.extract_mount(node, args, &app_name),
+            "add_route" => {
+                let routes = self.endpoint_routes(node, args, &app_name, false, false);
+                self.facts.routes.extend(routes);
+            }
+            "add_api_route" => {
+                let routes = self.endpoint_routes(node, args, &app_name, false, true);
+                self.facts.routes.extend(routes);
+            }
+            "add_websocket_route" => {
+                let routes = self.endpoint_routes(node, args, &app_name, true, false);
+                self.facts.routes.extend(routes);
+            }
+            "add_api_websocket_route" => {
+                let routes = self.endpoint_routes(node, args, &app_name, true, true);
+                self.facts.routes.extend(routes);
+            }
+            _ => {}
+        }
+    }
+
+    // ── Argument helpers ─────────────────────────────────────────────────────
+
+    /// Returns the path value, optional source range, and optional quote-prefix width.
+    /// The quote-prefix width is the UTF-16 width of the string prefix+opening-quote(s)
+    /// (e.g. `"` → 1, `r"` → 2, `"""` → 3). `None` for constant/variable paths.
+    fn path_arg(&self, args: Node<'_>) -> (PrefixValue, Option<Range>, Option<u32>) {
+        let Some(node) = path_node(self.src, args) else {
+            return (PrefixValue::Unresolved, None, None);
+        };
+        if node.kind() == "string" {
+            let raw = node_text(self.src, node);
+            let range = Some(self.range(node));
+            let qw = Some(string_quote_prefix_width(raw));
+            return match (is_fstring(raw), self.resolve_str(node)) {
+                (false, Some(s)) => (PrefixValue::Literal(s), range, qw),
+                // Resolved f-string: its source offsets don't map onto the value.
+                (true, Some(s)) => (PrefixValue::Literal(s), None, None),
+                (_, None) => (PrefixValue::Unresolved, range, qw),
+            };
+        }
+        (self.prefix_value(node), None, None)
+    }
+
+    /// Value and literal-content range of a prefix-like kwarg. An absent kwarg is the empty
+    /// prefix; a present one that cannot be resolved is `Unresolved`.
+    fn prefix_kwarg(&self, args: Node<'_>, kwarg: &str) -> (PrefixValue, Option<Range>) {
+        match find_kwarg_node(self.src, args, kwarg) {
+            Some(val) => (self.prefix_value(val), self.literal_content_range(val)),
+            None => (PrefixValue::Literal(String::new()), None),
+        }
+    }
+
+    /// `kwarg=` string value (literal, constant or settings attribute) and, for a plain string
+    /// literal, its source range. `None` when the value is not statically known.
+    fn kwarg_name(&self, args: Node<'_>, kwarg: &str) -> (Option<String>, Option<Range>) {
+        let Some(val) = find_kwarg_node(self.src, args, kwarg) else {
+            return (None, None);
+        };
+        let Some(name) = self.resolve_str(val) else {
+            return (None, None);
+        };
+        let plain = val.kind() == "string" && !is_fstring(node_text(self.src, val));
+        let range = plain.then(|| self.range(val));
+        (Some(name), range)
+    }
+}
+
+// ── Handler signature ─────────────────────────────────────────────────────────
+
+#[derive(Default, Clone)]
+struct HandlerSig {
+    names: Vec<String>,
+    /// Aligned with `names`.
+    ranges: Vec<Range>,
+    insert: Option<ParamInsert>,
+    has_splat: bool,
+    markers: Vec<ParamMarker>,
+}
+
+/// Parameter names (skipping `self`/`cls`), splat presence, `Query()`-style markers and the
+/// edit that appends a new parameter, for a function_definition node.
+///
+/// The insert edit keeps the signature valid Python: a new parameter has no default, so it goes
+/// before the first parameter that has a default, a splat or the bare `*`; otherwise just before
+/// the closing `)`, with a leading `, ` unless the list is empty or ends with a comma.
+fn extract_handler_sig(src: &[u8], func: Node<'_>, enc: Encoding) -> HandlerSig {
+    let mut sig = HandlerSig::default();
+    let Some(params) = func.child_by_field_name("parameters") else {
+        return sig;
+    };
+
+    let mut first_special: Option<Node<'_>> = None;
+    let mut has_last = false;
+    let mut trailing_comma = false;
+
+    let mut cursor = params.walk();
+    for child in params.children(&mut cursor) {
+        let kind = child.kind();
+        match kind {
+            "(" | ")" | "comment" => continue,
+            "," => {
+                trailing_comma = true;
+                continue;
+            }
+            _ => {}
+        }
+        trailing_comma = false;
+        has_last = true;
+        let mut special = false;
+        match kind {
+            "identifier" => sig.push_name(src, child, enc),
+            "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
+                match child.child(0).map(|n| n.kind()) {
+                    Some("identifier") => {
+                        if let Some(first) = child.child(0) {
+                            sig.push_name(src, first, enc);
+                            collect_markers(src, child, node_text(src, first), enc, &mut sig);
+                        }
+                    }
+                    Some("list_splat_pattern" | "dictionary_splat_pattern") => {
+                        sig.has_splat = true;
+                        special = true;
+                    }
+                    _ => {}
+                }
+                if kind != "typed_parameter" {
+                    special = true;
+                }
+            }
+            "list_splat_pattern" | "dictionary_splat_pattern" => {
+                sig.has_splat = true;
+                special = true;
+            }
+            "keyword_separator" => special = true,
+            _ => {}
+        }
+        if special && first_special.is_none() {
+            first_special = Some(child);
+        }
+    }
+
+    if !params.has_error()
+        && let Some(close) = params.child(params.child_count().saturating_sub(1))
+        && close.kind() == ")"
+    {
+        let at = |n: Node<'_>| offset_to_position(src, n.start_byte(), enc);
+        sig.insert = Some(match first_special {
+            Some(node) => ParamInsert {
+                position: at(node),
+                before: String::new(),
+                after: ", ".to_owned(),
+            },
+            None => ParamInsert {
+                position: at(close),
+                before: String::from(if !has_last || trailing_comma {
+                    ""
+                } else {
+                    ", "
+                }),
+                after: String::new(),
+            },
+        });
+    }
+    sig
+}
+
+impl HandlerSig {
+    fn push_name(&mut self, src: &[u8], node: Node<'_>, enc: Encoding) {
+        let name = node_text(src, node);
+        if name != "self" && name != "cls" {
+            self.names.push(name.to_owned());
+            self.ranges.push(range_from_node(node, src, enc));
+        }
+    }
+}
+
+fn marker_kind(src: &[u8], call: Node<'_>) -> Option<&'static str> {
+    if call.kind() != "call" {
+        return None;
+    }
+    let name = callee_name(src, call)?;
+    MARKER_KINDS.iter().find(|k| **k == name).copied()
+}
+
+/// Record `= Query(...)` defaults and `Annotated[T, Query(...)]` metadata of one parameter.
+fn collect_markers(src: &[u8], param: Node<'_>, name: &str, enc: Encoding, sig: &mut HandlerSig) {
+    let mut push = |call: Node<'_>, kind: &str| {
+        sig.markers.push(ParamMarker {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            range: range_from_node(call, src, enc),
+        });
+    };
+    if let Some(value) = param.child_by_field_name("value")
+        && let Some(kind) = marker_kind(src, value)
+    {
+        push(value, kind);
+    }
+    let Some(ty) = param.child_by_field_name("type") else {
+        return;
+    };
+    let ty = if ty.kind() == "type" {
+        ty.named_child(0).unwrap_or(ty)
+    } else {
+        ty
+    };
+    // Annotations parse as `generic_type` (identifier + type_parameter) or `subscript`.
+    if !matches!(ty.kind(), "generic_type" | "subscript") {
+        return;
+    }
+    let text = node_text(src, ty);
+    if last_segment(text.split('[').next().unwrap_or("").trim()) != "Annotated" {
+        return;
+    }
+    let mut stack = vec![ty];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if let Some(kind) = marker_kind(src, child) {
+                push(child, kind);
+            } else if child.kind() != "call" {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+// ── View response facts (route/no-content-return) ─────────────────────────────
 
 fn has_unconditional_no_content_status(src: &[u8], func: Node<'_>) -> bool {
     let Some(body) = func.child_by_field_name("body") else {
@@ -233,7 +1194,7 @@ fn has_unconditional_no_content_status(src: &[u8], func: Node<'_>) -> bool {
             let Some(right) = assignment.child_by_field_name("right") else {
                 return false;
             };
-            if left.kind() != "attribute" || node_text(src, right) != "204" {
+            if left.kind() != "attribute" || status_code_of(src, right) != Some(204) {
                 return false;
             }
             let object = left.child_by_field_name("object");
@@ -243,29 +1204,81 @@ fn has_unconditional_no_content_status(src: &[u8], func: Node<'_>) -> bool {
         })
 }
 
-fn extract_non_none_return_ranges(
-    src: &[u8],
-    func: Node<'_>,
-    enc: crate::offset::Encoding,
-) -> Vec<Range> {
+fn extract_non_none_return_ranges(src: &[u8], func: Node<'_>, enc: Encoding) -> Vec<Range> {
     let Some(body) = func.child_by_field_name("body") else {
         return vec![];
     };
+    let mut response_names = HashSet::new();
+    if let Some(params) = func.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            if matches!(param.kind(), "typed_parameter" | "typed_default_parameter")
+                && let Some(ty) = param.child_by_field_name("type")
+                && is_response_type(node_text(src, ty))
+                && let Some(name) = param_name(src, param)
+            {
+                response_names.insert(name.to_owned());
+            }
+        }
+    }
+    collect_response_names(src, body, &mut response_names);
     let mut ranges = vec![];
-    collect_non_none_return_ranges(src, body, enc, &mut ranges);
+    collect_non_none_return_ranges(src, body, enc, &response_names, &mut ranges);
     ranges
+}
+
+/// `Response`, `JSONResponse`, `starlette.responses.Response`, ...
+fn is_response_type(text: &str) -> bool {
+    last_segment(text.trim()).ends_with("Response")
+}
+
+/// Local names assigned a `*Response(...)` call or annotated with a `*Response` type.
+fn collect_response_names(src: &[u8], node: Node<'_>, names: &mut HashSet<String>) {
+    match node.kind() {
+        "function_definition" | "async_function_definition" | "class_definition" | "lambda" => {}
+        "assignment" => {
+            if let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "identifier"
+            {
+                let by_type = node
+                    .child_by_field_name("type")
+                    .is_some_and(|t| is_response_type(node_text(src, t)));
+                let by_call = node
+                    .child_by_field_name("right")
+                    .is_some_and(|r| is_response_call(src, r));
+                if by_type || by_call {
+                    names.insert(node_text(src, left).to_owned());
+                }
+            }
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_response_names(src, child, names);
+            }
+        }
+    }
+}
+
+fn is_response_call(src: &[u8], node: Node<'_>) -> bool {
+    node.kind() == "call" && callee_name(src, node).is_some_and(is_response_type)
 }
 
 fn collect_non_none_return_ranges(
     src: &[u8],
     node: Node<'_>,
-    enc: crate::offset::Encoding,
+    enc: Encoding,
+    response_names: &HashSet<String>,
     ranges: &mut Vec<Range>,
 ) {
     match node.kind() {
         "return_statement" => {
+            // FastAPI passes Response objects through unchanged, so returning one
+            // (the standard 204 idiom) is not a body.
             if let Some(value) = node.named_child(0)
                 && !is_none_literal(value)
+                && !is_response_call(src, value)
+                && !(value.kind() == "identifier" && response_names.contains(node_text(src, value)))
             {
                 ranges.push(range_from_node(value, src, enc));
             }
@@ -274,7 +1287,7 @@ fn collect_non_none_return_ranges(
         _ => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                collect_non_none_return_ranges(src, child, enc, ranges);
+                collect_non_none_return_ranges(src, child, enc, response_names, ranges);
             }
         }
     }
@@ -341,519 +1354,6 @@ fn extract_return_annotation(src: &[u8], func_node: Node<'_>) -> Option<String> 
     Some(name.to_owned())
 }
 
-/// Extract parameter names and splat-arg presence from a function_definition node.
-/// Skips `self` and `cls`. Returns (names, has_splat).
-/// Returns (names, ranges, params_insert_pos, has_splat_args).
-/// `ranges` is aligned with `names` — `ranges[i]` is the source range of `names[i]`.
-/// `params_insert_pos` is the position just before the closing `)`, for inserting new params.
-fn extract_handler_params(
-    src: &[u8],
-    func_node: Node<'_>,
-    enc: crate::offset::Encoding,
-) -> (
-    Vec<String>,
-    Vec<Range>,
-    Option<tower_lsp_server::ls_types::Position>,
-    bool,
-) {
-    let params_node = match func_node.child_by_field_name("parameters") {
-        Some(p) => p,
-        None => return (vec![], vec![], None, false),
-    };
-
-    let mut names = vec![];
-    let mut ranges = vec![];
-    let mut has_splat = false;
-
-    let mut cursor = params_node.walk();
-    for child in params_node.children(&mut cursor) {
-        match child.kind() {
-            "identifier" => {
-                let name = node_text(src, child);
-                if name != "self" && name != "cls" {
-                    names.push(name.to_owned());
-                    ranges.push(range_from_node(child, src, enc));
-                }
-            }
-            "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
-                if let Some(first) = child.child(0)
-                    && first.kind() == "identifier"
-                {
-                    let name = node_text(src, first);
-                    if name != "self" && name != "cls" {
-                        names.push(name.to_owned());
-                        ranges.push(range_from_node(first, src, enc));
-                    }
-                }
-            }
-            "list_splat_pattern" | "dictionary_splat_pattern" => {
-                has_splat = true;
-            }
-            _ => {}
-        }
-    }
-
-    // Position just before the closing `)` — insert point for new parameters.
-    let end = params_node.end_position();
-    let insert_pos = if end.column > 0 {
-        Some(tower_lsp_server::ls_types::Position::new(
-            end.row as u32,
-            (end.column - 1) as u32,
-        ))
-    } else {
-        None
-    };
-
-    (names, ranges, insert_pos, has_splat)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_route_decorator(
-    src: &[u8],
-    expr: Node<'_>,
-    consts: &HashMap<String, String>,
-    handler_name: &str,
-    handler_range: Range,
-    handler_params: Vec<String>,
-    handler_param_ranges: Vec<Range>,
-    params_insert_pos: Option<tower_lsp_server::ls_types::Position>,
-    handler_has_splat_args: bool,
-    enc: crate::offset::Encoding,
-) -> Option<RouteFact> {
-    // @obj.method(path, ...) → expr is a call
-    if expr.kind() != "call" {
-        return None;
-    }
-
-    let callee = expr.child_by_field_name("function")?;
-    if callee.kind() != "attribute" {
-        return None;
-    }
-
-    let obj_node = callee.child_by_field_name("object")?;
-    let attr_node = callee.child_by_field_name("attribute")?;
-
-    let obj_name = node_text(src, obj_node);
-    let method_name = node_text(src, attr_node);
-
-    // @obj.api_route(path, methods=[...]) is a special case
-    if method_name == "api_route" {
-        let args = expr.child_by_field_name("arguments")?;
-        let (path, path_range, path_quote_width) = extract_path_arg(src, args, consts, enc)?;
-        let methods = extract_methods_kwarg(src, args).unwrap_or_else(|| vec![Method::Get]);
-        let (response_model, response_model_range) =
-            extract_kwarg_string_with_range(src, args, "response_model", enc);
-        let dependencies = extract_dependencies_kwarg(src, args);
-        let (route_name, route_name_range) =
-            extract_kwarg_string_with_range(src, args, "name", enc);
-        return Some(RouteFact {
-            handler_name: handler_name.to_owned(),
-            handler_range,
-            object_name: obj_name.to_owned(),
-            methods,
-            path,
-            path_range,
-            path_quote_width,
-            response_model,
-            response_model_range,
-            return_annotation: None,
-            status_code: extract_kwarg_u16(src, args, "status_code"),
-            dependencies,
-            route_name,
-            route_name_range,
-            handler_params,
-            handler_param_ranges,
-            params_insert_pos,
-            handler_has_splat_args,
-            handler_params_known: true,
-        });
-    }
-
-    if !ROUTE_METHODS.contains(&method_name) {
-        return None;
-    }
-
-    let method = match method_name {
-        "get" => Method::Get,
-        "post" => Method::Post,
-        "put" => Method::Put,
-        "delete" => Method::Delete,
-        "patch" => Method::Patch,
-        "options" => Method::Options,
-        "head" => Method::Head,
-        "trace" => Method::Trace,
-        "websocket" => Method::WebSocket,
-        _ => return None,
-    };
-
-    let args = expr.child_by_field_name("arguments")?;
-    let (path, path_range, path_quote_width) = extract_path_arg(src, args, consts, enc)?;
-    let (response_model, response_model_range) =
-        extract_kwarg_string_with_range(src, args, "response_model", enc);
-    let dependencies = extract_dependencies_kwarg(src, args);
-    let (route_name, route_name_range) = extract_kwarg_string_with_range(src, args, "name", enc);
-
-    Some(RouteFact {
-        handler_name: handler_name.to_owned(),
-        handler_range,
-        object_name: obj_name.to_owned(),
-        methods: vec![method],
-        path,
-        path_range,
-        path_quote_width,
-        response_model,
-        response_model_range,
-        return_annotation: None,
-        status_code: extract_kwarg_u16(src, args, "status_code"),
-        dependencies,
-        route_name,
-        route_name_range,
-        handler_params,
-        handler_param_ranges,
-        params_insert_pos,
-        handler_has_splat_args,
-        handler_params_known: true,
-    })
-}
-
-// ── Assignments: APIRouter, FastAPI, Starlette ────────────────────────────────
-
-fn extract_assignment(
-    src: &[u8],
-    node: Node<'_>,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    // lhs = rhs
-    // Accept both plain identifiers (`router = APIRouter()`) and
-    // `self.attr` attribute assignments (`self.router = APIRouter()`), REQ-ROUTE-13.
-    let lhs = match node.child_by_field_name("left").or_else(|| node.child(0)) {
-        Some(n) => n,
-        None => return,
-    };
-    let var_name = match lhs.kind() {
-        "identifier" => node_text(src, lhs).to_owned(),
-        "attribute" => {
-            // Only handle `self.X` — other attribute assignments are too dynamic.
-            let obj = lhs
-                .child_by_field_name("object")
-                .map(|n| node_text(src, n))
-                .unwrap_or("");
-            let attr = lhs
-                .child_by_field_name("attribute")
-                .map(|n| node_text(src, n))
-                .unwrap_or("");
-            if obj != "self" || attr.is_empty() {
-                return;
-            }
-            format!("self.{attr}")
-        }
-        _ => return,
-    };
-    let rhs = match node.child_by_field_name("right").or_else(|| node.child(2)) {
-        Some(n) => n,
-        None => return,
-    };
-
-    if rhs.kind() != "call" {
-        return;
-    }
-
-    let callee = match rhs.child_by_field_name("function") {
-        Some(n) => n,
-        None => return,
-    };
-    let callee_name = match callee.kind() {
-        "identifier" => node_text(src, callee),
-        "attribute" => {
-            // e.g. fastapi.FastAPI()
-            callee
-                .child_by_field_name("attribute")
-                .map(|n| node_text(src, n))
-                .unwrap_or("")
-        }
-        _ => return,
-    };
-
-    let range = range_from_node(lhs, src, enc);
-
-    if APP_CTORS.contains(&callee_name) {
-        if let Some(app_args) = rhs.child_by_field_name("arguments") {
-            extract_table_routes_kwarg(src, app_args, &var_name, consts, facts, enc);
-        }
-        facts.apps.push(AppDecl {
-            name: var_name,
-            range,
-        });
-    } else if ROUTER_CTORS.contains(&callee_name) {
-        let args = rhs.child_by_field_name("arguments").unwrap_or(rhs);
-        let prefix = extract_prefix_kwarg(src, args, consts, "prefix");
-        let tags = extract_string_list_kwarg(src, args, "tags");
-        facts.routers.push(RouterDecl {
-            name: var_name,
-            prefix,
-            tags,
-            range,
-        });
-    }
-}
-
-// ── Table-style routes: routes=[Route(...), WebSocketRoute(...)] ──────────────
-
-fn extract_table_routes_kwarg(
-    src: &[u8],
-    app_args: Node<'_>,
-    app_name: &str,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    let routes_val = match find_kwarg_node(src, app_args, "routes") {
-        Some(v) => v,
-        None => return,
-    };
-    if routes_val.kind() == "list" {
-        extract_from_route_list(src, routes_val, app_name, consts, facts, enc);
-    }
-    // Identifier references to module-level list constants are not handled here;
-    // that would require a separate list-constant collection pass.
-}
-
-fn extract_from_route_list(
-    src: &[u8],
-    list: Node<'_>,
-    app_name: &str,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    let mut cursor = list.walk();
-    for child in list.children(&mut cursor) {
-        if child.kind() != "call" {
-            continue;
-        }
-        let func = match child.child_by_field_name("function") {
-            Some(f) => f,
-            None => continue,
-        };
-        let func_name = match func.kind() {
-            "identifier" => node_text(src, func),
-            "attribute" => func
-                .child_by_field_name("attribute")
-                .map(|a| node_text(src, a))
-                .unwrap_or(""),
-            _ => continue,
-        };
-        let call_args = match child.child_by_field_name("arguments") {
-            Some(a) => a,
-            None => continue,
-        };
-        match func_name {
-            "Route" => facts
-                .routes
-                .extend(extract_route_entry(src, call_args, app_name, consts, enc)),
-            "WebSocketRoute" => {
-                if let Some(r) =
-                    extract_websocket_route_entry(src, call_args, app_name, consts, enc)
-                {
-                    facts.routes.push(r);
-                }
-            }
-            "Mount" => extract_mount_entry(src, call_args, app_name, consts, facts, enc),
-            _ => {}
-        }
-    }
-}
-
-fn extract_route_entry(
-    src: &[u8],
-    args: Node<'_>,
-    app_name: &str,
-    consts: &HashMap<String, String>,
-    enc: crate::offset::Encoding,
-) -> Vec<RouteFact> {
-    let (path, path_range, path_quote_width) = match extract_path_arg(src, args, consts, enc) {
-        Some(p) => p,
-        None => (PrefixValue::Unresolved, None, None),
-    };
-    let (handler_name, handler_range) = match endpoint_positional(src, args, enc) {
-        Some(p) => p,
-        None => return vec![],
-    };
-    // Starlette's runtime default is None (all methods), but the spec (REQ-STAR-01)
-    // calls for GET as the LSP default — intentional, not a bug.
-    let methods = extract_methods_kwarg(src, args).unwrap_or_else(|| vec![Method::Get]);
-    let dependencies = extract_dependencies_kwarg(src, args);
-    let route_name = extract_kwarg_string(src, args, "name");
-    methods
-        .into_iter()
-        .map(|method| RouteFact {
-            handler_name: handler_name.clone(),
-            handler_range,
-            object_name: app_name.to_owned(),
-            methods: vec![method],
-            path: path.clone(),
-            path_range,
-            path_quote_width,
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            status_code: None,
-            dependencies: dependencies.clone(),
-            route_name: route_name.clone(),
-            route_name_range: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            params_insert_pos: None,
-            handler_has_splat_args: false,
-            handler_params_known: false,
-        })
-        .collect()
-}
-
-fn extract_websocket_route_entry(
-    src: &[u8],
-    args: Node<'_>,
-    app_name: &str,
-    consts: &HashMap<String, String>,
-    enc: crate::offset::Encoding,
-) -> Option<RouteFact> {
-    let (path, path_range, path_quote_width) = match extract_path_arg(src, args, consts, enc) {
-        Some(p) => p,
-        None => (PrefixValue::Unresolved, None, None),
-    };
-    let (handler_name, handler_range) = endpoint_positional(src, args, enc)?;
-    let route_name = extract_kwarg_string(src, args, "name");
-    Some(RouteFact {
-        handler_name,
-        handler_range,
-        object_name: app_name.to_owned(),
-        methods: vec![Method::WebSocket],
-        path,
-        path_range,
-        path_quote_width,
-        response_model: None,
-        response_model_range: None,
-        return_annotation: None,
-        status_code: None,
-        dependencies: vec![],
-        route_name,
-        route_name_range: None,
-        handler_params: vec![],
-        handler_param_ranges: vec![],
-        params_insert_pos: None,
-        handler_has_splat_args: false,
-        handler_params_known: false,
-    })
-}
-
-/// Extract a `Mount(...)` table entry.
-///
-/// Three cases:
-/// - `Mount(path, routes=[...])` → flatten nested route list with prefix prepended.
-/// - `Mount(path, app=<identifier>)` → cross-app include (like include_router).
-/// - `Mount(path, app=<call>)` → terminal mount record (e.g. StaticFiles).
-fn extract_mount_entry(
-    src: &[u8],
-    args: Node<'_>,
-    app_name: &str,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    let (prefix, _, _) = match extract_path_arg(src, args, consts, enc) {
-        Some(p) => p,
-        None => (PrefixValue::Unresolved, None, None),
-    };
-    let mount_name = extract_kwarg_string(src, args, "name");
-
-    // `routes=` kwarg: nested route list — flatten with prefix prepended.
-    // Identifier references (routes=CONST) are not followed (would need a separate
-    // list-constant collection pass); those entries are silently dropped (P4).
-    if let Some(routes_val) = find_kwarg_node(src, args, "routes") {
-        if routes_val.kind() == "list" {
-            let before = facts.routes.len();
-            extract_from_route_list(src, routes_val, app_name, consts, facts, enc);
-            // Prepend mount prefix to all newly added routes.
-            for route in facts.routes[before..].iter_mut() {
-                route.path = prepend_prefix(&prefix, &route.path);
-            }
-        }
-        return;
-    }
-
-    // `app=` kwarg (positional arg 2 is also checked for compatibility).
-    let app_val = find_kwarg_node(src, args, "app").or_else(|| {
-        let mut pos = 0usize;
-        let mut cursor = args.walk();
-        for child in args.children(&mut cursor) {
-            match child.kind() {
-                "," | "(" | ")" => {}
-                "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
-                _ => {
-                    if pos == 1 {
-                        return Some(child);
-                    }
-                    pos += 1;
-                }
-            }
-        }
-        None
-    });
-
-    let Some(app_val) = app_val else { return };
-
-    match app_val.kind() {
-        "identifier" => {
-            // Cross-app mount: record as an include so navigation features can find the
-            // sub-app. Note: path resolution for routes inside the sub-app does not
-            // apply the mount prefix (the linker short-circuits on AppDecl entries), so
-            // those routes resolve to their local paths only.
-            let target = node_text(src, app_val).to_owned();
-            facts.includes.push(IncludeCall {
-                target,
-                prefix,
-                app_name: app_name.to_owned(),
-                dependencies: vec![],
-                range: range_from_node(args, src, enc),
-            });
-        }
-        "call" => {
-            // Terminal mount (StaticFiles, plain ASGI app, etc.)
-            let handler_name = mount_name.clone().unwrap_or_else(|| {
-                node_text(
-                    src,
-                    app_val.child_by_field_name("function").unwrap_or(app_val),
-                )
-                .to_owned()
-            });
-            facts.routes.push(RouteFact {
-                handler_name,
-                handler_range: range_from_node(app_val, src, enc),
-                object_name: app_name.to_owned(),
-                methods: vec![Method::Mount],
-                path: prefix,
-                path_range: None,
-                path_quote_width: None,
-                response_model: None,
-                response_model_range: None,
-                return_annotation: None,
-                status_code: None,
-                dependencies: vec![],
-                route_name: mount_name,
-                route_name_range: None,
-                handler_params: vec![],
-                handler_param_ranges: vec![],
-                params_insert_pos: None,
-                handler_has_splat_args: false,
-                handler_params_known: false,
-            });
-        }
-        _ => {}
-    }
-}
-
 /// Prepend `mount_prefix` to `route_path`, collapsing doubled slashes.
 fn prepend_prefix(mount_prefix: &PrefixValue, route_path: &PrefixValue) -> PrefixValue {
     match (mount_prefix, route_path) {
@@ -871,234 +1371,123 @@ fn prepend_prefix(mount_prefix: &PrefixValue, route_path: &PrefixValue) -> Prefi
     }
 }
 
-/// Returns the (name, range) of the second positional argument (the endpoint callable).
-fn endpoint_positional(
-    src: &[u8],
-    args: Node<'_>,
-    enc: crate::offset::Encoding,
-) -> Option<(String, Range)> {
-    let mut positional = 0usize;
+// ── Argument helpers ──────────────────────────────────────────────────────────
+
+/// The n-th positional argument; `None` once a keyword or splat argument is reached.
+fn positional_arg<'a>(args: Node<'a>, index: usize) -> Option<Node<'a>> {
+    let mut pos = 0usize;
     let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
+    for child in args.named_children(&mut cursor) {
         match child.kind() {
-            "," | "(" | ")" => {}
-            "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
+            "comment" => {}
+            "keyword_argument"
+            | "dictionary_splat"
+            | "list_splat"
+            | "dictionary_splat_argument"
+            | "list_splat_argument" => return None,
             _ => {
-                if positional == 1 {
-                    let name = match child.kind() {
-                        "identifier" | "attribute" => node_text(src, child).to_owned(),
-                        _ => return None,
-                    };
-                    return Some((name, range_from_node(child, src, enc)));
+                if pos == index {
+                    return Some(child);
                 }
-                positional += 1;
+                pos += 1;
             }
         }
     }
     None
 }
 
-// ── Expression statements: include_router, app.mount, app.add_route ──────────
-
-fn extract_expression(
-    src: &[u8],
-    node: Node<'_>,
-    consts: &HashMap<String, String>,
-    facts: &mut FileFacts,
-    enc: crate::offset::Encoding,
-) {
-    if node.kind() != "call" {
-        return;
-    }
-
-    let callee = match node.child_by_field_name("function") {
-        Some(n) => n,
-        None => return,
-    };
-
-    if callee.kind() != "attribute" {
-        return;
-    }
-
-    let obj_node = callee.child_by_field_name("object");
-    let attr_name = callee
-        .child_by_field_name("attribute")
-        .map(|n| node_text(src, n))
-        .unwrap_or("");
-
-    match attr_name {
-        "include_router" => {
-            let args = match node.child_by_field_name("arguments") {
-                Some(a) => a,
-                None => return,
-            };
-            let target = extract_positional_text(src, args, 0);
-            let prefix = extract_prefix_kwarg(src, args, consts, "prefix");
-            let app_name = obj_node
-                .map(|n| node_text(src, n).to_owned())
-                .unwrap_or_default();
-            let dependencies = extract_dependencies_kwarg(src, args);
-            facts.includes.push(IncludeCall {
-                target,
-                prefix,
-                app_name,
-                dependencies,
-                range: range_from_node(node, src, enc),
-            });
-        }
-        "mount" => {
-            let args = match node.child_by_field_name("arguments") {
-                Some(a) => a,
-                None => return,
-            };
-            let app_name = obj_node
-                .map(|n| node_text(src, n).to_owned())
-                .unwrap_or_default();
-            extract_mount_entry(src, args, &app_name, consts, facts, enc);
-        }
-        "add_route" => {
-            let args = match node.child_by_field_name("arguments") {
-                Some(a) => a,
-                None => return,
-            };
-            let app_name = obj_node
-                .map(|n| node_text(src, n).to_owned())
-                .unwrap_or_default();
-            facts
-                .routes
-                .extend(extract_route_entry(src, args, &app_name, consts, enc));
-        }
-        _ => {}
-    }
+/// The route path argument: first positional, else `path=`.
+fn path_node<'a>(src: &[u8], args: Node<'a>) -> Option<Node<'a>> {
+    positional_arg(args, 0).or_else(|| find_kwarg_node(src, args, "path"))
 }
 
-// ── Argument helpers ──────────────────────────────────────────────────────────
-
-/// Returns the path value, optional source range, and optional quote-prefix width.
-/// The quote-prefix width is the UTF-16 width of the string prefix+opening-quote(s)
-/// (e.g. `"` → 1, `r"` → 2, `"""` → 3). `None` for constant/variable paths.
-fn extract_path_arg(
-    src: &[u8],
-    args: Node<'_>,
-    consts: &HashMap<String, String>,
-    enc: crate::offset::Encoding,
-) -> Option<(PrefixValue, Option<Range>, Option<u32>)> {
-    // First positional argument
-    let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
-        match child.kind() {
-            "string" => {
-                let raw = node_text(src, child);
-                let range = Some(range_from_node(child, src, enc));
-                let qw = Some(string_quote_prefix_width(raw));
-                if is_fstring(raw) {
-                    return Some((PrefixValue::Unresolved, range, qw));
-                }
-                return Some((PrefixValue::Literal(unquote(raw)), range, qw));
-            }
-            "identifier" => {
-                let name = node_text(src, child);
-                if let Some(val) = consts.get(name) {
-                    return Some((PrefixValue::Literal(val.clone()), None, None));
-                }
-                return Some((PrefixValue::Unresolved, None, None));
-            }
-            "(" | ")" | "," => {}
-            "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
-            _ => {}
-        }
-    }
-    Some((PrefixValue::Unresolved, None, None))
-}
-
-/// Return the UTF-16 width of a Python string literal's prefix + opening quote(s).
+/// UTF-16 width of a Python string literal's prefix + opening quote(s).
 /// e.g. `"` → 1, `r"` → 2, `"""` → 3, `r"""` → 4.
 fn string_quote_prefix_width(raw: &str) -> u32 {
+    let (prefix_len, quote_len) = quote_lens(raw);
+    (prefix_len + quote_len) as u32
+}
+
+/// Byte lengths of a string literal's prefix letters and of one quote delimiter (1 or 3).
+fn quote_lens(raw: &str) -> (usize, usize) {
     let s = raw.trim();
-    let after_prefix = s.trim_start_matches(['f', 'r', 'b', 'u', 'F', 'R', 'B', 'U']);
-    let prefix_len = s.len() - after_prefix.len();
-    let quote_len = if after_prefix.starts_with("\"\"\"") || after_prefix.starts_with("'''") {
+    let prefix_len = s.find(['"', '\'']).unwrap_or(0);
+    let rest = &s[prefix_len..];
+    let quote_len = if rest.len() >= 6 && (rest.starts_with("\"\"\"") || rest.starts_with("'''")) {
         3
     } else {
         1
     };
-    (prefix_len + quote_len) as u32
+    (prefix_len, quote_len)
 }
 
-fn extract_prefix_kwarg(
+/// `response_model=` value: a name, dotted name or plain string literal, with the range of
+/// the value expression.
+fn extract_response_model_kwarg(
     src: &[u8],
     args: Node<'_>,
-    consts: &HashMap<String, String>,
-    kwarg: &str,
-) -> PrefixValue {
-    if let Some(val) = find_kwarg_node(src, args, kwarg) {
-        if let Some(s) = string_value(src, val) {
-            return PrefixValue::Literal(s);
-        }
-        if val.kind() == "identifier" {
-            let name = node_text(src, val);
-            if let Some(s) = consts.get(name) {
-                return PrefixValue::Literal(s.clone());
-            }
-        }
-        return PrefixValue::Unresolved;
-    }
-    PrefixValue::Literal(String::new())
-}
-
-fn extract_kwarg_string(src: &[u8], args: Node<'_>, kwarg: &str) -> Option<String> {
-    let val = find_kwarg_node(src, args, kwarg)?;
-    match val.kind() {
-        "identifier" => Some(node_text(src, val).to_owned()),
-        "attribute" => Some(node_text(src, val).to_owned()),
-        _ => string_value(src, val),
-    }
-}
-
-fn extract_kwarg_string_with_range(
-    src: &[u8],
-    args: Node<'_>,
-    kwarg: &str,
-    enc: crate::offset::Encoding,
+    enc: Encoding,
 ) -> (Option<String>, Option<Range>) {
-    let Some(val) = find_kwarg_node(src, args, kwarg) else {
+    let Some(val) = find_kwarg_node(src, args, "response_model") else {
         return (None, None);
     };
     let range = Some(range_from_node(val, src, enc));
     let name = match val.kind() {
-        "identifier" => Some(node_text(src, val).to_owned()),
-        "attribute" => Some(node_text(src, val).to_owned()),
+        "identifier" | "attribute" => Some(node_text(src, val).to_owned()),
         _ => string_value(src, val),
     };
     (name, range)
 }
 
-fn extract_kwarg_u16(src: &[u8], args: Node<'_>, kwarg: &str) -> Option<u16> {
-    let val = find_kwarg_node(src, args, kwarg)?;
-    node_text(src, val).parse().ok()
+/// `status_code=` as a number or a well-known status name
+/// (`status.HTTP_204_NO_CONTENT`, `HTTPStatus.NO_CONTENT`).
+fn extract_kwarg_u16(src: &[u8], args: Node<'_>) -> Option<u16> {
+    status_code_of(src, find_kwarg_node(src, args, "status_code")?)
 }
 
+fn status_code_of(src: &[u8], val: Node<'_>) -> Option<u16> {
+    match val.kind() {
+        "integer" => node_text(src, val).parse().ok(),
+        "identifier" | "attribute" => status_name_code(last_segment(node_text(src, val))),
+        _ => None,
+    }
+}
+
+fn status_name_code(name: &str) -> Option<u16> {
+    if name == "NO_CONTENT" {
+        return Some(204);
+    }
+    name.strip_prefix("HTTP_")?.get(..3)?.parse().ok()
+}
+
+fn method_from_name(name: &str) -> Option<Method> {
+    match name.to_ascii_lowercase().as_str() {
+        "get" => Some(Method::Get),
+        "post" => Some(Method::Post),
+        "put" => Some(Method::Put),
+        "delete" => Some(Method::Delete),
+        "patch" => Some(Method::Patch),
+        "options" => Some(Method::Options),
+        "head" => Some(Method::Head),
+        "trace" => Some(Method::Trace),
+        "websocket" => Some(Method::WebSocket),
+        _ => None,
+    }
+}
+
+/// `methods=` given as a list, tuple or set of string literals.
 fn extract_methods_kwarg(src: &[u8], args: Node<'_>) -> Option<Vec<Method>> {
     let val = find_kwarg_node(src, args, "methods")?;
-    // val should be a list like ["GET", "POST"]
-    if val.kind() != "list" {
+    if !matches!(val.kind(), "list" | "tuple" | "set") {
         return None;
     }
     let mut methods = vec![];
     let mut cursor = val.walk();
-    for child in val.children(&mut cursor) {
-        if let Some(s) = string_value(src, child) {
-            match s.to_uppercase().as_str() {
-                "GET" => methods.push(Method::Get),
-                "POST" => methods.push(Method::Post),
-                "PUT" => methods.push(Method::Put),
-                "DELETE" => methods.push(Method::Delete),
-                "PATCH" => methods.push(Method::Patch),
-                "OPTIONS" => methods.push(Method::Options),
-                "HEAD" => methods.push(Method::Head),
-                "WEBSOCKET" => methods.push(Method::WebSocket),
-                _ => {}
-            }
+    for child in val.named_children(&mut cursor) {
+        if let Some(method) = string_value(src, child).and_then(|s| method_from_name(&s))
+            && !methods.contains(&method)
+        {
+            methods.push(method);
         }
     }
     if methods.is_empty() {
@@ -1148,12 +1537,12 @@ fn extract_dependencies_kwarg(src: &[u8], args: Node<'_>) -> Vec<String> {
         Some(v) => v,
         None => return vec![],
     };
-    if val.kind() != "list" {
+    if !matches!(val.kind(), "list" | "tuple") {
         return vec![];
     }
     let mut deps = vec![];
     let mut cursor = val.walk();
-    for child in val.children(&mut cursor) {
+    for child in val.named_children(&mut cursor) {
         if child.kind() == "call" {
             // Depends(name), Depends(auth.name), or Depends(factory())
             if let Some(arg_list) = child.child_by_field_name("arguments") {
@@ -1172,80 +1561,85 @@ fn extract_dependencies_kwarg(src: &[u8], args: Node<'_>) -> Vec<String> {
     deps
 }
 
+/// String literals of a list/tuple/set kwarg such as `tags=["a", "b"]`.
 fn extract_string_list_kwarg(src: &[u8], args: Node<'_>, kwarg: &str) -> Vec<String> {
-    let val = match find_kwarg_node(src, args, kwarg) {
-        Some(v) => v,
-        None => return vec![],
+    let Some(val) = find_kwarg_node(src, args, kwarg) else {
+        return vec![];
     };
-    let mut result = vec![];
+    if !matches!(val.kind(), "list" | "tuple" | "set") {
+        return vec![];
+    }
     let mut cursor = val.walk();
-    for child in val.children(&mut cursor) {
-        if let Some(s) = string_value(src, child) {
-            result.push(s);
-        }
-    }
-    result
-}
-
-fn extract_positional_text(src: &[u8], args: Node<'_>, pos: usize) -> String {
-    let mut positional = 0usize;
-    let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
-        match child.kind() {
-            "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => {}
-            "," | "(" | ")" => {}
-            _ => {
-                if positional == pos {
-                    return node_text(src, child).to_owned();
-                }
-                positional += 1;
-            }
-        }
-    }
-    String::new()
+    val.named_children(&mut cursor)
+        .filter_map(|child| string_value(src, child))
+        .collect()
 }
 
 // ── Low-level helpers ─────────────────────────────────────────────────────────
 
 fn find_kwarg_node<'a>(src: &[u8], args: Node<'a>, name: &str) -> Option<Node<'a>> {
     let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
+    for child in args.named_children(&mut cursor) {
         if child.kind() == "keyword_argument" {
-            let key = child.child(0)?;
+            let key = child.child_by_field_name("name")?;
             if node_text(src, key) == name {
-                return child.child(2); // key = value
+                return child.child_by_field_name("value");
             }
         }
     }
     None
 }
 
+/// Value of a plain string literal (or implicit concatenation of them). `None` for f-strings
+/// and everything else.
 fn string_value(src: &[u8], node: Node<'_>) -> Option<String> {
-    if node.kind() == "string" {
-        Some(unquote(node_text(src, node)))
-    } else if node.kind() == "concatenated_string" {
-        // "a" "b" → "ab"
-        let mut s = String::new();
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "string" {
-                s.push_str(&unquote(node_text(src, child)));
-            }
+    match node.kind() {
+        "string" => {
+            let raw = node_text(src, node);
+            (!is_fstring(raw)).then(|| unquote(raw))
         }
-        Some(s)
-    } else {
-        None
+        "concatenated_string" => {
+            // "a" "b" → "ab"
+            let mut s = String::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "comment" => {}
+                    "string" => s.push_str(&string_value(src, child)?),
+                    _ => return None,
+                }
+            }
+            Some(s)
+        }
+        _ => None,
     }
 }
 
-fn is_fstring(s: &str) -> bool {
-    let s = s.trim();
-    s.starts_with('f')
-        || s.starts_with('F')
-        || s.starts_with("rf")
-        || s.starts_with("fr")
-        || s.starts_with("RF")
-        || s.starts_with("FR")
+/// True when the literal's prefix letters (before the first quote) contain `f`/`F`.
+fn is_fstring(raw: &str) -> bool {
+    let s = raw.trim();
+    s.find(['"', '\''])
+        .is_some_and(|quote| s[..quote].contains(['f', 'F']))
+}
+
+fn last_segment(text: &str) -> &str {
+    text.rsplit('.').next().unwrap_or(text)
+}
+
+/// Name of the function a call invokes: `Foo(...)` and `mod.Foo(...)` both give `Foo`.
+fn callee_name<'a>(src: &'a [u8], call: Node<'_>) -> Option<&'a str> {
+    let func = call.child_by_field_name("function")?;
+    match func.kind() {
+        "identifier" => Some(node_text(src, func)),
+        "attribute" => func
+            .child_by_field_name("attribute")
+            .map(|n| node_text(src, n)),
+        _ => None,
+    }
+}
+
+fn utf8_slice(src: &[u8], from: usize, to: usize) -> Option<&str> {
+    std::str::from_utf8(src.get(from..to)?).ok()
 }
 
 fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
@@ -2142,5 +2536,719 @@ def delete_item(item_id: int):
         assert_eq!(facts.routes.len(), 2);
         assert_eq!(facts.view_responses.len(), 1);
         assert_eq!(facts.view_responses[0].non_none_return_ranges.len(), 1);
+    }
+
+    // ── helpers for the facts below ───────────────────────────────────────────
+
+    fn run_enc(src: &str, enc: Encoding) -> FileFacts {
+        let bytes = src.as_bytes();
+        let tree = parse_file(bytes);
+        extract(bytes, &tree, &test_uri(), enc)
+    }
+
+    fn lit(p: &PrefixValue) -> Option<&str> {
+        match p {
+            PrefixValue::Literal(s) => Some(s.as_str()),
+            PrefixValue::Unresolved => None,
+        }
+    }
+
+    fn route_with_path<'a>(facts: &'a FileFacts, path: &str) -> &'a RouteFact {
+        facts
+            .routes
+            .iter()
+            .find(|r| lit(&r.path) == Some(path))
+            .unwrap_or_else(|| panic!("no route with path {path}: {:?}", facts.routes))
+    }
+
+    // ── H2: receivers ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn mock_patch_decorators_are_not_routes() {
+        let facts = run(r#"
+from unittest import mock
+import unittest
+
+@mock.patch("pkg.config")
+def test_a(m): ...
+
+@unittest.mock.patch("pkg.config")
+def test_b(m): ...
+
+@mocker.patch("pkg.config")
+def test_c(m): ...
+"#);
+        assert!(facts.routes.is_empty(), "got {:?}", facts.routes);
+    }
+
+    #[test]
+    fn patch_method_requires_known_receiver() {
+        let facts = run(r#"
+from fastapi import APIRouter
+from app.routes import imported_router
+router = APIRouter()
+
+@router.patch("/a")
+def a(): ...
+
+@imported_router.patch("/b")
+def b(): ...
+
+@client.patch("/c")
+def c(): ...
+"#);
+        let paths: Vec<_> = facts.routes.iter().filter_map(|r| lit(&r.path)).collect();
+        assert_eq!(paths, vec!["/a", "/b"]);
+        assert!(
+            facts
+                .routes
+                .iter()
+                .all(|r| r.methods == vec![Method::Patch])
+        );
+    }
+
+    #[test]
+    fn mock_import_receiver_is_not_a_route_even_for_get() {
+        let facts = run(r#"
+import mock as m
+
+@m.get("/x")
+def f(): ...
+"#);
+        assert!(facts.routes.is_empty());
+    }
+
+    // ── H12: prefixes and constants ───────────────────────────────────────────
+
+    #[test]
+    fn fstring_prefix_is_unresolved() {
+        let facts = run(r#"
+from fastapi import APIRouter
+API_VERSION = "v1"
+router = APIRouter(prefix=f"/api/{API_VERSION}")
+"#);
+        assert!(matches!(facts.routers[0].prefix, PrefixValue::Unresolved));
+        assert!(facts.routers[0].prefix_range.is_none());
+    }
+
+    #[test]
+    fn settings_constant_prefixes_resolve_in_same_file() {
+        let facts = run(r#"
+from fastapi import APIRouter
+
+class Settings:
+    API_PREFIX: str = "/api"
+
+settings = Settings()
+a = APIRouter(prefix=f"{settings.API_PREFIX}/items")
+b = APIRouter(prefix=settings.API_PREFIX)
+c = APIRouter(prefix=f"{other.API_PREFIX}/items")
+d = APIRouter(prefix=f"{settings.MISSING}/items")
+"#);
+        let prefix = |name: &str| {
+            facts
+                .routers
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| lit(&r.prefix).map(str::to_owned))
+                .unwrap()
+        };
+        assert_eq!(prefix("a").as_deref(), Some("/api/items"));
+        assert_eq!(prefix("b").as_deref(), Some("/api"));
+        assert_eq!(prefix("c"), None);
+        assert_eq!(prefix("d"), None);
+    }
+
+    #[test]
+    fn fstring_path_with_settings_resolves_without_range() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+class Settings:
+    BASE = "/v1"
+settings = Settings()
+
+@app.get(f"{settings.BASE}/items")
+def items(): ...
+"#);
+        let route = &facts.routes[0];
+        assert_eq!(lit(&route.path), Some("/v1/items"));
+        assert!(route.path_range.is_none() && route.path_quote_width.is_none());
+    }
+
+    #[test]
+    fn function_local_constant_does_not_affect_module_level() {
+        let facts = run(r#"
+from fastapi import APIRouter
+PREFIX = "/a"
+router = APIRouter(prefix=PREFIX)
+
+def factory():
+    PREFIX = "/b"
+    inner = APIRouter(prefix=PREFIX)
+    return inner
+"#);
+        let get = |n: &str| facts.routers.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(lit(&get("router").prefix), Some("/a"));
+        assert_eq!(lit(&get("inner").prefix), Some("/b"));
+    }
+
+    #[test]
+    fn constant_assigned_twice_is_unresolved() {
+        let facts = run(r#"
+from fastapi import APIRouter
+PREFIX = "/a"
+PREFIX = "/b"
+router = APIRouter(prefix=PREFIX)
+"#);
+        assert!(matches!(facts.routers[0].prefix, PrefixValue::Unresolved));
+    }
+
+    #[test]
+    fn prefix_range_excludes_quotes_and_follows_encoding() {
+        let src =
+            "from fastapi import APIRouter\nrouter = APIRouter(tags=[\"é\"], prefix=\"/p\")\n";
+        let utf8 = run_enc(src, Encoding::Utf8);
+        let utf16 = run_enc(src, Encoding::Utf16);
+        let r8 = utf8.routers[0].prefix_range.unwrap();
+        let r16 = utf16.routers[0].prefix_range.unwrap();
+        // `router = APIRouter(tags=["é"], prefix="` is 38 chars; `é` is 2 bytes in UTF-8.
+        assert_eq!((r16.start.character, r16.end.character), (39, 41));
+        assert_eq!((r8.start.character, r8.end.character), (40, 42));
+    }
+
+    // ── H13: no-content views ─────────────────────────────────────────────────
+
+    #[test]
+    fn response_returns_are_not_bodies() {
+        let facts = run(r#"
+from fastapi import FastAPI, Response
+app = FastAPI()
+
+@app.delete("/a", status_code=204)
+def a():
+    return Response(status_code=204)
+
+@app.delete("/b", status_code=204)
+def b(response: Response):
+    return response
+
+@app.delete("/c", status_code=204)
+def c():
+    resp = JSONResponse(content={}, status_code=204)
+    return resp
+
+@app.delete("/d", status_code=204)
+def d():
+    return starlette.responses.Response(status_code=204)
+
+@app.delete("/e", status_code=204)
+def e():
+    return {"x": 1}
+"#);
+        let counts: Vec<_> = facts
+            .view_responses
+            .iter()
+            .map(|v| v.non_none_return_ranges.len())
+            .collect();
+        assert_eq!(counts, vec![0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn status_204_names_are_recognized() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.delete("/a", status_code=status.HTTP_204_NO_CONTENT)
+def a(): ...
+
+@app.delete("/b", status_code=HTTPStatus.NO_CONTENT)
+def b(): ...
+
+@app.delete("/c", status_code=starlette.status.HTTP_204_NO_CONTENT)
+def c(): ...
+
+@app.post("/d", status_code=status.HTTP_201_CREATED)
+def d(): ...
+"#);
+        let codes: Vec<_> = facts.routes.iter().map(|r| r.status_code).collect();
+        assert_eq!(codes, vec![Some(204), Some(204), Some(204), Some(201)]);
+        let no_content: Vec<_> = facts
+            .view_responses
+            .iter()
+            .map(|v| v.has_no_content_status)
+            .collect();
+        assert_eq!(no_content, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn response_status_code_assignment_accepts_status_names() {
+        let facts = run(r#"
+from fastapi import FastAPI, Response, status
+app = FastAPI()
+
+@app.delete("/a")
+def a(response: Response):
+    response.status_code = status.HTTP_204_NO_CONTENT
+"#);
+        assert!(facts.view_responses[0].has_no_content_status);
+    }
+
+    // ── M7: descend into decorated definitions, record scope ──────────────────
+
+    #[test]
+    fn decorated_factory_is_descended_with_scope() {
+        let facts = run(r#"
+from functools import lru_cache
+from fastapi import APIRouter, FastAPI
+top = FastAPI()
+
+@lru_cache
+def create_app():
+    app = FastAPI()
+    router = APIRouter(prefix="/x")
+    app.include_router(router)
+
+    @app.get("/inside")
+    def inside(): ...
+
+    return app
+"#);
+        let app = facts.apps.iter().find(|a| a.name == "app").unwrap();
+        assert_eq!(app.scope.as_deref(), Some("create_app"));
+        assert_eq!(
+            facts.apps.iter().find(|a| a.name == "top").unwrap().scope,
+            None
+        );
+        assert_eq!(facts.routers[0].scope.as_deref(), Some("create_app"));
+        assert_eq!(facts.includes[0].scope.as_deref(), Some("create_app"));
+        let route = route_with_path(&facts, "/inside");
+        assert_eq!(route.scope.as_deref(), Some("create_app"));
+        assert_eq!(route.object_name, "app");
+    }
+
+    #[test]
+    fn module_level_route_has_no_scope() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/x")
+def x(): ...
+"#);
+        assert_eq!(facts.routes[0].scope, None);
+    }
+
+    #[test]
+    fn decorated_class_body_routes_are_found() {
+        let facts = run(r#"
+from fastapi import APIRouter
+router = APIRouter()
+
+@cbv(router)
+class View:
+    @router.get("/items")
+    def items(self): ...
+"#);
+        assert_eq!(facts.routes.len(), 1);
+        assert_eq!(facts.routes[0].handler_name, "items");
+        assert_eq!(facts.routes[0].scope, None);
+    }
+
+    // ── M8 / M9: names, methods, keyword paths ────────────────────────────────
+
+    #[test]
+    fn route_name_resolves_constant_or_is_unknown() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+ROUTE_NAME = "listing"
+
+@app.get("/a", name=ROUTE_NAME)
+def a(): ...
+
+@app.get("/b", name=UNKNOWN)
+def b(): ...
+
+@app.get("/c", name="lit")
+def c(): ...
+"#);
+        assert_eq!(
+            route_with_path(&facts, "/a").route_name.as_deref(),
+            Some("listing")
+        );
+        assert!(route_with_path(&facts, "/a").route_name_range.is_none());
+        assert_eq!(route_with_path(&facts, "/b").route_name, None);
+        let c = route_with_path(&facts, "/c");
+        assert_eq!(c.route_name.as_deref(), Some("lit"));
+        assert!(c.route_name_range.is_some());
+    }
+
+    #[test]
+    fn methods_accept_tuple_set_and_trace() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.api_route("/multi", methods=("GET", "POST"))
+def multi(): ...
+
+@app.api_route("/set", methods={"PUT", "trace"})
+def s(): ...
+"#);
+        assert_eq!(
+            route_with_path(&facts, "/multi").methods,
+            vec![Method::Get, Method::Post]
+        );
+        let mut set = route_with_path(&facts, "/set").methods.clone();
+        set.sort_by_key(|m| m.to_string());
+        assert_eq!(set, vec![Method::Put, Method::Trace]);
+    }
+
+    #[test]
+    fn keyword_path_argument_resolves() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get(path="/kw")
+def kw(): ...
+"#);
+        assert_eq!(lit(&facts.routes[0].path), Some("/kw"));
+    }
+
+    // ── H7 / STAR: mounts ─────────────────────────────────────────────────────
+
+    #[test]
+    fn imperative_mount_with_attribute_target_creates_named_include() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+app.mount("/admin", admin_pkg.app, name="admin")
+"#);
+        assert!(facts.routes.is_empty());
+        let inc = &facts.includes[0];
+        assert_eq!(inc.target, "admin_pkg.app");
+        assert!(inc.is_mount);
+        assert_eq!(inc.mount_name.as_deref(), Some("admin"));
+        assert_eq!(lit(&inc.prefix), Some("/admin"));
+        assert_eq!(inc.app_name, "app");
+        let range = inc.prefix_range.unwrap();
+        assert_eq!((range.start.character, range.end.character), (11, 17));
+    }
+
+    #[test]
+    fn table_mount_with_attribute_app_creates_include() {
+        let facts = run(r#"
+from starlette.applications import Starlette
+from starlette.routing import Mount
+app = Starlette(routes=[Mount("/p", app=x.app, name="n")])
+"#);
+        assert!(facts.routes.is_empty());
+        let inc = &facts.includes[0];
+        assert_eq!(inc.target, "x.app");
+        assert!(inc.is_mount);
+        assert_eq!(inc.mount_name.as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn module_level_route_list_constant_is_followed() {
+        let facts = run(r#"
+from starlette.applications import Starlette
+from starlette.routing import Route, Mount
+
+routes = [
+    Route("/a", a_view),
+    Mount("/m", app=sub.app),
+]
+app = Starlette(routes=routes)
+"#);
+        assert_eq!(facts.routes.len(), 1);
+        assert_eq!(facts.routes[0].object_name, "app");
+        assert_eq!(facts.includes.len(), 1);
+    }
+
+    #[test]
+    fn route_list_constant_assigned_twice_is_not_followed() {
+        let facts = run(r#"
+from starlette.applications import Starlette
+from starlette.routing import Route
+routes = [Route("/a", a_view)]
+routes = [Route("/b", b_view)]
+app = Starlette(routes=routes)
+"#);
+        assert!(facts.routes.is_empty());
+    }
+
+    #[test]
+    fn table_route_anchors_on_local_endpoint_definition() {
+        let facts = run_enc(
+            "async def homepage(request): ...\napp = Starlette(routes=[Route(\"/\", homepage)])\n",
+            Encoding::Utf8,
+        );
+        let route = &facts.routes[0];
+        assert_eq!(route.handler_name, "homepage");
+        assert_eq!(route.handler_range.start.line, 0);
+        assert!(!route.handler_params_known);
+        assert_eq!(route.block_range.start.line, 1);
+    }
+
+    // ── New registration forms ────────────────────────────────────────────────
+
+    #[test]
+    fn add_api_route_forms() {
+        let facts = run(r#"
+from fastapi import FastAPI, APIRouter
+app = FastAPI()
+router = APIRouter()
+
+def list_items(skip: int): ...
+async def chat(websocket): ...
+
+router.add_api_route("/items", list_items, methods=["GET", "POST"], name="items", response_model=Item)
+router.add_api_websocket_route("/ws", chat)
+app.add_websocket_route("/ws2", chat)
+app.add_api_route("/remote", imported_endpoint)
+
+@app.websocket_route("/ws3")
+async def w3(ws): ...
+"#);
+        let items: Vec<_> = facts
+            .routes
+            .iter()
+            .filter(|r| lit(&r.path) == Some("/items"))
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].methods, vec![Method::Get]);
+        assert_eq!(items[1].methods, vec![Method::Post]);
+        assert_eq!(items[0].handler_name, "list_items");
+        assert_eq!(items[0].object_name, "router");
+        assert_eq!(items[0].route_name.as_deref(), Some("items"));
+        assert_eq!(items[0].response_model.as_deref(), Some("Item"));
+        assert!(items[0].handler_params_known);
+        assert_eq!(items[0].handler_params, vec!["skip"]);
+        assert_eq!(items[0].handler_range.start.line, 5);
+
+        let ws = route_with_path(&facts, "/ws");
+        assert_eq!(ws.methods, vec![Method::WebSocket]);
+        assert!(ws.handler_params_known);
+
+        let ws2 = route_with_path(&facts, "/ws2");
+        assert_eq!(ws2.methods, vec![Method::WebSocket]);
+        assert!(!ws2.handler_params_known);
+        assert_eq!(ws2.object_name, "app");
+
+        let remote = route_with_path(&facts, "/remote");
+        assert_eq!(remote.handler_name, "imported_endpoint");
+        assert!(!remote.handler_params_known);
+
+        let ws3 = route_with_path(&facts, "/ws3");
+        assert_eq!(ws3.methods, vec![Method::WebSocket]);
+        assert_eq!(ws3.handler_name, "w3");
+    }
+
+    #[test]
+    fn api_router_routes_kwarg_with_api_route() {
+        let facts = run(r#"
+from fastapi import APIRouter
+from fastapi.routing import APIRoute
+
+def endpoint(): ...
+
+router = APIRouter(routes=[APIRoute("/r", endpoint, methods=["POST"])])
+"#);
+        assert_eq!(facts.routes.len(), 1);
+        let route = &facts.routes[0];
+        assert_eq!(route.object_name, "router");
+        assert_eq!(route.methods, vec![Method::Post]);
+        assert!(route.handler_params_known);
+    }
+
+    // ── New facts ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn constructor_dependencies_and_tags_are_recorded() {
+        let facts = run(r#"
+from fastapi import APIRouter, FastAPI, Depends
+app = FastAPI(dependencies=[Depends(auth)], tags=["t"])
+router = APIRouter(dependencies=[Depends(a), Depends(b.c)], tags=["x", "y"])
+app.include_router(router=router, prefix="/p", dependencies=[Depends(d)], tags=["z"])
+"#);
+        assert_eq!(facts.apps[0].dependencies, vec!["auth"]);
+        assert_eq!(facts.apps[0].tags, vec!["t"]);
+        assert_eq!(facts.routers[0].dependencies, vec!["a", "b.c"]);
+        assert_eq!(facts.routers[0].tags, vec!["x", "y"]);
+        let inc = &facts.includes[0];
+        assert_eq!(inc.target, "router");
+        assert!(!inc.is_mount);
+        assert_eq!(lit(&inc.prefix), Some("/p"));
+        assert!(inc.prefix_range.is_some());
+        assert_eq!(inc.dependencies, vec!["d"]);
+        assert_eq!(inc.tags, vec!["z"]);
+    }
+
+    #[test]
+    fn operation_id_tags_and_markers_are_recorded() {
+        let facts = run(r#"
+from typing import Annotated
+from fastapi import FastAPI, Query, Header, Body
+app = FastAPI()
+
+@app.get("/", operation_id="op1", tags=["a", "b"])
+def f(a: int = Query(1), b: Annotated[str, Header()], c=Body(...), d: int = 3, e: Annotated[int, Depends(x)] = 1): ...
+"#);
+        let route = &facts.routes[0];
+        assert_eq!(route.operation_id.as_deref(), Some("op1"));
+        assert!(route.operation_id_range.is_some());
+        assert_eq!(route.tags, vec!["a", "b"]);
+        let markers: Vec<_> = route
+            .param_markers
+            .iter()
+            .map(|m| (m.name.as_str(), m.kind.as_str()))
+            .collect();
+        assert_eq!(
+            markers,
+            vec![("a", "Query"), ("b", "Header"), ("c", "Body")]
+        );
+    }
+
+    #[test]
+    fn block_range_covers_multiline_decorators_and_body() {
+        let facts = run_enc(
+            "app = FastAPI()\n@app.get(\n    \"/x\",\n    name=\"n\",\n)\ndef f():\n    return 1\n",
+            Encoding::Utf8,
+        );
+        let block = facts.routes[0].block_range;
+        assert_eq!((block.start.line, block.start.character), (1, 0));
+        assert_eq!((block.end.line, block.end.character), (6, 12));
+    }
+
+    // ── M5: encodings ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn columns_follow_negotiated_encoding() {
+        let src = "app = FastAPI()\n@app.get(\"/ü\", name=\"n\")\ndef f(a: str, _: \"é\"): ...\n";
+        let utf8 = run_enc(src, Encoding::Utf8);
+        let utf16 = run_enc(src, Encoding::Utf16);
+        // `@app.get("/ü", ` is 15 chars + `name=` → value at 20 (UTF-16) / 21 (UTF-8).
+        assert_eq!(
+            utf16.routes[0].route_name_range.unwrap().start.character,
+            20
+        );
+        assert_eq!(utf8.routes[0].route_name_range.unwrap().start.character, 21);
+        assert_eq!(
+            utf16.routes[0]
+                .param_insert
+                .as_ref()
+                .unwrap()
+                .position
+                .character,
+            20
+        );
+        assert_eq!(
+            utf8.routes[0]
+                .param_insert
+                .as_ref()
+                .unwrap()
+                .position
+                .character,
+            21
+        );
+    }
+
+    // ── C3: ParamInsert ───────────────────────────────────────────────────────
+
+    /// Apply the route's `param_insert` for `x: str` to the signature in `HEAD + sig`.
+    fn insert_param(sig: &str) -> String {
+        const HEAD: &str = "app = FastAPI()\n@app.get(\"/\")\n";
+        let src = format!("{HEAD}{sig}\n");
+        let facts = run(&src);
+        let insert = facts.routes[0].param_insert.clone().unwrap();
+        let at = crate::offset::position_to_offset(src.as_bytes(), insert.position, Encoding::Utf8);
+        let out = format!(
+            "{}{}x: str{}{}",
+            &src[..at],
+            insert.before,
+            insert.after,
+            &src[at..]
+        );
+        out[HEAD.len()..out.len() - 1].to_owned()
+    }
+
+    #[test]
+    fn param_insert_empty_params() {
+        assert_eq!(insert_param("def f(): ..."), "def f(x: str): ...");
+        assert_eq!(insert_param("def f(self): ..."), "def f(self, x: str): ...");
+    }
+
+    #[test]
+    fn param_insert_appends_after_plain_params() {
+        assert_eq!(
+            insert_param("def f(a: int): ..."),
+            "def f(a: int, x: str): ..."
+        );
+    }
+
+    #[test]
+    fn param_insert_respects_trailing_comma() {
+        assert_eq!(
+            insert_param("def f(\n    a,\n): ..."),
+            "def f(\n    a,\nx: str): ..."
+        );
+        assert_eq!(insert_param("def f(a, ): ..."), "def f(a, x: str): ...");
+    }
+
+    #[test]
+    fn param_insert_multiline_without_trailing_comma() {
+        assert_eq!(
+            insert_param("def f(\n    a: int\n): ..."),
+            "def f(\n    a: int\n, x: str): ..."
+        );
+    }
+
+    #[test]
+    fn param_insert_goes_before_first_defaulted_param() {
+        assert_eq!(
+            insert_param("def f(q: int = 0, db=Depends(get_db)): ..."),
+            "def f(x: str, q: int = 0, db=Depends(get_db)): ..."
+        );
+        assert_eq!(
+            insert_param("def f(\n    a: int,\n    b: int = 1,\n): ..."),
+            "def f(\n    a: int,\n    x: str, b: int = 1,\n): ..."
+        );
+    }
+
+    #[test]
+    fn param_insert_goes_before_splats_and_keyword_marker() {
+        assert_eq!(
+            insert_param("def f(a, *args): ..."),
+            "def f(a, x: str, *args): ..."
+        );
+        assert_eq!(
+            insert_param("def f(a, *, k): ..."),
+            "def f(a, x: str, *, k): ..."
+        );
+        assert_eq!(
+            insert_param("def f(a, **kw): ..."),
+            "def f(a, x: str, **kw): ..."
+        );
+        assert_eq!(
+            insert_param("def f(a, *args: Any): ..."),
+            "def f(a, x: str, *args: Any): ..."
+        );
+    }
+
+    #[test]
+    fn typed_splat_parameters_set_splat_flag() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/{a}")
+def f(a, *args: Any, **kwargs: Any): ...
+"#);
+        assert!(facts.routes[0].handler_has_splat_args);
+        assert_eq!(facts.routes[0].handler_params, vec!["a"]);
     }
 }

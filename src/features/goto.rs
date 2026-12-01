@@ -7,15 +7,11 @@ use crate::util::position_in_range;
 
 pub fn goto(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<GotoDefinitionResponse> {
     let edge = edge_at(state, uri, pos)?;
-    let locations = resolve_edge(state, edge);
-    if locations.is_empty() {
-        None
-    } else if locations.len() == 1 {
-        Some(GotoDefinitionResponse::Scalar(
-            locations.into_iter().next().unwrap(),
-        ))
-    } else {
-        Some(GotoDefinitionResponse::Array(locations))
+    let mut locations = resolve_edge(state, edge);
+    match locations.len() {
+        0 => None,
+        1 => locations.pop().map(GotoDefinitionResponse::Scalar),
+        _ => Some(GotoDefinitionResponse::Array(locations)),
     }
 }
 
@@ -207,8 +203,10 @@ fn collect_url_for_refs_by_name(state: &WorkspaceState, name: &str, locs: &mut V
 
 enum Edge {
     UrlForName(String),
-    IncludeTarget(String),
-    DependsName(String),
+    /// `include_router` / `mount` target expression, seen in the given file.
+    IncludeTarget(Uri, String),
+    /// `Depends(name)` reference (bare or dotted), seen in the given file.
+    DependsName(Uri, String),
     EnvKey(String),
     /// Cursor is on a client-call path string; navigate to the matched handler(s).
     ClientPath(Uri, Range),
@@ -250,14 +248,14 @@ fn edge_at(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Edge> {
     // include_router targets
     for inc in &facts.includes {
         if position_in_range(pos, inc.range.start, inc.range.end) {
-            return Some(Edge::IncludeTarget(inc.target.clone()));
+            return Some(Edge::IncludeTarget(uri.clone(), inc.target.clone()));
         }
     }
 
     // Depends references
     for dep_ref in &facts.dep_refs {
         if position_in_range(pos, dep_ref.range.start, dep_ref.range.end) {
-            return Some(Edge::DependsName(dep_ref.name.clone()));
+            return Some(Edge::DependsName(uri.clone(), dep_ref.name.clone()));
         }
     }
 
@@ -294,6 +292,15 @@ fn edge_at(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Edge> {
     None
 }
 
+fn to_lsp(locs: Vec<crate::state::Location>) -> Vec<LspLocation> {
+    locs.into_iter()
+        .map(|l| LspLocation {
+            uri: l.uri,
+            range: l.range,
+        })
+        .collect()
+}
+
 fn resolve_edge(state: &WorkspaceState, edge: Edge) -> Vec<LspLocation> {
     match edge {
         Edge::UrlForName(name) => {
@@ -316,43 +323,13 @@ fn resolve_edge(state: &WorkspaceState, edge: Edge) -> Vec<LspLocation> {
                 .collect()
         }
 
-        Edge::IncludeTarget(target) => {
-            // Navigate to the router/app declaration
-            for fe in state.file_facts.iter() {
-                let fv = fe.value();
-                for router in &fv.routers {
-                    if router.name == target || target.ends_with(&format!(".{}", router.name)) {
-                        return vec![LspLocation {
-                            uri: fv.uri.clone(),
-                            range: router.range,
-                        }];
-                    }
-                }
-                for app in &fv.apps {
-                    if app.name == target {
-                        return vec![LspLocation {
-                            uri: fv.uri.clone(),
-                            range: app.range,
-                        }];
-                    }
-                }
-            }
-            vec![]
-        }
+        // Import-bound resolution (not first-by-name): all candidates when still ambiguous.
+        Edge::IncludeTarget(from, target) => to_lsp(crate::linking::resolve_include_target(
+            state, &from, &target,
+        )),
 
-        Edge::DependsName(name) => {
-            for fe in state.file_facts.iter() {
-                let fv = fe.value();
-                for dep in &fv.dep_defs {
-                    if dep.name == name {
-                        return vec![LspLocation {
-                            uri: fv.uri.clone(),
-                            range: dep.node_id.range,
-                        }];
-                    }
-                }
-            }
-            vec![]
+        Edge::DependsName(from, name) => {
+            to_lsp(crate::linking::resolve_dep_target(state, &from, &name))
         }
 
         Edge::EnvKey(key) => {
@@ -530,7 +507,13 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
+                block_range: Range::default(),
+                operation_id: None,
+                operation_id_range: None,
+                tags: vec![],
+                param_markers: vec![],
+                root_app: None,
                 handler_has_splat_args: false,
                 handler_params_known: false,
             }],
@@ -624,7 +607,13 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
+                block_range: Range::default(),
+                operation_id: None,
+                operation_id_range: None,
+                tags: vec![],
+                param_markers: vec![],
+                root_app: None,
                 handler_has_splat_args: false,
                 handler_params_known: false,
             }],
@@ -701,7 +690,13 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
+                block_range: Range::default(),
+                operation_id: None,
+                operation_id_range: None,
+                tags: vec![],
+                param_markers: vec![],
+                root_app: None,
                 handler_has_splat_args: false,
                 handler_params_known: false,
             }],
@@ -759,7 +754,13 @@ mod tests {
                 path_quote_width: None,
                 handler_params: vec![],
                 handler_param_ranges: vec![],
-                params_insert_pos: None,
+                param_insert: None,
+                block_range: Range::default(),
+                operation_id: None,
+                operation_id_range: None,
+                tags: vec![],
+                param_markers: vec![],
+                root_app: None,
                 handler_has_splat_args: false,
                 handler_params_known: false,
             }],
@@ -803,6 +804,7 @@ mod tests {
 
         let mut facts_app = FileFacts::new(uri_app.clone());
         facts_app.dep_defs.push(DepDef {
+            is_class: false,
             name: "get_db".to_owned(),
             node_id: NodeId {
                 uri: uri_app.clone(),
@@ -871,6 +873,7 @@ mod tests {
 
         let mut dep_facts = FileFacts::new(uri_deps.clone());
         dep_facts.dep_defs.push(DepDef {
+            is_class: false,
             name: "_fetch_private_contract".to_owned(),
             node_id: NodeId {
                 uri: uri_deps.clone(),
@@ -907,5 +910,94 @@ mod tests {
                 .any(|l| l.range == alias_param_range && l.uri == uri_handler),
             "alias usage in plain_typed_param must appear in references; got: {locs:?}"
         );
+    }
+
+    // ── Import-bound include / Depends navigation (H16) ───────────────────────
+
+    fn named_range(row: u32) -> Range {
+        Range::new(Position::new(row, 0), Position::new(row, 6))
+    }
+
+    fn router_decl(name: &str, row: u32) -> crate::state::RouterDecl {
+        crate::state::RouterDecl {
+            name: name.to_owned(),
+            range: named_range(row),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn goto_dotted_include_target_binds_through_import() {
+        let main: Uri = "file:///app/main.py".parse().unwrap();
+        let alpha: Uri = "file:///app/pkg/alpha.py".parse().unwrap();
+        let gamma: Uri = "file:///app/pkg/gamma.py".parse().unwrap();
+        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/app"),
+        ));
+        let mut a = FileFacts::new(alpha.clone());
+        a.routers.push(router_decl("router", 3));
+        let mut g = FileFacts::new(gamma.clone());
+        g.routers.push(router_decl("router", 7));
+        let mut m = FileFacts::new(main.clone());
+        m.imported_from.insert("gamma".to_owned(), "pkg".to_owned());
+        m.includes.push(crate::state::IncludeCall {
+            target: "gamma.router".to_owned(),
+            app_name: "app".to_owned(),
+            range: Range::new(Position::new(10, 0), Position::new(10, 40)),
+            ..Default::default()
+        });
+        state.file_facts.insert(alpha, a);
+        state.file_facts.insert(gamma.clone(), g);
+        state.file_facts.insert(main.clone(), m);
+
+        let Some(GotoDefinitionResponse::Scalar(loc)) = goto(&state, &main, Position::new(10, 5))
+        else {
+            panic!("expected a single location")
+        };
+        assert_eq!(loc.uri, gamma);
+        assert_eq!(loc.range, named_range(7));
+    }
+
+    #[test]
+    fn goto_depends_dotted_name_binds_through_import() {
+        let main: Uri = "file:///app/main.py".parse().unwrap();
+        let deps: Uri = "file:///app/deps.py".parse().unwrap();
+        let other: Uri = "file:///app/other.py".parse().unwrap();
+        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/app"),
+        ));
+        let def = |uri: &Uri, row: u32| DepDef {
+            is_class: false,
+            name: "get_db".to_owned(),
+            node_id: NodeId {
+                uri: uri.clone(),
+                range: named_range(row),
+            },
+            has_yield: false,
+            param_names: vec![],
+        };
+        let mut d = FileFacts::new(deps.clone());
+        d.dep_defs.push(def(&deps, 2));
+        let mut o = FileFacts::new(other.clone());
+        o.dep_defs.push(def(&other, 9));
+        let mut m = FileFacts::new(main.clone());
+        m.imported_from.insert("deps".to_owned(), "app".to_owned());
+        m.dep_refs.push(DepRef {
+            name: "deps.get_db".to_owned(),
+            range: Range::new(Position::new(4, 10), Position::new(4, 30)),
+            is_called: false,
+            callee_range: None,
+            containing_func: None,
+            caller_node_id: None,
+        });
+        state.file_facts.insert(deps.clone(), d);
+        state.file_facts.insert(other, o);
+        state.file_facts.insert(main.clone(), m);
+
+        let Some(GotoDefinitionResponse::Scalar(loc)) = goto(&state, &main, Position::new(4, 12))
+        else {
+            panic!("expected a single location")
+        };
+        assert_eq!(loc.uri, deps);
     }
 }

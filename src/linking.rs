@@ -1,19 +1,24 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tower_lsp_server::ls_types::Uri;
+use tower_lsp_server::ls_types::{Position, Range, Uri};
 
 use crate::state::{
-    ClientCallSite, DepGraph, EnvEntry, FStringSegment, FileFacts, IncludeCall, Linked, Location,
-    Method, MiddlewareCall, MwInit, MwKwarg, MwSource, NodeId, PathTrie, PrefixValue, ResolvedPath,
-    RouteId, RouteRecord, RouterDecl, SettingsClassDecl, SettingsField, TrieNode, WorkspaceState,
+    AppDecl, ChainLink, ClientCall, ClientCallSite, DepGraph, EnvEntry, FStringSegment, FileFacts,
+    IncludeCall, Linked, Location, Method, MiddlewareCall, MwInit, MwKwarg, MwSource, NodeId,
+    PathTrie, PrefixValue, ResolvedPath, RouteId, RouteRecord, RouterDecl, SettingsClassDecl,
+    SettingsField, TrieNode, WorkspaceState,
 };
 
 pub async fn relink(state: &Arc<WorkspaceState>) {
     let generation_before = state.current_generation();
     let (template_roots, settings_env_files) = {
         let cfg = state.config.read().await;
-        (cfg.template_roots.clone(), cfg.settings_env_files.clone())
+        (
+            effective_template_roots(state, &cfg.workspace_root, &cfg.template_roots),
+            cfg.settings_env_files.clone(),
+        )
     };
     let new_linked = build(
         state,
@@ -31,101 +36,152 @@ pub async fn relink(state: &Arc<WorkspaceState>) {
     tracing::debug!("linked generation {generation_before}");
 }
 
+/// `(line, character)` of a position; source-order key.
+type Pos = (u32, u32);
+
+fn pos(p: Position) -> Pos {
+    (p.line, p.character)
+}
+
+/// Sort key of a route record: records reached from an app first (apps by file and
+/// position), then by the source positions of the include calls / route down the chain
+/// (= FastAPI registration order), then by handler file.
+type OrderKey = (bool, Option<(String, Pos)>, Vec<Pos>, String);
+
 fn build(
     state: &WorkspaceState,
     generation: u64,
-    template_roots: &[std::path::PathBuf],
+    template_roots: &[PathBuf],
     settings_env_files: &[String],
 ) -> Linked {
     // Collect all facts into indexed lookups
     let ctx = LinkContext::from_state(state);
 
-    let mut route_index: HashMap<RouteId, Vec<RouteRecord>> = HashMap::new();
     let mut route_names: HashMap<String, Vec<RouteId>> = HashMap::new();
-    let mut ordinal = 0u32;
+    let mut staged: Vec<(OrderKey, RouteRecord)> = Vec::new();
+    let mut id_counts: HashMap<RouteId, u32> = HashMap::new();
 
-    // Sort by URI then handler start line for stable ordinal assignment across runs.
-    // DashMap iteration order is non-deterministic (hash-dependent), so we must sort here
-    // before assigning ordinals that are later used in route/duplicate and route/shadowed
-    // comparisons.
+    // DashMap iteration order is non-deterministic (hash-dependent); sort by URI so that
+    // everything derived from it (RouteId suffixes, ties in the order key) is stable.
     let mut all_facts: Vec<_> = state.file_facts.iter().collect();
     all_facts.sort_by(|a, b| a.key().as_str().cmp(b.key().as_str()));
 
     for entry in all_facts {
         let facts = entry.value();
         for route in &facts.routes {
+            let route_pos = pos(route
+                .path_range
+                .map_or(route.handler_range.start, |r| r.start));
+            // Follow the include chain — may branch when a router is included in
+            // multiple places (xrm.3).
+            let resolutions = ctx.resolve_route(
+                &facts.uri,
+                route.scope.as_deref(),
+                &route.object_name,
+                &route.path,
+                route_pos,
+            );
+            let route_name = route
+                .route_name
+                .clone()
+                .unwrap_or_else(|| route.handler_name.clone());
+            let decorator_path = match &route.path {
+                PrefixValue::Literal(p) => p.clone(),
+                PrefixValue::Unresolved => String::new(),
+            };
             for method in &route.methods {
-                let id = RouteId::new(&facts.uri, &route.handler_name, method);
-
-                // Follow include chain — may branch when a router is
-                // included in multiple places (xrm.3). Deduplicate paths to
-                // prevent N identical records when many aliased routers share
-                // the same object name (e.g. `from X import router as X_router`).
-                let resolved_paths = {
-                    let mut paths =
-                        ctx.resolve_route_paths(&facts.uri, &route.object_name, &route.path);
-                    let mut seen = std::collections::HashSet::new();
-                    paths.retain(|p| seen.insert(p.clone()));
-                    paths
+                // Stacked decorators on one handler share (uri, handler, method): the first
+                // keeps the plain id, later ones get a `#n` suffix so records stay distinct.
+                let base = RouteId::new(&facts.uri, &route.handler_name, method);
+                let seen = id_counts.entry(base.clone()).or_insert(0);
+                let id = if *seen == 0 {
+                    base
+                } else {
+                    RouteId(format!("{}#{}", base.0, seen))
                 };
-
-                let route_name = route
-                    .route_name
-                    .clone()
-                    .unwrap_or_else(|| route.handler_name.clone());
-                let decorator_path = match &route.path {
-                    PrefixValue::Literal(p) => p.clone(),
-                    PrefixValue::Unresolved => String::new(),
-                };
-                let path_params = crate::util::extract_path_params(&decorator_path);
-
-                // Index by route name once per id (REQ-ROUTE-10).
-                // MOUNT routes only enter route_names when explicitly named — unnamed terminal
-                // mounts would otherwise pollute route_names with handler class names like
-                // "StaticFiles", triggering false url/unknown-name suppressions.
+                *seen += 1;
+                // MOUNT routes only enter route_names when explicitly named — unnamed
+                // terminal mounts would otherwise pollute route_names with handler class
+                // names like "StaticFiles", triggering false url/unknown-name suppressions.
                 let add_to_route_names = *method != Method::Mount || route.route_name.is_some();
-                if add_to_route_names {
-                    route_names
-                        .entry(route_name.clone())
-                        .or_default()
-                        .push(id.clone());
-                }
 
-                let middleware = ctx.middleware_chain(&route.object_name);
-
-                for resolved in resolved_paths {
+                for res in &resolutions {
+                    let name = format!("{}{}", res.name_prefix, route_name);
+                    // Path params come from the resolved path (router prefixes included);
+                    // for unresolved paths from the known suffix.
+                    let known_path = match &res.path {
+                        ResolvedPath::Resolved(p) => p.clone(),
+                        ResolvedPath::Unresolved => {
+                            let mut parts: Vec<String> =
+                                res.chain.iter().map(|l| l.prefix.clone()).collect();
+                            parts.push(decorator_path.clone());
+                            join_path_segments(&parts)
+                        }
+                    };
+                    if add_to_route_names {
+                        let ids = route_names.entry(name.clone()).or_default();
+                        if !ids.contains(&id) {
+                            ids.push(id.clone());
+                        }
+                    }
                     let record = RouteRecord {
                         id: id.clone(),
-                        ordinal,
-                        name: route_name.clone(),
+                        ordinal: 0,
+                        name,
                         method: method.clone(),
-                        resolved_path: resolved,
+                        resolved_path: res.path.clone(),
                         decorator_path: decorator_path.clone(),
-                        chain: vec![],
+                        chain: res.chain.clone(),
                         handler: Location {
                             uri: facts.uri.clone(),
                             range: route.handler_range,
                         },
-                        path_params: path_params.clone(),
+                        path_params: crate::util::extract_path_params(&known_path),
                         response_model: route.response_model.clone(),
                         response_model_range: route.response_model_range,
                         return_annotation: route.return_annotation.clone(),
-                        dependencies: route.dependencies.clone(),
-                        middleware: middleware.clone(),
+                        dependencies: res
+                            .dependencies
+                            .iter()
+                            .chain(&route.dependencies)
+                            .cloned()
+                            .collect(),
+                        middleware: res.middleware.clone(),
                         path_range: route.path_range,
                         path_quote_width: route.path_quote_width,
                         handler_params: route.handler_params.clone(),
                         handler_param_ranges: route.handler_param_ranges.clone(),
-                        params_insert_pos: route.params_insert_pos,
+                        param_insert: route.param_insert.clone(),
+                        block_range: route.block_range,
+                        operation_id: route.operation_id.clone(),
+                        operation_id_range: route.operation_id_range,
+                        tags: res.tags.iter().chain(&route.tags).cloned().collect(),
+                        param_markers: route.param_markers.clone(),
+                        root_app: res.root.as_ref().map(|(key, _)| key.clone()),
                         handler_has_splat_args: route.handler_has_splat_args,
                         handler_params_known: route.handler_params_known,
                     };
-
-                    route_index.entry(id.clone()).or_default().push(record);
-                    ordinal += 1;
+                    let key: OrderKey = (
+                        res.root.is_none(),
+                        res.root.clone(),
+                        res.order.clone(),
+                        facts.uri.as_str().to_owned(),
+                    );
+                    staged.push((key, record));
                 }
             }
         }
+    }
+
+    // Ordinals follow include order (REQ-DIAG-05), not file-name order.
+    staged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let mut route_index: HashMap<RouteId, Vec<RouteRecord>> = HashMap::new();
+    for (ordinal, (_, mut record)) in staged.into_iter().enumerate() {
+        record.ordinal = ordinal as u32;
+        route_index
+            .entry(record.id.clone())
+            .or_default()
+            .push(record);
     }
 
     // Sort route_names vecs so lookup order is deterministic (RouteId Ord = lexicographic on URI)
@@ -139,11 +195,10 @@ fn build(
     let dep_graph = build_dep_graph(state);
     let dep_cycle_map = build_cycle_map(&dep_graph);
     let path_trie = build_path_trie(&route_index);
-    let test_refs = build_test_refs(state, &path_trie, &route_index);
+    let (test_refs, ambiguous_client_calls) = build_test_refs(state, &path_trie, &route_index);
 
     // Inverted index: call-site location → RouteIds (O(1) goto lookup)
-    let mut call_site_index: HashMap<(Uri, tower_lsp_server::ls_types::Range), Vec<RouteId>> =
-        HashMap::new();
+    let mut call_site_index: HashMap<(Uri, Range), Vec<RouteId>> = HashMap::new();
     for (route_id, sites) in &test_refs {
         for site in sites {
             call_site_index
@@ -156,6 +211,7 @@ fn build(
     let model_index = build_model_index(state);
     let template_index = build_template_index(template_roots);
     let (proven_dep_names, dep_params) = build_dep_caches(state);
+    let (sig_deps_map, dep_type_aliases, plain_typed_params) = build_param_check_caches(state);
 
     Linked {
         generation,
@@ -171,9 +227,150 @@ fn build(
         middleware_classes,
         test_refs,
         call_site_index,
+        ambiguous_client_calls,
         proven_dep_names,
         dep_params,
+        sig_deps_map,
+        dep_type_aliases,
+        plain_typed_params,
+        included_routers: ctx.included,
+        has_unresolved_include: ctx.has_unresolved_include,
+        unresolvable_mounts: ctx.unresolvable_mounts,
     }
+}
+
+/// Template roots in loader precedence: literal `Jinja2Templates(directory=…)` values found
+/// in code (resolved against the workspace root) first — they are what the app really loads —
+/// then the configured/auto-detected roots. Duplicates keep their first position.
+fn effective_template_roots(
+    state: &WorkspaceState,
+    workspace_root: &Path,
+    configured: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut per_file: Vec<(String, Vec<PathBuf>)> = state
+        .file_facts
+        .iter()
+        .filter(|e| !e.value().template_envs.is_empty())
+        .map(|e| {
+            let dirs = e
+                .value()
+                .template_envs
+                .iter()
+                .flat_map(|env| env.directories.iter())
+                .map(|d| workspace_root.join(d))
+                .collect();
+            (e.key().as_str().to_owned(), dirs)
+        })
+        .collect();
+    per_file.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in per_file
+        .into_iter()
+        .flat_map(|(_, dirs)| dirs)
+        .chain(configured.iter().cloned())
+    {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+/// Workspace-wide lookups for `route/param-missing-arg`. Aggregated once per link so
+/// diagnostics don't rescan every file's facts for every file they compute.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_param_check_caches(
+    state: &WorkspaceState,
+) -> (
+    HashMap<String, Vec<String>>,
+    HashMap<String, String>,
+    HashMap<String, Vec<String>>,
+) {
+    let mut sig_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut plain_typed: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in state.file_facts.iter() {
+        let facts = entry.value();
+        for ap in &facts.annotated_params {
+            if let Some(dep) = crate::features::diagnostics::parse_depends_fn_name(&ap.depends_text)
+            {
+                sig_deps
+                    .entry(ap.containing_func.clone())
+                    .or_default()
+                    .push(dep);
+            }
+        }
+        for (alias, dep_fn) in &facts.dep_type_aliases {
+            aliases.insert(alias.clone(), dep_fn.clone());
+        }
+        for ptp in &facts.plain_typed_params {
+            plain_typed
+                .entry(ptp.containing_func.clone())
+                .or_default()
+                .push(ptp.type_name.clone());
+        }
+    }
+    (sig_deps, aliases, plain_typed)
+}
+
+/// Python function name of the handler behind `record`, from its `RouteId`
+/// (`"{uri}:{handler}:{METHOD}"`, optionally suffixed `#n`). `sig_deps_map` and
+/// `plain_typed_params` are keyed by it, not by the (possibly `name=`-overridden) route name.
+pub(crate) fn handler_func_name(record: &RouteRecord) -> &str {
+    let id = record.id.0.as_str();
+    match id.strip_prefix(record.handler.uri.as_str()) {
+        Some(rest) => {
+            let rest = rest.trim_start_matches(':');
+            rest.rfind(':').map_or(rest, |i| &rest[..i])
+        }
+        None => &record.name,
+    }
+}
+
+/// Names a handler already binds, i.e. path parameters that must NOT be reported as
+/// missing by `route/param-missing-arg` and for which "Add parameter" must not be offered:
+/// the handler's own parameters plus every parameter of the dependencies it reaches —
+/// route/router/app-level `dependencies=`, signature `Depends(...)` (nested dependencies
+/// followed through `sig_deps_map`), and plain-typed parameters whose type is a dep type
+/// alias. Returns `None` when the handler takes `*args`/`**kwargs`: anything may be bound.
+pub(crate) fn bound_params(
+    linked: &Linked,
+    record: &RouteRecord,
+) -> Option<std::collections::HashSet<String>> {
+    if record.handler_has_splat_args {
+        return None;
+    }
+    let mut bound: std::collections::HashSet<String> =
+        record.handler_params.iter().cloned().collect();
+    let func = handler_func_name(record);
+
+    let mut queue: std::collections::VecDeque<String> =
+        record.dependencies.iter().cloned().collect();
+    if let Some(sig_deps) = linked.sig_deps_map.get(func) {
+        queue.extend(sig_deps.iter().cloned());
+    }
+    // `project: CurrentProject` where `CurrentProject = Annotated[T, Depends(fetch_project)]`
+    if let Some(plain_types) = linked.plain_typed_params.get(func) {
+        queue.extend(
+            plain_types
+                .iter()
+                .filter_map(|t| linked.dep_type_aliases.get(t).cloned()),
+        );
+    }
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(dep) = queue.pop_front() {
+        if !visited.insert(dep.clone()) {
+            continue;
+        }
+        if let Some(params) = linked.dep_params.get(&dep) {
+            bound.extend(params.iter().cloned());
+        }
+        if let Some(nested) = linked.sig_deps_map.get(&dep) {
+            queue.extend(nested.iter().cloned());
+        }
+    }
+    Some(bound)
 }
 
 /// Build a set of env keys from files whose basename is in `settings_env_files`.
@@ -234,23 +431,160 @@ fn build_dep_caches(
     (proven, dep_params)
 }
 
+/// A class considered for the model index: direct pydantic subclasses start as models,
+/// derived classes become models once a base resolves to a model (fixpoint).
+struct ClassNode {
+    file: usize,
+    name: String,
+    range: Range,
+    /// Simple base names; empty for direct models.
+    bases: Vec<String>,
+    is_model: bool,
+    is_settings: bool,
+}
+
+/// Import context of one file, cloned only for files that declare derived classes.
+struct ClassFile {
+    uri: Uri,
+    imported_from: HashMap<String, String>,
+    aliases: HashMap<String, String>,
+}
+
+/// Does some base of `classes[idx]` name a model? `Some(is_settings)` when it does.
+/// Resolution prefers a same-file class, then classes in the imported-from module, then any
+/// class with that name (ambiguous names count as a model if ANY candidate is one).
+fn derived_model_status(
+    classes: &[ClassNode],
+    files: &[ClassFile],
+    by_name: &HashMap<String, Vec<usize>>,
+    idx: usize,
+) -> Option<bool> {
+    let cls = &classes[idx];
+    let file = &files[cls.file];
+    let mut found = false;
+    let mut settings = false;
+    for base in &cls.bases {
+        let original = file.aliases.get(base).unwrap_or(base);
+        let Some(cands) = by_name.get(original) else {
+            continue;
+        };
+        let same_file: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&c| c != idx && classes[c].file == cls.file)
+            .collect();
+        let pool: Vec<usize> = if !same_file.is_empty() {
+            same_file
+        } else {
+            let others: Vec<usize> = cands.iter().copied().filter(|&c| c != idx).collect();
+            let by_module: Vec<usize> = match file.imported_from.get(base) {
+                Some(module) => others
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        module_matches_file(module, &file.uri, &files[classes[c].file].uri)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            if by_module.is_empty() {
+                others
+            } else {
+                by_module
+            }
+        };
+        for c in pool {
+            if classes[c].is_model {
+                found = true;
+                settings |= classes[c].is_settings;
+            }
+        }
+    }
+    found.then_some(settings)
+}
+
 fn build_model_index(state: &WorkspaceState) -> HashMap<String, Vec<crate::state::ModelRecord>> {
-    let mut index: HashMap<String, Vec<crate::state::ModelRecord>> = HashMap::new();
+    let mut files: Vec<ClassFile> = Vec::new();
+    let mut classes: Vec<ClassNode> = Vec::new();
     for entry in state.file_facts.iter() {
         let facts = entry.value();
-        for model in &facts.models {
-            index
-                .entry(model.name.clone())
-                .or_default()
-                .push(crate::state::ModelRecord {
-                    name: model.name.clone(),
-                    location: crate::state::Location {
-                        uri: facts.uri.clone(),
-                        range: model.range,
-                    },
-                    is_settings: model.is_settings,
-                });
+        if facts.models.is_empty() && facts.derived_classes.is_empty() {
+            continue;
         }
+        let file = files.len();
+        let has_derived = !facts.derived_classes.is_empty();
+        files.push(ClassFile {
+            uri: facts.uri.clone(),
+            imported_from: if has_derived {
+                facts.imported_from.clone()
+            } else {
+                HashMap::new()
+            },
+            aliases: if has_derived {
+                facts.import_alias_originals.clone()
+            } else {
+                HashMap::new()
+            },
+        });
+        for m in &facts.models {
+            classes.push(ClassNode {
+                file,
+                name: m.name.clone(),
+                range: m.range,
+                bases: Vec::new(),
+                is_model: true,
+                is_settings: m.is_settings,
+            });
+        }
+        for d in &facts.derived_classes {
+            classes.push(ClassNode {
+                file,
+                name: d.name.clone(),
+                range: d.range,
+                bases: d.bases.clone(),
+                is_model: false,
+                is_settings: false,
+            });
+        }
+    }
+
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, c) in classes.iter().enumerate() {
+        by_name.entry(c.name.clone()).or_default().push(i);
+    }
+
+    // Fixpoint: each pass can only promote classes, so it ends after at most
+    // `classes.len()` passes; inheritance cycles never gain a model base and stay out.
+    loop {
+        let mut changed = false;
+        for i in 0..classes.len() {
+            if classes[i].is_model {
+                continue;
+            }
+            if let Some(settings) = derived_model_status(&classes, &files, &by_name, i) {
+                classes[i].is_model = true;
+                classes[i].is_settings = settings;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut index: HashMap<String, Vec<crate::state::ModelRecord>> = HashMap::new();
+    for c in classes.into_iter().filter(|c| c.is_model) {
+        index
+            .entry(c.name.clone())
+            .or_default()
+            .push(crate::state::ModelRecord {
+                name: c.name,
+                location: crate::state::Location {
+                    uri: files[c.file].uri.clone(),
+                    range: c.range,
+                },
+                is_settings: c.is_settings,
+            });
     }
     index
 }
@@ -291,258 +625,883 @@ fn build_template_index(template_roots: &[std::path::PathBuf]) -> HashMap<String
 
 // ── Link context: cross-file indexes ─────────────────────────────────────────
 
+/// Identity of a declared app or router: `(declaring file, variable name, enclosing
+/// function)`. Two apps called `app` in different files — or in different test functions of
+/// one file — are different objects and never cross-link (REQ-ROUTE-12).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ObjKey {
+    uri: Uri,
+    name: String,
+    scope: Option<String>,
+}
+
+impl ObjKey {
+    /// `"{uri}#{name}"` (`@{scope}` appended for function-local objects): the
+    /// `RouteRecord::root_app` key.
+    fn app_key(&self) -> String {
+        match &self.scope {
+            None => format!("{}#{}", self.uri.as_str(), self.name),
+            Some(s) => format!("{}#{}@{s}", self.uri.as_str(), self.name),
+        }
+    }
+}
+
+struct DeclRef<'a> {
+    uri: &'a Uri,
+    name: &'a str,
+    scope: Option<&'a str>,
+    range: Range,
+}
+
+impl DeclRef<'_> {
+    fn key(&self) -> ObjKey {
+        ObjKey {
+            uri: self.uri.clone(),
+            name: self.name.to_owned(),
+            scope: self.scope.map(str::to_owned),
+        }
+    }
+}
+
+enum Decl<'a> {
+    App(&'a AppDecl),
+    Router(&'a RouterDecl),
+}
+
+/// How an include target expression is anchored to a declaring file.
+enum IncludeBinding {
+    /// The import chain proves the declaring file.
+    File(Uri),
+    /// A dotted module path (`from m import x` / `import a.b`); it binds to a declaration
+    /// unless it names a *different* file declaring the same name.
+    Module(String),
+    /// A bare name with no import: the router declared in the including file, or — when the
+    /// including file declares none — any other.
+    Local,
+}
+
+/// One way a route is reachable from an app (or not), produced by [`LinkContext::resolve_route`].
+struct Resolution {
+    path: ResolvedPath,
+    /// Hops outermost-first (root app first); for unresolved paths only the known suffix.
+    chain: Vec<ChainLink>,
+    /// `(root app key, declaration position)`; `None` when no app reaches the route.
+    root: Option<(String, Pos)>,
+    /// `"{mount}:"` per named Mount on the way, outermost first (REQ-ROUTE-10).
+    name_prefix: String,
+    tags: Vec<String>,
+    dependencies: Vec<String>,
+    middleware: Vec<String>,
+    /// Source positions of the route and the include calls above it, outermost first.
+    order: Vec<Pos>,
+}
+
+/// State accumulated while climbing from a route's object to the app that serves it.
+/// Vectors are innermost-first and reversed by [`Climb::finish`].
+#[derive(Clone, Default)]
+struct Climb {
+    segments: Vec<String>,
+    chain: Vec<ChainLink>,
+    names: Vec<String>,
+    tags: Vec<Vec<String>>,
+    deps: Vec<Vec<String>>,
+    mw: Vec<Vec<String>>,
+    order: Vec<Pos>,
+    /// Set after crossing a Starlette `mount`: the parent's tags/dependencies do not apply to
+    /// the mounted app's routes.
+    frozen: bool,
+}
+
+impl Climb {
+    fn finish(mut self, root: Option<(String, Pos)>) -> Resolution {
+        self.segments.reverse();
+        self.chain.reverse();
+        self.names.reverse();
+        self.order.reverse();
+        self.tags.reverse();
+        self.deps.reverse();
+        self.mw.reverse();
+        Resolution {
+            path: if root.is_some() {
+                ResolvedPath::Resolved(join_path_segments(&self.segments))
+            } else {
+                ResolvedPath::Unresolved
+            },
+            chain: self.chain,
+            root,
+            name_prefix: self.names.iter().map(|n| format!("{n}:")).collect(),
+            tags: self.tags.concat(),
+            dependencies: self.deps.concat(),
+            middleware: self.mw.concat(),
+            order: self.order,
+        }
+    }
+
+    fn unresolved(self) -> Resolution {
+        self.finish(None)
+    }
+}
+
 struct LinkContext {
-    /// router_name → Vec<(RouterDecl, source_uri)>  — all declarations with that name
+    /// router variable name → all declarations with that name
     routers: HashMap<String, Vec<(RouterDecl, Uri)>>,
-    /// app_names (FastAPI / Starlette instances)
-    apps: std::collections::HashSet<String>,
-    /// target_name → Vec<(IncludeCall, source_uri)>
-    includes_by_target: HashMap<String, Vec<(IncludeCall, Uri)>>,
-    /// object_name → Vec<MiddlewareCall> (in source order; reversed at use site for add_middleware)
-    middlewares_by_obj: HashMap<String, Vec<MiddlewareCall>>,
+    /// app variable name (FastAPI / Starlette instance) → all declarations with that name
+    apps: HashMap<String, Vec<(AppDecl, Uri)>>,
+    /// every `include_router` / `mount` call, in (file, source) order
+    includes: Vec<(IncludeCall, Uri)>,
+    /// file → (imported symbol → dotted source module), from `from X import Y [as Z]`.
+    /// Lets include resolution tell apart same-named routers declared in different files.
+    imports: HashMap<Uri, HashMap<String, String>>,
+    /// file → (alias → original symbol) for `from X import Y as Z`.
+    aliases: HashMap<Uri, HashMap<String, String>>,
+    /// files with `from X import *`: names they use may come from anywhere.
+    star_imports: HashSet<Uri>,
+    // ── derived by `index` ──
+    /// object → indexes (into `includes`) of the include/mount calls that attach it
+    binds: HashMap<ObjKey, Vec<usize>>,
+    /// include index → the object the call is made on (`app` in `app.include_router(...)`)
+    receivers: Vec<Option<ObjKey>>,
+    /// object → its middleware registrations in source order
+    middlewares: HashMap<ObjKey, Vec<MiddlewareCall>>,
+    included: HashSet<(Uri, String)>,
+    has_unresolved_include: bool,
+    unresolvable_mounts: bool,
+}
+
+/// Dotted module of `recv` (`books` / `a.b.c`): `from pkg import books` makes `books.router`
+/// live in `pkg.books`; with a plain `import a.b.c` nothing is recorded and `a.b.c` itself is
+/// the module. Aliased modules (`from pkg import routes as r`) map back to `routes`.
+fn dotted_module(
+    imports: &HashMap<String, String>,
+    aliases: &HashMap<String, String>,
+    recv: &str,
+) -> String {
+    let first = recv.split('.').next().unwrap_or("");
+    let original = aliases.get(first).map(String::as_str).unwrap_or(first);
+    let recv = format!("{original}{}", &recv[first.len()..]);
+    match imports.get(first) {
+        Some(base) if base.ends_with('.') => format!("{base}{recv}"),
+        Some(base) => format!("{base}.{recv}"),
+        None => recv,
+    }
 }
 
 impl LinkContext {
     fn from_state(state: &WorkspaceState) -> Self {
-        let mut routers: HashMap<String, Vec<(RouterDecl, Uri)>> = HashMap::new();
-        let mut apps = std::collections::HashSet::new();
-        let mut includes_by_target: HashMap<String, Vec<(IncludeCall, Uri)>> = HashMap::new();
+        let mut imports: HashMap<Uri, HashMap<String, String>> = HashMap::new();
+        let mut aliases: HashMap<Uri, HashMap<String, String>> = HashMap::new();
+        let mut star_imports = HashSet::new();
+        let mut routers = Vec::new();
+        let mut apps = Vec::new();
+        let mut includes = Vec::new();
+        let mut mws = Vec::new();
 
         for entry in state.file_facts.iter() {
             let facts: &FileFacts = entry.value();
-            let uri = entry.key().clone();
+            let uri = entry.key();
 
-            for app in &facts.apps {
-                apps.insert(app.name.clone());
+            if !facts.imported_from.is_empty() {
+                imports.insert(uri.clone(), facts.imported_from.clone());
             }
-
-            for router in &facts.routers {
-                routers
-                    .entry(router.name.clone())
-                    .or_default()
-                    .push((router.clone(), uri.clone()));
+            if !facts.import_alias_originals.is_empty() {
+                aliases.insert(uri.clone(), facts.import_alias_originals.clone());
             }
-
-            for inc in &facts.includes {
-                // Index by the full target text and by the last component (suffix match)
-                let key = inc.target.clone();
-                includes_by_target
-                    .entry(key)
-                    .or_default()
-                    .push((inc.clone(), uri.clone()));
-
-                // If target is dotted (books.router), also index by the last segment
-                if let Some(suffix) = inc.target.rsplit('.').next()
-                    && suffix != inc.target
-                {
-                    includes_by_target
-                        .entry(suffix.to_owned())
-                        .or_default()
-                        .push((inc.clone(), uri.clone()));
-                }
-
-                // If the include target is an import alias (e.g. `router as projects_router`),
-                // also index under the original name so routes that use the original name resolve.
-                // Example: `from projects.router import router as projects_router` +
-                // `app.include_router(projects_router)` → also index under "router".
-                if let Some(original) = facts.import_alias_originals.get(&inc.target) {
-                    includes_by_target
-                        .entry(original.clone())
-                        .or_default()
-                        .push((inc.clone(), uri.clone()));
-                }
+            if facts.imported_names.iter().any(|n| n == "*") {
+                star_imports.insert(uri.clone());
             }
+            routers.extend(facts.routers.iter().map(|r| (r.clone(), uri.clone())));
+            apps.extend(facts.apps.iter().map(|a| (a.clone(), uri.clone())));
+            includes.extend(facts.includes.iter().map(|i| (i.clone(), uri.clone())));
+            mws.extend(facts.middlewares.iter().map(|m| (m.clone(), uri.clone())));
         }
 
-        // Build middleware index: object_name → Vec<MiddlewareCall> in source order
-        let mut middlewares_by_obj: HashMap<String, Vec<MiddlewareCall>> = HashMap::new();
-        for entry in state.file_facts.iter() {
-            let facts: &FileFacts = entry.value();
-            for mw in &facts.middlewares {
-                if !mw.app_name.is_empty() {
-                    middlewares_by_obj
-                        .entry(mw.app_name.clone())
-                        .or_default()
-                        .push(mw.clone());
-                }
-            }
-        }
-
-        Self {
-            routers,
-            apps,
-            includes_by_target,
-            middlewares_by_obj,
-        }
+        Self::new(routers, apps, includes, mws, imports, aliases, star_imports)
     }
 
-    /// Compute the middleware chain for a route registered on `object_name`.
-    /// Returns names in execution order (outermost first):
-    ///   app-level (reversed source) → router-level (reversed source) → ...
-    /// Each level's add_middleware registrations are reversed (prepend semantics).
-    fn middleware_chain(&self, object_name: &str) -> Vec<String> {
-        // BFS from innermost (route's router) to outermost (app), branching over ALL include sites.
-        let mut levels: Vec<Vec<String>> = vec![];
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    fn new(
+        routers: Vec<(RouterDecl, Uri)>,
+        apps: Vec<(AppDecl, Uri)>,
+        mut includes: Vec<(IncludeCall, Uri)>,
+        mws: Vec<(MiddlewareCall, Uri)>,
+        imports: HashMap<Uri, HashMap<String, String>>,
+        aliases: HashMap<Uri, HashMap<String, String>>,
+        star_imports: HashSet<Uri>,
+    ) -> Self {
+        // DashMap iteration order is per-process random; lookups that pick "the"
+        // declaration or walk include sites must not depend on it.
+        let mut routers_by_name: HashMap<String, Vec<(RouterDecl, Uri)>> = HashMap::new();
+        for (r, u) in routers {
+            routers_by_name
+                .entry(r.name.clone())
+                .or_default()
+                .push((r, u));
+        }
+        for decls in routers_by_name.values_mut() {
+            decls.sort_by(|a, b| {
+                (a.1.as_str(), pos(a.0.range.start)).cmp(&(b.1.as_str(), pos(b.0.range.start)))
+            });
+        }
+        let mut apps_by_name: HashMap<String, Vec<(AppDecl, Uri)>> = HashMap::new();
+        for (a, u) in apps {
+            apps_by_name.entry(a.name.clone()).or_default().push((a, u));
+        }
+        for decls in apps_by_name.values_mut() {
+            decls.sort_by(|a, b| {
+                (a.1.as_str(), pos(a.0.range.start)).cmp(&(b.1.as_str(), pos(b.0.range.start)))
+            });
+        }
+        includes.sort_by(|a, b| {
+            (a.1.as_str(), pos(a.0.range.start)).cmp(&(b.1.as_str(), pos(b.0.range.start)))
+        });
 
-        queue.push_back(object_name.to_owned());
-        seen.insert(object_name.to_owned());
+        let mut ctx = Self {
+            routers: routers_by_name,
+            apps: apps_by_name,
+            includes,
+            imports,
+            aliases,
+            star_imports,
+            binds: HashMap::new(),
+            receivers: Vec::new(),
+            middlewares: HashMap::new(),
+            included: HashSet::new(),
+            has_unresolved_include: false,
+            unresolvable_mounts: false,
+        };
+        ctx.index(mws);
+        ctx
+    }
 
-        while let Some(current) = queue.pop_front() {
-            // Collect middleware at this level (source order), then reverse for prepend semantics
-            if let Some(mws) = self.middlewares_by_obj.get(&current) {
-                let mut names: Vec<String> = mws
-                    .iter()
-                    .map(|m| match &m.source {
-                        MwSource::Class(n) => n.clone(),
-                        MwSource::DecoratorFn(n) => n.clone(),
-                    })
-                    .collect();
-                names.reverse();
-                if !names.is_empty() {
-                    levels.push(names);
+    /// Bind every include/mount call to the objects it attaches (and the object it is
+    /// called on) once, so route resolution never rescans include sites by bare name.
+    fn index(&mut self, mut mws: Vec<(MiddlewareCall, Uri)>) {
+        let mut binds: HashMap<ObjKey, Vec<usize>> = HashMap::new();
+        let mut receivers = Vec::with_capacity(self.includes.len());
+        let mut included = HashSet::new();
+        let mut has_unresolved_include = false;
+        let mut unresolvable_mounts = false;
+
+        for (i, (inc, uri)) in self.includes.iter().enumerate() {
+            receivers.push(self.lookup_obj(&inc.app_name, uri, inc.scope.as_deref()));
+            let keys = self.bind_include(inc, uri);
+            if keys.is_empty() {
+                if inc.is_mount {
+                    unresolvable_mounts = true;
+                } else {
+                    has_unresolved_include = true;
                 }
-            }
-
-            if self.apps.contains(&current) {
                 continue;
             }
-
-            // Branch over ALL include sites (not just first)
-            if let Some(includes) = self.includes_by_target.get(&current) {
-                for (inc, _) in includes {
-                    if !inc.app_name.is_empty() && seen.insert(inc.app_name.clone()) {
-                        queue.push_back(inc.app_name.clone());
-                    }
+            for key in keys {
+                included.insert((key.uri.clone(), key.name.clone()));
+                let slot = binds.entry(key).or_default();
+                if !slot.contains(&i) {
+                    slot.push(i);
                 }
             }
         }
 
-        // Reverse levels so outermost (app) comes first in execution order
-        levels.reverse();
-        levels.into_iter().flatten().collect()
+        mws.sort_by(|a, b| {
+            (a.1.as_str(), pos(a.0.range.start)).cmp(&(b.1.as_str(), pos(b.0.range.start)))
+        });
+        let mut middlewares: HashMap<ObjKey, Vec<MiddlewareCall>> = HashMap::new();
+        for (mw, uri) in mws {
+            if let Some(key) = self.lookup_obj(&mw.app_name, &uri, None) {
+                middlewares.entry(key).or_default().push(mw);
+            }
+        }
+
+        self.binds = binds;
+        self.receivers = receivers;
+        self.middlewares = middlewares;
+        self.included = included;
+        self.has_unresolved_include = has_unresolved_include;
+        self.unresolvable_mounts = unresolvable_mounts;
     }
 
-    /// Resolve all full paths for a route registered on `object_name` with
-    /// decorator `path`. Returns one entry per mount site (multiple when a
-    /// router is included in more than one place — REQ-ROUTE-12 / xrm.3).
-    fn resolve_route_paths(
+    /// All declarations (routers and apps) of a variable called `name`, in every file.
+    fn decls_named<'a>(&'a self, name: &str) -> Vec<DeclRef<'a>> {
+        let routers = self
+            .routers
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(r, u)| DeclRef {
+                uri: u,
+                name: &r.name,
+                scope: r.scope.as_deref(),
+                range: r.range,
+            });
+        let apps = self
+            .apps
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(a, u)| DeclRef {
+                uri: u,
+                name: &a.name,
+                scope: a.scope.as_deref(),
+                range: a.range,
+            });
+        routers.chain(apps).collect()
+    }
+
+    fn decl(&self, key: &ObjKey) -> Option<Decl<'_>> {
+        let same = |uri: &Uri, scope: &Option<String>| *uri == key.uri && *scope == key.scope;
+        if let Some((r, _)) = self
+            .routers
+            .get(&key.name)
+            .and_then(|v| v.iter().find(|(r, u)| same(u, &r.scope)))
+        {
+            return Some(Decl::Router(r));
+        }
+        self.apps
+            .get(&key.name)
+            .and_then(|v| v.iter().find(|(a, u)| same(u, &a.scope)))
+            .map(|(a, _)| Decl::App(a))
+    }
+
+    fn decl_range(&self, key: &ObjKey) -> Option<Range> {
+        self.decls_named(&key.name)
+            .into_iter()
+            .find(|d| d.uri == &key.uri && d.scope == key.scope.as_deref())
+            .map(|d| d.range)
+    }
+
+    /// The app/router that the name `name` denotes where it is used (`uri`, inside function
+    /// `scope`): a declaration in that file (innermost scope first), else the declaration
+    /// the import chain leads to, else the only declaration of that name when the file
+    /// imports it unprovably (re-export, `import *`). `None` when it cannot be pinned down.
+    fn lookup_obj(&self, name: &str, uri: &Uri, scope: Option<&str>) -> Option<ObjKey> {
+        let decls = self.decls_named(name);
+        let local: Vec<&DeclRef> = decls.iter().filter(|d| d.uri == uri).collect();
+        if !local.is_empty() {
+            let by_scope = |s: Option<&str>| local.iter().find(|d| d.scope == s).map(|d| d.key());
+            return scope
+                .and_then(|s| by_scope(Some(s)))
+                .or_else(|| by_scope(None))
+                .or_else(|| match local.as_slice() {
+                    [d] => Some(d.key()),
+                    _ => None,
+                });
+        }
+
+        let orig = self.original_name(uri, name);
+        let imported = self.imports.get(uri).and_then(|m| m.get(name));
+        if let Some(module) = imported
+            && let Some(file) = self.declaring_file(module, uri, orig, 0)
+        {
+            let in_file: Vec<DeclRef> = self
+                .decls_named(orig)
+                .into_iter()
+                .filter(|d| *d.uri == file)
+                .collect();
+            return in_file
+                .iter()
+                .find(|d| d.scope.is_none())
+                .or(match in_file.as_slice() {
+                    [d] => Some(d),
+                    _ => None,
+                })
+                .map(DeclRef::key);
+        }
+        if imported.is_some() || self.star_imports.contains(uri) {
+            let global = self.decls_named(orig);
+            if let [d] = global.as_slice() {
+                return Some(d.key());
+            }
+        }
+        None
+    }
+
+    /// Middleware names registered on `obj`, outermost first. `add_middleware` /
+    /// `@middleware` calls prepend (so they run in reverse registration order) and the
+    /// constructor list `FastAPI(middleware=[...])` keeps its order after them (REQ-MW-04).
+    fn middleware_names(&self, obj: &ObjKey) -> Vec<String> {
+        let Some(mws) = self.middlewares.get(obj) else {
+            return vec![];
+        };
+        let name = |m: &MiddlewareCall| match &m.source {
+            MwSource::Class(n) | MwSource::DecoratorFn(n) => n.clone(),
+        };
+        let mut out: Vec<String> = mws
+            .iter()
+            .filter(|m| !m.from_constructor)
+            .map(name)
+            .collect();
+        out.reverse();
+        out.extend(mws.iter().filter(|m| m.from_constructor).map(name));
+        out
+    }
+
+    /// All ways a route registered on `object_name` (used in `route_uri`, inside function
+    /// `scope`) with decorator `path` is reachable from an app: one [`Resolution`] per
+    /// include/mount site chain (a router included twice yields two — REQ-ROUTE-12 / xrm.3).
+    fn resolve_route(
         &self,
         route_uri: &Uri,
+        scope: Option<&str>,
         object_name: &str,
         path: &PrefixValue,
-    ) -> Vec<ResolvedPath> {
-        let route_segment = match path {
-            PrefixValue::Literal(p) => p.clone(),
-            PrefixValue::Unresolved => return vec![ResolvedPath::Unresolved],
+        route_pos: Pos,
+    ) -> Vec<Resolution> {
+        let mut st = Climb::default();
+        st.order.push(route_pos);
+        if let PrefixValue::Literal(p) = path {
+            st.segments.push(p.clone());
+        }
+        let Some(obj) = self.lookup_obj(object_name, route_uri, scope) else {
+            return vec![st.unresolved()];
         };
-        self.resolve_paths_from(
-            object_name,
-            route_uri,
-            vec![route_segment],
-            0,
-            &mut HashSet::new(),
-        )
-    }
-
-    /// Find the router declaration for `name`, preferring `prefer_uri` when
-    /// multiple files define a variable with the same name.
-    fn find_router<'a>(&'a self, name: &str, prefer_uri: &Uri) -> Option<&'a RouterDecl> {
-        let entries = self.routers.get(name)?;
-        if let Some((r, _)) = entries.iter().find(|(_, u)| u == prefer_uri) {
-            return Some(r);
-        }
-        if entries.len() == 1 {
-            Some(&entries[0].0)
-        } else {
-            None
-        }
-    }
-
-    /// Recursive helper: accumulates prefix segments walking up the include
-    /// chain and branches whenever a router has multiple include sites.
-    fn resolve_paths_from(
-        &self,
-        object_name: &str,
-        prefer_uri: &Uri,
-        segments: Vec<String>,
-        depth: usize,
-        visiting: &mut HashSet<(String, Uri)>,
-    ) -> Vec<ResolvedPath> {
-        if depth > 32 {
-            return vec![ResolvedPath::Unresolved];
-        }
-
-        if self.apps.contains(object_name) {
-            let mut rev = segments;
-            rev.reverse();
-            return vec![ResolvedPath::Resolved(join_path_segments(&rev))];
-        }
-
-        let key = (object_name.to_owned(), prefer_uri.clone());
-        if !visiting.insert(key.clone()) {
-            return vec![ResolvedPath::Unresolved];
-        }
-
-        // Push the router's own prefix before climbing to its include sites
-        let mut segments = segments;
-        if let Some(router) = self.find_router(object_name, prefer_uri) {
-            match &router.prefix {
-                PrefixValue::Literal(p) => {
-                    if !p.is_empty() {
-                        segments.push(p.clone());
-                    }
-                }
-                PrefixValue::Unresolved => {
-                    visiting.remove(&key);
-                    return vec![ResolvedPath::Unresolved];
-                }
+        let mut out = Vec::new();
+        self.climb(&obj, st, 0, &mut HashSet::new(), &mut out);
+        if matches!(path, PrefixValue::Unresolved) {
+            for r in &mut out {
+                r.path = ResolvedPath::Unresolved;
             }
         }
+        out
+    }
 
-        let Some(includes) = self.includes_by_target.get(object_name) else {
-            // Router not yet included anywhere (REQ-ROUTE-05)
-            visiting.remove(&key);
-            return vec![ResolvedPath::Unresolved];
+    fn climb(
+        &self,
+        obj: &ObjKey,
+        st: Climb,
+        depth: usize,
+        visiting: &mut HashSet<ObjKey>,
+        out: &mut Vec<Resolution>,
+    ) {
+        if depth > 32 || !visiting.insert(obj.clone()) {
+            out.push(st.unresolved());
+            return;
+        }
+        self.climb_object(obj, st, depth, visiting, out);
+        visiting.remove(obj);
+    }
+
+    /// Add `obj`'s own contribution (prefix, tags, dependencies, middleware) to `st`, then
+    /// continue to every call that attaches it; an app nobody mounts is the root.
+    fn climb_object(
+        &self,
+        obj: &ObjKey,
+        mut st: Climb,
+        depth: usize,
+        visiting: &mut HashSet<ObjKey>,
+        out: &mut Vec<Resolution>,
+    ) {
+        let (own_prefix, tags, deps, app_range) = match self.decl(obj) {
+            Some(Decl::Router(r)) => (r.prefix.clone(), &r.tags, &r.dependencies, None),
+            Some(Decl::App(a)) => (
+                PrefixValue::Literal(String::new()),
+                &a.tags,
+                &a.dependencies,
+                Some(a.range),
+            ),
+            None => {
+                out.push(st.unresolved());
+                return;
+            }
         };
+        let PrefixValue::Literal(own) = own_prefix else {
+            out.push(st.unresolved());
+            return;
+        };
+        if !own.is_empty() {
+            st.segments.push(own.clone());
+        }
+        if !st.frozen {
+            st.tags.push(tags.clone());
+            st.deps.push(deps.clone());
+        }
+        st.mw.push(self.middleware_names(obj));
 
-        // Branch: one resolved path per include site
-        let mut results = Vec::new();
-        for (inc, inc_uri) in includes.iter() {
-            let mut branch = segments.clone();
+        let sites = self.binds.get(obj).map(Vec::as_slice).unwrap_or(&[]);
+        if sites.is_empty() {
+            st.chain.push(ChainLink {
+                prefix: own,
+                object_name: obj.name.clone(),
+            });
+            // An app nobody mounts is a root; a router nobody includes is an orphan
+            // (REQ-ROUTE-05).
+            out.push(match app_range {
+                Some(range) => st.finish(Some((obj.app_key(), pos(range.start)))),
+                None => st.unresolved(),
+            });
+            return;
+        }
+
+        for &i in sites {
+            let Some((inc, _)) = self.includes.get(i) else {
+                continue;
+            };
+            let mut b = st.clone();
+            b.order.push(pos(inc.range.start));
             match &inc.prefix {
                 PrefixValue::Literal(p) => {
                     if !p.is_empty() {
-                        branch.push(p.clone());
+                        b.segments.push(p.clone());
                     }
+                    b.chain.push(ChainLink {
+                        prefix: join_path_segments(&[p.clone(), own.clone()]),
+                        object_name: obj.name.clone(),
+                    });
                 }
                 PrefixValue::Unresolved => {
-                    results.push(ResolvedPath::Unresolved);
+                    b.chain.push(ChainLink {
+                        prefix: own.clone(),
+                        object_name: obj.name.clone(),
+                    });
+                    out.push(b.unresolved());
                     continue;
                 }
             }
-            if inc.app_name.is_empty() {
-                results.push(ResolvedPath::Unresolved);
-                continue;
+            if inc.is_mount {
+                b.frozen = true;
+                if let Some(name) = &inc.mount_name {
+                    b.names.push(name.clone());
+                }
+            } else if !b.frozen {
+                b.tags.push(inc.tags.clone());
+                b.deps.push(inc.dependencies.clone());
             }
-            // The include call's app_name refers to a name in inc_uri's file
-            results.extend(self.resolve_paths_from(
-                &inc.app_name,
-                inc_uri,
-                branch,
-                depth + 1,
-                visiting,
-            ));
-        }
-
-        visiting.remove(&key);
-        if results.is_empty() {
-            vec![ResolvedPath::Unresolved]
-        } else {
-            results
+            match self.receivers.get(i).and_then(Option::as_ref) {
+                Some(recv) => self.climb(recv, b, depth + 1, visiting, out),
+                None => out.push(b.unresolved()),
+            }
         }
     }
+
+    /// `name` as spelled in the module it was imported from (`from m import orig as name`).
+    fn original_name<'a>(&'a self, uri: &Uri, name: &'a str) -> &'a str {
+        self.aliases
+            .get(uri)
+            .and_then(|m| m.get(name))
+            .map(String::as_str)
+            .unwrap_or(name)
+    }
+
+    /// Follow `from <module> import <symbol>` (made in `from`) to the file that declares
+    /// the router/app `symbol`, through re-exports (`views.py` doing `from .router import
+    /// router`). `None` when the chain leaves the indexed files or is not unique.
+    fn declaring_file(&self, module: &str, from: &Uri, symbol: &str, depth: u8) -> Option<Uri> {
+        if depth > 4 {
+            return None;
+        }
+        let decls = self.decls_named(symbol);
+        let mut files: Vec<&Uri> = decls
+            .iter()
+            .map(|d| d.uri)
+            .chain(self.imports.keys())
+            .filter(|u| module_match(module, from, u) == ModuleMatch::Exact)
+            .collect();
+        files.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        files.dedup();
+        let [file] = files.as_slice() else {
+            return None;
+        };
+        if decls.iter().any(|d| d.uri == *file) {
+            return Some((*file).clone());
+        }
+        let next = self.imports.get(*file)?.get(symbol)?;
+        self.declaring_file(next, file, self.original_name(file, symbol), depth + 1)
+    }
+
+    fn module_of_dotted(&self, uri: &Uri, recv: &str) -> String {
+        let empty = HashMap::new();
+        dotted_module(
+            self.imports.get(uri).unwrap_or(&empty),
+            self.aliases.get(uri).unwrap_or(&empty),
+            recv,
+        )
+    }
+
+    /// The objects the include/mount target expression of `inc` (made in `inc_uri`) can
+    /// denote. Only a *proven* mismatch excludes a declaration: an import path that names a
+    /// different file declaring the same name, a locally declared object of a different file,
+    /// or a function-local declaration of another function. An import path matching no
+    /// declaring file (re-export through a third module, aliased module import) proves
+    /// nothing and is accepted. Empty when the target cannot be tied to a workspace
+    /// declaration (dynamic expression, loop variable, library object).
+    fn bind_include(&self, inc: &IncludeCall, inc_uri: &Uri) -> Vec<ObjKey> {
+        let target = inc.target.as_str();
+        if let Some(keys) = self.bind_instance_attr(target, inc_uri) {
+            return keys;
+        }
+        let is_ident =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !target.split('.').all(is_ident) {
+            return vec![];
+        }
+        let last = target.rsplit('.').next().unwrap_or(target);
+        let name = if last == target {
+            self.original_name(inc_uri, target)
+        } else {
+            last
+        };
+        let decls = self.decls_named(name);
+        let inc_scope = inc.scope.as_deref();
+        // A function-local declaration is visible only inside its function and shadows a
+        // module-level one there.
+        let visible = |d: &DeclRef| match d.scope {
+            Some(s) => d.uri == inc_uri && inc_scope == Some(s),
+            None => inc_scope
+                .is_none_or(|s| !decls.iter().any(|o| o.uri == inc_uri && o.scope == Some(s))),
+        };
+        let binding = self.include_binding(inc_uri, target);
+        let decl_uris: Vec<&Uri> = decls.iter().map(|d| d.uri).collect();
+        decls
+            .iter()
+            .filter(|d| visible(d))
+            .filter(|d| self.binding_allows(&binding, inc_uri, d.uri, &decl_uris))
+            .map(DeclRef::key)
+            .collect()
+    }
+
+    fn include_binding(&self, inc_uri: &Uri, target: &str) -> IncludeBinding {
+        if let Some((recv, _)) = target.rsplit_once('.') {
+            return IncludeBinding::Module(self.module_of_dotted(inc_uri, recv));
+        }
+        // Bare target: the object's own name, or an alias of it (`router as x_router`).
+        match self.imports.get(inc_uri).and_then(|m| m.get(target)) {
+            Some(module) => {
+                match self.declaring_file(module, inc_uri, self.original_name(inc_uri, target), 0) {
+                    Some(declaring) => IncludeBinding::File(declaring),
+                    None => IncludeBinding::Module(module.clone()),
+                }
+            }
+            None => IncludeBinding::Local,
+        }
+    }
+
+    /// May an include anchored by `binding` denote the declaration in file `decl`?
+    /// `decl_uris` are the files declaring that name.
+    fn binding_allows(
+        &self,
+        binding: &IncludeBinding,
+        inc_uri: &Uri,
+        decl: &Uri,
+        decl_uris: &[&Uri],
+    ) -> bool {
+        match binding {
+            IncludeBinding::File(file) => file == decl,
+            IncludeBinding::Module(module) => {
+                module_matches_file(module, inc_uri, decl)
+                    || !decl_uris
+                        .iter()
+                        .any(|u| *u != decl && module_matches_file(module, inc_uri, u))
+            }
+            IncludeBinding::Local => inc_uri == decl || !decl_uris.contains(&inc_uri),
+        }
+    }
+
+    /// Targets that live on an instance (REQ-ROUTE-13): `self.router` binds to the
+    /// `self.router = APIRouter()` of the including file, `Resource().router` to the one in
+    /// the file defining `Resource` (declared or imported). `None` for other expressions;
+    /// `Some(vec![])` when the instance attribute cannot be pinned to exactly one declaration.
+    fn bind_instance_attr(&self, target: &str, inc_uri: &Uri) -> Option<Vec<ObjKey>> {
+        let (recv, attr) = target.rsplit_once('.')?;
+        let is_self = matches!(recv, "self" | "cls");
+        let callee = recv
+            .strip_suffix(')')
+            .and_then(|r| r.split_once('('))
+            .map(|(callee, _)| callee);
+        if !is_self && callee.is_none() {
+            return None;
+        }
+        let wanted = format!("self.{attr}");
+        let decls = self.decls_named(&wanted);
+        let candidates: Vec<&DeclRef> = if is_self {
+            decls.iter().filter(|d| d.uri == inc_uri).collect()
+        } else {
+            let callee = callee.unwrap_or_default();
+            let is_ident =
+                |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if !callee.split('.').all(is_ident) {
+                return Some(vec![]);
+            }
+            // Module of the class: its import, or (dotted) the module path before it.
+            let module = match callee.rsplit_once('.') {
+                Some((module, _class)) => Some(self.module_of_dotted(inc_uri, module)),
+                None => self
+                    .imports
+                    .get(inc_uri)
+                    .and_then(|m| m.get(callee))
+                    .cloned(),
+            };
+            decls
+                .iter()
+                .filter(|d| match &module {
+                    Some(m) => module_matches_file(m, inc_uri, d.uri),
+                    None => d.uri == inc_uri,
+                })
+                .collect()
+        };
+        Some(match candidates.as_slice() {
+            [d] => vec![d.key()],
+            _ => vec![],
+        })
+    }
+}
+
+/// Declarations of the router/app that include-target expression `target` (as written in
+/// file `from`: bare, aliased, dotted `pkg.router`, `self.router`, `Class().router`) names.
+/// Import-bound result; every candidate when truly ambiguous; empty when none.
+pub(crate) fn resolve_include_target(
+    state: &WorkspaceState,
+    from: &Uri,
+    target: &str,
+) -> Vec<Location> {
+    let ctx = LinkContext::from_state(state);
+    let inc = IncludeCall {
+        target: target.to_owned(),
+        ..Default::default()
+    };
+    ctx.bind_include(&inc, from)
+        .iter()
+        .filter_map(|key| {
+            ctx.decl_range(key).map(|range| Location {
+                uri: key.uri.clone(),
+                range,
+            })
+        })
+        .collect()
+}
+
+/// Definitions of the dependency `name` (as written inside `Depends(...)` in file `from`:
+/// bare, aliased, or dotted `deps.get_db`). A same-file definition wins; otherwise the
+/// definitions in the file(s) the import path names (exact module before package); when none
+/// is provably bound, every definition of that name.
+pub(crate) fn resolve_dep_target(state: &WorkspaceState, from: &Uri, name: &str) -> Vec<Location> {
+    let (imports, aliases) = {
+        let Some(facts) = state.file_facts.get(from) else {
+            return vec![];
+        };
+        (
+            facts.imported_from.clone(),
+            facts.import_alias_originals.clone(),
+        )
+    };
+    let (orig, module) = match name.rsplit_once('.') {
+        None => (
+            aliases.get(name).map_or(name, String::as_str),
+            imports.get(name).cloned(),
+        ),
+        Some((recv, last)) => (last, Some(dotted_module(&imports, &aliases, recv))),
+    };
+
+    let mut defs: Vec<(Uri, Location)> = Vec::new();
+    for entry in state.file_facts.iter() {
+        for def in entry.value().dep_defs.iter().filter(|d| d.name == orig) {
+            defs.push((
+                entry.key().clone(),
+                Location {
+                    uri: def.node_id.uri.clone(),
+                    range: def.node_id.range,
+                },
+            ));
+        }
+    }
+    defs.sort_by(|a, b| {
+        (a.0.as_str(), pos(a.1.range.start)).cmp(&(b.0.as_str(), pos(b.1.range.start)))
+    });
+
+    let pick = |defs: Vec<&(Uri, Location)>| -> Vec<Location> {
+        defs.into_iter().map(|(_, loc)| loc.clone()).collect()
+    };
+    if !name.contains('.') {
+        let local: Vec<_> = defs.iter().filter(|(u, _)| u == from).collect();
+        if !local.is_empty() {
+            return pick(local);
+        }
+    }
+    if let Some(module) = &module {
+        let matched: Vec<_> = defs
+            .iter()
+            .map(|d| (d, module_match(module, from, &d.0)))
+            .filter(|(_, m)| *m != ModuleMatch::No)
+            .collect();
+        let exact: Vec<_> = matched
+            .iter()
+            .filter(|(_, m)| *m == ModuleMatch::Exact)
+            .map(|(d, _)| *d)
+            .collect();
+        if !exact.is_empty() {
+            return pick(exact);
+        }
+        if !matched.is_empty() {
+            return pick(matched.into_iter().map(|(d, _)| d).collect());
+        }
+    }
+    pick(defs.iter().collect())
+}
+
+/// Path components of a file URI's path with `.py` and a trailing `__init__` removed:
+/// `/app/pkg/books/__init__.py` → [app, pkg, books].
+fn module_components(path: &str) -> Vec<&str> {
+    let mut comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(last) = comps.last_mut() {
+        *last = last.strip_suffix(".py").unwrap_or(last);
+    }
+    if comps.last() == Some(&"__init__") {
+        comps.pop();
+    }
+    comps
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleMatch {
+    No,
+    /// `decl` lives inside the package the module names.
+    Package,
+    /// The module names `decl` itself.
+    Exact,
+}
+
+/// Could `module` (a dotted `from <module> import …` path, possibly relative to `from`)
+/// denote `decl` or a package containing it? Absolute modules match any contiguous run of
+/// path components, so source roots (`src/`) don't matter.
+fn module_match(module: &str, from: &Uri, decl: &Uri) -> ModuleMatch {
+    let decl_comps = module_components(decl.path().as_str());
+    let dots = module.chars().take_while(|c| *c == '.').count();
+    let rest = module[dots..].split('.').filter(|s| !s.is_empty());
+    if dots == 0 {
+        let wanted: Vec<&str> = rest.collect();
+        if wanted.is_empty() || decl_comps.len() < wanted.len() {
+            return ModuleMatch::No;
+        }
+        return if decl_comps.ends_with(&wanted) {
+            ModuleMatch::Exact
+        } else if decl_comps.windows(wanted.len()).any(|w| w == wanted) {
+            ModuleMatch::Package
+        } else {
+            ModuleMatch::No
+        };
+    }
+    // Relative import: start in the importing file's package, climb `dots - 1` levels.
+    let mut base: Vec<&str> = from
+        .path()
+        .as_str()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    base.pop(); // file name
+    for _ in 1..dots {
+        if base.pop().is_none() {
+            return ModuleMatch::No;
+        }
+    }
+    base.extend(rest);
+    if decl_comps == base {
+        ModuleMatch::Exact
+    } else if decl_comps.starts_with(&base) {
+        ModuleMatch::Package
+    } else {
+        ModuleMatch::No
+    }
+}
+
+fn module_matches_file(module: &str, from: &Uri, decl: &Uri) -> bool {
+    module_match(module, from, decl) != ModuleMatch::No
 }
 
 /// Join path segments, collapsing any doubled `//` at joins (REQ-ROUTE-04).
@@ -1042,32 +2001,42 @@ fn path_segments(path: &str) -> Vec<&str> {
 
 // ── Test refs index (REQ-TLINK-02) ───────────────────────────────────────────
 
-/// Match all `ClientCall` facts against the path trie and build the
-/// `test_refs` index: route → list of call sites.
+/// Outcome of matching one client call against the routes.
+enum ClientMatch {
+    Linked(Vec<RouteId>),
+    /// The path is too dynamic to say which route (or whether any) it hits: never reported
+    /// as unmatched (REQ-TLINK-03/04).
+    Ambiguous,
+    Unmatched,
+}
+
+type TestRefs = (HashMap<RouteId, Vec<ClientCallSite>>, HashSet<(Uri, Range)>);
+
+/// Match all `ClientCall` facts against the path trie and build the `test_refs` index
+/// (route → list of call sites) plus the set of ambiguous call sites `(file, call range)`.
 fn build_test_refs(
     state: &WorkspaceState,
     trie: &PathTrie,
     route_index: &HashMap<RouteId, Vec<RouteRecord>>,
-) -> HashMap<RouteId, Vec<ClientCallSite>> {
+) -> TestRefs {
     let mut test_refs: HashMap<RouteId, Vec<ClientCallSite>> = HashMap::new();
+    let mut ambiguous: HashSet<(Uri, Range)> = HashSet::new();
 
     for entry in state.file_facts.iter() {
         let facts = entry.value();
         let file_uri = entry.key();
 
         for call in &facts.client_calls {
-            let matched_ids = if let Some(segments) = &call.fstring_segments {
-                // REQ-TLINK-03: segment-by-segment matching — link only when exactly one route matches.
-                let ids = match_fstring_segments(route_index, segments, &call.method);
-                if ids.len() == 1 { ids } else { vec![] }
-            } else if call.is_prefix {
-                match_prefix(route_index, &call.path, &call.method, call.path_depth)
-            } else {
-                match_call(trie, route_index, &call.path, &call.method)
+            let mut matched_ids = match match_client_call(trie, route_index, call) {
+                ClientMatch::Linked(ids) => ids,
+                ClientMatch::Ambiguous => {
+                    ambiguous.insert((file_uri.clone(), call.range));
+                    continue;
+                }
+                ClientMatch::Unmatched => continue,
             };
-            if matched_ids.is_empty() {
-                continue;
-            }
+            matched_ids.sort();
+            matched_ids.dedup();
             let site = ClientCallSite {
                 method: call.method.clone(),
                 path: call.path.clone(),
@@ -1082,7 +2051,37 @@ fn build_test_refs(
         }
     }
 
-    test_refs
+    (test_refs, ambiguous)
+}
+
+fn match_client_call(
+    trie: &PathTrie,
+    route_index: &HashMap<RouteId, Vec<RouteRecord>>,
+    call: &ClientCall,
+) -> ClientMatch {
+    let ids = if let Some(segments) = &call.fstring_segments {
+        if fstring_is_ambiguous(segments) {
+            return ClientMatch::Ambiguous;
+        }
+        // REQ-TLINK-03: segment-by-segment matching — link only when exactly one route matches.
+        let ids = match_fstring_segments(route_index, segments, &call.method);
+        if ids.len() > 1 {
+            return ClientMatch::Ambiguous;
+        }
+        ids
+    } else if call.is_prefix {
+        if call.path.is_empty() {
+            return ClientMatch::Ambiguous;
+        }
+        match_prefix(route_index, &call.path, &call.method, call.path_depth)
+    } else {
+        match_call(trie, route_index, &call.path, &call.method)
+    };
+    if ids.is_empty() {
+        ClientMatch::Unmatched
+    } else {
+        ClientMatch::Linked(ids)
+    }
 }
 
 /// Look up matching route IDs for a client call path + method.
@@ -1126,39 +2125,26 @@ fn match_prefix(
     }
     route_index
         .iter()
-        .filter_map(|(id, records)| {
-            records.first().and_then(|rec| {
-                if &rec.method == method
-                    && let ResolvedPath::Resolved(ref path) = rec.resolved_path
-                    && path.starts_with(prefix)
-                {
-                    if let Some(expected_depth) = path_depth {
-                        let route_depth = path.trim_end_matches('/').split('/').count();
-                        if route_depth != expected_depth {
-                            return None;
-                        }
-                    }
-                    return Some(id.clone());
-                }
-                None
+        .filter(|(_, records)| {
+            records.iter().any(|rec| {
+                &rec.method == method
+                    && matches!(&rec.resolved_path, ResolvedPath::Resolved(path)
+                    if path.starts_with(prefix)
+                        && path_depth.is_none_or(|expected| {
+                            path.trim_end_matches('/').split('/').count() == expected
+                        }))
             })
         })
+        .map(|(id, _)| id.clone())
         .collect()
 }
 
-/// Match f-string paths against all routes using segment-by-segment comparison (REQ-TLINK-03).
-/// A `Literal` segment must match exactly; a `Wildcard` matches any single path segment that is
-/// NOT a `{name:path}` multi-segment param (which spans an unknown number of segments).
-/// Returns all route IDs whose resolved path satisfies the full pattern.
-fn match_fstring_segments(
-    route_index: &HashMap<RouteId, Vec<RouteRecord>>,
-    fstring_segments: &[FStringSegment],
-    method: &crate::state::Method,
-) -> Vec<RouteId> {
-    // Convert f-string segments into a flat list of pattern tokens by joining literals and
-    // splitting by `/`, then inserting wildcards in the appropriate positions.
-    // Sentinel that won't appear in URL paths:
-    const WC_SENTINEL: &str = "\x00";
+/// Marks an interpolated expression inside an f-string pattern token.
+const WC_SENTINEL: &str = "\x00";
+
+/// Path pattern of an f-string call as `/`-separated tokens (leading `/` dropped, query
+/// string removed); interpolations are [`WC_SENTINEL`]. A trailing `/` is a final `""` token.
+fn fstring_pattern(fstring_segments: &[FStringSegment]) -> Vec<String> {
     let mut combined = String::new();
     for seg in fstring_segments {
         match seg {
@@ -1166,40 +2152,98 @@ fn match_fstring_segments(
             FStringSegment::Wildcard => combined.push_str(WC_SENTINEL),
         }
     }
-    let raw: Vec<&str> = combined.split('/').collect();
-    let pattern: Vec<&str> = if raw.first().copied() == Some("") {
-        raw[1..].to_vec()
-    } else {
-        raw
-    };
+    let path = combined.split('?').next().unwrap_or_default();
+    let mut tokens: Vec<String> = path.split('/').map(str::to_owned).collect();
+    if tokens.first().is_some_and(String::is_empty) {
+        tokens.remove(0);
+    }
+    tokens
+}
 
-    route_index
+/// An f-string whose first path segment is (partly) dynamic — `f"{base}/items"`,
+/// `f"/{'users'}/{id}"`, `f"{url}"` — says nothing about which route it targets.
+fn fstring_is_ambiguous(fstring_segments: &[FStringSegment]) -> bool {
+    fstring_pattern(fstring_segments)
+        .first()
+        .is_none_or(|first| first.contains(WC_SENTINEL))
+}
+
+/// Does one f-string pattern token match one route segment? A bare interpolation matches
+/// any segment that is not a `{name:path}` param; a token mixing literal text and
+/// interpolations (`item_{n}`) matches a `{param}` segment or a literal with that shape.
+fn segment_matches(pattern: &str, route_seg: &str) -> bool {
+    if !pattern.contains(WC_SENTINEL) {
+        return pattern == route_seg;
+    }
+    let is_param = route_seg.starts_with('{') && route_seg.ends_with('}');
+    if is_param || pattern == WC_SENTINEL {
+        return !route_seg.contains(":path");
+    }
+    let parts: Vec<&str> = pattern.split(WC_SENTINEL).collect();
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return false;
+    };
+    let Some(mut rest) = route_seg.strip_prefix(first) else {
+        return false;
+    };
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// Routes whose resolved path matches the token `pattern` (method-filtered).
+fn match_pattern(
+    route_index: &HashMap<RouteId, Vec<RouteRecord>>,
+    pattern: &[String],
+    method: &crate::state::Method,
+) -> Vec<RouteId> {
+    let mut ids: Vec<RouteId> = route_index
         .iter()
-        .filter_map(|(id, records)| {
-            records.first().and_then(|rec| {
-                if &rec.method != method {
-                    return None;
-                }
-                let ResolvedPath::Resolved(ref path) = rec.resolved_path else {
-                    return None;
+        .filter(|(_, records)| {
+            records.iter().any(|rec| {
+                let ResolvedPath::Resolved(path) = &rec.resolved_path else {
+                    return false;
                 };
                 let route_segs = path_segments(path);
-                if pattern.len() != route_segs.len() {
-                    return None;
-                }
-                let matches = pattern.iter().zip(route_segs.iter()).all(|(p, r)| {
-                    if *p == WC_SENTINEL {
-                        // Wildcard: matches any single segment that is NOT a {name:path} multi-segment param.
-                        !r.contains(":path")
-                    } else {
-                        // Literal segment: exact match (case-sensitive, as in HTTP paths).
-                        p == r
-                    }
-                });
-                if matches { Some(id.clone()) } else { None }
+                &rec.method == method
+                    && pattern.len() == route_segs.len()
+                    && pattern
+                        .iter()
+                        .zip(route_segs.iter())
+                        .all(|(p, r)| segment_matches(p, r))
             })
         })
-        .collect()
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Match f-string paths against all routes using segment-by-segment comparison (REQ-TLINK-03).
+/// A `Literal` segment must match exactly; a `Wildcard` matches any single path segment that is
+/// NOT a `{name:path}` multi-segment param (which spans an unknown number of segments). The
+/// query string is ignored and, when nothing matches, the trailing slash is toggled.
+/// Returns all route IDs whose resolved path satisfies the full pattern.
+fn match_fstring_segments(
+    route_index: &HashMap<RouteId, Vec<RouteRecord>>,
+    fstring_segments: &[FStringSegment],
+    method: &crate::state::Method,
+) -> Vec<RouteId> {
+    let mut pattern = fstring_pattern(fstring_segments);
+    let ids = match_pattern(route_index, &pattern, method);
+    if !ids.is_empty() {
+        return ids;
+    }
+    if pattern.last().is_some_and(String::is_empty) {
+        pattern.pop();
+    } else {
+        pattern.push(String::new());
+    }
+    match_pattern(route_index, &pattern, method)
 }
 
 fn filter_by_method(
@@ -1211,9 +2255,7 @@ fn filter_by_method(
         .filter(|id| {
             route_index
                 .get(id)
-                .and_then(|recs| recs.first())
-                .map(|rec| &rec.method == method)
-                .unwrap_or(false)
+                .is_some_and(|recs| recs.iter().any(|rec| &rec.method == method))
         })
         .collect()
 }
@@ -1222,6 +2264,7 @@ fn filter_by_method(
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
 
     #[test]
@@ -1258,51 +2301,35 @@ mod tests {
         );
     }
 
-    fn make_uri(s: &str) -> Uri {
-        s.parse().unwrap()
-    }
-
-    fn make_ctx(
+    fn make_fx(
         routers: &[(&str, &str)], // (name, prefix)
         apps: &[&str],
         includes: &[(&str, &str, &str)], // (target, prefix, app_name)
-    ) -> LinkContext {
-        let mut ctx = LinkContext {
-            routers: HashMap::new(),
-            apps: std::collections::HashSet::new(),
-            includes_by_target: HashMap::new(),
-            middlewares_by_obj: HashMap::new(),
-        };
+    ) -> Fx {
+        let mut fx = Fx::default();
         for &(name, prefix) in routers {
-            ctx.routers.entry(name.to_owned()).or_default().push((
-                RouterDecl {
-                    name: name.to_owned(),
-                    prefix: PrefixValue::Literal(prefix.to_owned()),
-                    tags: vec![],
-                    range: Default::default(),
-                },
-                make_uri("file:///app/router.py"),
-            ));
+            fx = fx.router(name, prefix, "file:///app/router.py");
         }
         for &app in apps {
-            ctx.apps.insert(app.to_owned());
+            fx = fx.app(app, "file:///app/main.py");
         }
         for &(target, prefix, app_name) in includes {
-            ctx.includes_by_target
-                .entry(target.to_owned())
-                .or_default()
-                .push((
-                    IncludeCall {
-                        target: target.to_owned(),
-                        prefix: PrefixValue::Literal(prefix.to_owned()),
-                        app_name: app_name.to_owned(),
-                        dependencies: vec![],
-                        range: Default::default(),
-                    },
-                    make_uri("file:///app/main.py"),
-                ));
+            fx = fx.include(target, prefix, app_name, "file:///app/main.py");
         }
-        ctx
+        fx
+    }
+
+    fn make_ctx(
+        routers: &[(&str, &str)],
+        apps: &[&str],
+        includes: &[(&str, &str, &str)],
+    ) -> LinkContext {
+        make_fx(routers, apps, includes).build()
+    }
+
+    /// Resolved paths of a route on `object` declared in `/app/router.py`.
+    fn route_paths(ctx: &LinkContext, object: &str, path: &str) -> Vec<ResolvedPath> {
+        paths(ctx, "file:///app/router.py", object, path)
     }
 
     #[test]
@@ -1312,11 +2339,7 @@ mod tests {
             &["app"],
             &[("router", "/v1", "app")],
         );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/{id}".into()),
-        );
+        let paths = route_paths(&ctx, "router", "/{id}");
         assert_eq!(paths.len(), 1);
         assert!(matches!(&paths[0], ResolvedPath::Resolved(p) if p == "/v1/books/{id}"));
     }
@@ -1329,11 +2352,7 @@ mod tests {
             &["app"],
             &[("router", "/v1", "app"), ("router", "/v2", "app")],
         );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/{id}".into()),
-        );
+        let paths = route_paths(&ctx, "router", "/{id}");
         assert_eq!(paths.len(), 2);
         let resolved: Vec<_> = paths
             .iter()
@@ -1358,11 +2377,7 @@ mod tests {
             &["app"],
             &[("router", "/v1", "app"), ("router", "/v2", "app")],
         );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/items".into()),
-        );
+        let paths = route_paths(&ctx, "router", "/items");
         assert_eq!(paths.len(), 2, "both mount points must produce a record");
         let strs: Vec<&str> = paths
             .iter()
@@ -1385,11 +2400,7 @@ mod tests {
             &["app"],
             &[("router", "/api", "app")],
         );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/".into()),
-        );
+        let paths = route_paths(&ctx, "router", "/");
         assert_eq!(paths.len(), 1);
         assert!(matches!(&paths[0], ResolvedPath::Resolved(p) if p == "/api/books/"));
     }
@@ -1521,6 +2532,7 @@ mod tests {
 
         let mut facts_app = FileFacts::new(uri_app.clone());
         facts_app.dep_defs.push(DepDef {
+            is_class: false,
             name: "get_db".to_owned(),
             node_id: NodeId {
                 uri: uri_app.clone(),
@@ -1589,80 +2601,70 @@ mod tests {
         routers: &[(&str, &str)],
         apps: &[&str],
         includes: &[(&str, &str, &str)],
-        mw: &[(&str, &str)], // (app_name, class_name)
+        mw: &[(&str, &str)], // (object_name, class_name)
     ) -> LinkContext {
-        let mut ctx = make_ctx(routers, apps, includes);
-        for &(app_name, class_name) in mw {
-            ctx.middlewares_by_obj
-                .entry(app_name.to_owned())
-                .or_default()
-                .push(MiddlewareCall {
-                    app_name: app_name.to_owned(),
+        let mut fx = make_fx(routers, apps, includes);
+        for (line, &(object, class_name)) in mw.iter().enumerate() {
+            let file = if apps.contains(&object) {
+                "file:///app/main.py"
+            } else {
+                "file:///app/router.py"
+            };
+            fx.mws.push((
+                MiddlewareCall {
+                    from_constructor: false,
+                    app_name: object.to_owned(),
                     source: MwSource::Class(class_name.to_owned()),
-                    range: Default::default(),
+                    range: at(line as u32),
                     kwargs_start: None,
                     present_kwargs: vec![],
-                });
+                },
+                uri(file),
+            ));
         }
-        ctx
+        fx.build()
+    }
+
+    /// Middleware chains of a route on `object`, one per path that reaches an app.
+    fn middleware_chains(ctx: &LinkContext, object: &str) -> Vec<Vec<String>> {
+        ctx.resolve_route(
+            &uri("file:///app/router.py"),
+            None,
+            object,
+            &PrefixValue::Literal("/x".into()),
+            (0, 0),
+        )
+        .into_iter()
+        .map(|r| r.middleware)
+        .collect()
     }
 
     #[test]
     fn middleware_reversed_within_level() {
         // add_middleware(A), add_middleware(B) → B runs first (prepend semantics)
         let ctx = make_ctx_with_mw(&[], &["app"], &[], &[("app", "A"), ("app", "B")]);
-        let chain = ctx.middleware_chain("app");
-        assert_eq!(chain, vec!["B", "A"]);
-    }
-
-    #[test]
-    fn app_middleware_outermost_first() {
-        // app.add_middleware(AppMw), router.add_middleware(RouterMw)
-        let ctx = make_ctx_with_mw(
-            &[("router", "/books")],
-            &["app"],
-            &[("router", "", "app")],
-            &[("app", "AppMw"), ("router", "RouterMw")],
+        let chain = ctx.resolve_route(
+            &uri("file:///app/main.py"),
+            None,
+            "app",
+            &PrefixValue::Literal("/x".into()),
+            (0, 0),
         );
-        let chain = ctx.middleware_chain("router");
-        assert_eq!(chain, vec!["AppMw", "RouterMw"]);
+        assert_eq!(chain[0].middleware, vec!["B", "A"]);
     }
 
     #[test]
     fn middleware_chain_visits_all_include_sites() {
-        // Router mounted in both app1 (M1) and app2 (M2) — both should appear
+        // Router mounted in both app1 (M1) and app2 (M2) — each path carries its own app's
         let ctx = make_ctx_with_mw(
             &[("router", "/books")],
             &["app1", "app2"],
             &[("router", "", "app1"), ("router", "", "app2")],
             &[("app1", "M1"), ("app2", "M2")],
         );
-        let chain = ctx.middleware_chain("router");
-        assert!(chain.contains(&"M1".to_owned()), "M1 should appear");
-        assert!(chain.contains(&"M2".to_owned()), "M2 should appear");
-    }
-
-    #[test]
-    fn middleware_chain_no_infinite_loop_on_cycle() {
-        // Even a degenerate include cycle should not loop forever
-        let mut ctx = make_ctx(&[("r", "/x")], &["app"], &[("r", "", "app")]);
-        // Add a cycle: app also has an include pointing back at r (shouldn't happen in real code
-        // but guard is needed; seen set prevents revisits)
-        ctx.includes_by_target
-            .entry("app".to_owned())
-            .or_default()
-            .push((
-                crate::state::IncludeCall {
-                    app_name: "app".to_owned(),
-                    target: "r".to_owned(),
-                    prefix: crate::state::PrefixValue::Literal("".to_owned()),
-                    dependencies: vec![],
-                    range: Default::default(),
-                },
-                "file:///app.py".parse().unwrap(),
-            ));
-        let chain = ctx.middleware_chain("r"); // must terminate
-        drop(chain);
+        let mut chains = middleware_chains(&ctx, "router");
+        chains.sort();
+        assert_eq!(chains, vec![vec!["M1"], vec!["M2"]]);
     }
 
     #[test]
@@ -1672,29 +2674,23 @@ mod tests {
             &["app"],
             &[], // no includes
         );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/{id}".into()),
-        );
+        let paths = route_paths(&ctx, "router", "/{id}");
         assert_eq!(paths.len(), 1);
         assert!(matches!(paths[0], ResolvedPath::Unresolved));
     }
 
     #[test]
     fn route_path_cycle_does_not_expand_exponentially() {
-        let ctx = make_ctx(
-            &[("router", "/api")],
-            &[],
-            &[("router", "/one", "router"), ("router", "/two", "router")],
-        );
-        let paths = ctx.resolve_route_paths(
-            &make_uri("file:///app/router.py"),
-            "router",
-            &PrefixValue::Literal("/items".into()),
-        );
+        // `router` includes itself twice: one unresolved path per include site, no blow-up.
+        let f = "file:///app/router.py";
+        let ctx = Fx::default()
+            .router("router", "/api", f)
+            .include("router", "/one", "router", f)
+            .include("router", "/two", "router", f)
+            .build();
+        let paths = route_paths(&ctx, "router", "/items");
 
-        assert_eq!(paths.len(), 4);
+        assert_eq!(paths.len(), 2);
         assert!(
             paths
                 .iter()
@@ -1716,29 +2712,11 @@ mod tests {
         let route_id = rid(id);
         let record = RouteRecord {
             id: route_id.clone(),
-            ordinal: 0,
             name: id.to_owned(),
             method,
             resolved_path: ResolvedPath::Resolved(path.to_owned()),
             decorator_path: path.to_owned(),
-            chain: vec![],
-            handler: Location {
-                uri: "file:///a.py".parse().unwrap(),
-                range: Default::default(),
-            },
-            path_params: vec![],
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            dependencies: vec![],
-            middleware: vec![],
-            path_range: None,
-            path_quote_width: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            params_insert_pos: None,
-            handler_has_splat_args: false,
-            handler_params_known: false,
+            ..RouteRecord::test_default()
         };
         (route_id, vec![record])
     }
@@ -1828,29 +2806,10 @@ mod tests {
             id.clone(),
             vec![RouteRecord {
                 id: id.clone(),
-                ordinal: 0,
                 name: "get_items".into(),
-                method: crate::state::Method::Get,
                 resolved_path: ResolvedPath::Resolved("/items".into()),
                 decorator_path: "/items".into(),
-                chain: vec![],
-                handler: Location {
-                    uri: "file:///a.py".parse().unwrap(),
-                    range: Default::default(),
-                },
-                path_params: vec![],
-                response_model: None,
-                response_model_range: None,
-                return_annotation: None,
-                dependencies: vec![],
-                middleware: vec![],
-                path_range: None,
-                path_quote_width: None,
-                handler_params: vec![],
-                handler_param_ranges: vec![],
-                params_insert_pos: None,
-                handler_has_splat_args: false,
-                handler_params_known: false,
+                ..RouteRecord::test_default()
             }],
         );
         let trie = build_path_trie(&route_index);
@@ -1895,29 +2854,10 @@ mod tests {
             id.clone(),
             vec![RouteRecord {
                 id: id.clone(),
-                ordinal: 0,
                 name: "get_items".into(),
-                method: crate::state::Method::Get,
                 resolved_path: ResolvedPath::Resolved("/items".into()),
                 decorator_path: "/items".into(),
-                chain: vec![],
-                handler: Location {
-                    uri: "file:///a.py".parse().unwrap(),
-                    range: Default::default(),
-                },
-                path_params: vec![],
-                response_model: None,
-                response_model_range: None,
-                return_annotation: None,
-                dependencies: vec![],
-                middleware: vec![],
-                path_range: None,
-                path_quote_width: None,
-                handler_params: vec![],
-                handler_param_ranges: vec![],
-                params_insert_pos: None,
-                handler_has_splat_args: false,
-                handler_params_known: false,
+                ..RouteRecord::test_default()
             }],
         );
         let trie = build_path_trie(&route_index);
@@ -1940,29 +2880,10 @@ mod tests {
             id.clone(),
             vec![RouteRecord {
                 id: id.clone(),
-                ordinal: 0,
                 name: "list_users".into(),
-                method: crate::state::Method::Get,
                 resolved_path: ResolvedPath::Resolved("/users".into()),
                 decorator_path: "/users".into(),
-                chain: vec![],
-                handler: Location {
-                    uri: "file:///a.py".parse().unwrap(),
-                    range: Default::default(),
-                },
-                path_params: vec![],
-                response_model: None,
-                response_model_range: None,
-                return_annotation: None,
-                dependencies: vec![],
-                middleware: vec![],
-                path_range: None,
-                path_quote_width: None,
-                handler_params: vec![],
-                handler_param_ranges: vec![],
-                params_insert_pos: None,
-                handler_has_splat_args: false,
-                handler_params_known: false,
+                ..RouteRecord::test_default()
             }],
         );
         let trie = build_path_trie(&route_index);
@@ -1983,24 +2904,11 @@ mod tests {
     ) -> crate::state::RouteFact {
         crate::state::RouteFact {
             handler_name: route_name.unwrap_or("StaticFiles").to_owned(),
-            handler_range: tower_lsp_server::ls_types::Range::default(),
             object_name: app_name.to_owned(),
             methods: vec![Method::Mount],
             path: PrefixValue::Literal(path.to_owned()),
-            path_range: None,
-            path_quote_width: None,
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            status_code: None,
-            dependencies: vec![],
             route_name: route_name.map(|s| s.to_owned()),
-            route_name_range: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            params_insert_pos: None,
-            handler_has_splat_args: false,
-            handler_params_known: false,
+            ..Default::default()
         }
     }
 
@@ -2013,7 +2921,7 @@ mod tests {
         let mut facts = crate::state::FileFacts::new(uri.clone());
         facts.apps.push(crate::state::AppDecl {
             name: "app".to_owned(),
-            range: tower_lsp_server::ls_types::Range::default(),
+            ..Default::default()
         });
         facts
             .routes
@@ -2036,7 +2944,7 @@ mod tests {
         let mut facts = crate::state::FileFacts::new(uri.clone());
         facts.apps.push(crate::state::AppDecl {
             name: "app".to_owned(),
-            range: tower_lsp_server::ls_types::Range::default(),
+            ..Default::default()
         });
         facts.routes.push(make_mount_fact("app", "/static", None));
         state.file_facts.insert(uri, facts);
@@ -2114,70 +3022,27 @@ mod tests {
         // Two files each declare `router = APIRouter(prefix=...)`.
         // Routes from file_a should resolve using file_a's router prefix,
         // not file_b's prefix (which a last-write-wins map would give).
-        let file_a: Uri = "file:///app/a.py".parse().unwrap();
-        let file_b: Uri = "file:///app/b.py".parse().unwrap();
-        let main_uri: Uri = "file:///app/main.py".parse().unwrap();
-
-        let mut ctx = LinkContext {
-            routers: HashMap::new(),
-            apps: std::collections::HashSet::new(),
-            includes_by_target: HashMap::new(),
-            middlewares_by_obj: HashMap::new(),
-        };
-        // Both files declare a variable named "router" with different prefixes.
-        ctx.routers.entry("router".to_owned()).or_default().push((
-            RouterDecl {
-                name: "router".to_owned(),
-                prefix: PrefixValue::Literal("/a".to_owned()),
-                tags: vec![],
-                range: Default::default(),
-            },
-            file_a.clone(),
-        ));
-        ctx.routers.entry("router".to_owned()).or_default().push((
-            RouterDecl {
-                name: "router".to_owned(),
-                prefix: PrefixValue::Literal("/b".to_owned()),
-                tags: vec![],
-                range: Default::default(),
-            },
-            file_b.clone(),
-        ));
-        ctx.apps.insert("app".to_owned());
-        // Both routers are included into the same app.
-        ctx.includes_by_target
-            .entry("router".to_owned())
-            .or_default()
-            .push((
-                IncludeCall {
-                    app_name: "app".to_owned(),
-                    target: "router".to_owned(),
-                    prefix: PrefixValue::Literal(String::new()),
-                    dependencies: vec![],
-                    range: Default::default(),
-                },
-                main_uri.clone(),
-            ));
+        let file_a = "file:///app/a.py";
+        let file_b = "file:///app/b.py";
+        let main = "file:///app/main.py";
+        // Both files declare a variable named "router" with different prefixes and both
+        // routers are included into the same app.
+        let ctx = Fx::default()
+            .router("router", "/a", file_a)
+            .router("router", "/b", file_b)
+            .app("app", main)
+            .include("router", "", "app", main)
+            .build();
 
         // Route in file_a on "router" should resolve using file_a's prefix "/a".
-        let resolved = ctx.resolve_route_paths(
-            &file_a,
-            "router",
-            &PrefixValue::Literal("/items".to_owned()),
-        );
         assert_eq!(
-            resolved,
+            paths(&ctx, file_a, "router", "/items"),
             vec![ResolvedPath::Resolved("/a/items".to_owned())]
         );
 
         // Route in file_b on "router" should resolve using file_b's prefix "/b".
-        let resolved = ctx.resolve_route_paths(
-            &file_b,
-            "router",
-            &PrefixValue::Literal("/items".to_owned()),
-        );
         assert_eq!(
-            resolved,
+            paths(&ctx, file_b, "router", "/items"),
             vec![ResolvedPath::Resolved("/b/items".to_owned())]
         );
     }
@@ -2254,5 +3119,1077 @@ mod tests {
         let segs = vec![flit("/api/items/"), FStringSegment::Wildcard];
         let matched = match_fstring_segments(&index, &segs, &crate::state::Method::Post);
         assert!(matched.is_empty(), "method mismatch must not match");
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(super) fn uri(s: &str) -> Uri {
+        s.parse().unwrap()
+    }
+
+    pub(super) fn at(line: u32) -> Range {
+        Range::new(Position::new(line, 0), Position::new(line, 1))
+    }
+
+    /// Facts for a `LinkContext`, assembled with a builder and indexed once by `build`.
+    #[derive(Default)]
+    pub(super) struct Fx {
+        pub routers: Vec<(RouterDecl, Uri)>,
+        pub apps: Vec<(AppDecl, Uri)>,
+        pub includes: Vec<(IncludeCall, Uri)>,
+        pub mws: Vec<(MiddlewareCall, Uri)>,
+        pub imports: HashMap<Uri, HashMap<String, String>>,
+        pub aliases: HashMap<Uri, HashMap<String, String>>,
+    }
+
+    impl Fx {
+        pub fn router(mut self, name: &str, prefix: &str, file: &str) -> Self {
+            self.routers.push((
+                RouterDecl {
+                    name: name.to_owned(),
+                    prefix: PrefixValue::Literal(prefix.to_owned()),
+                    ..Default::default()
+                },
+                uri(file),
+            ));
+            self
+        }
+
+        pub fn app(mut self, name: &str, file: &str) -> Self {
+            self.apps.push((
+                AppDecl {
+                    name: name.to_owned(),
+                    ..Default::default()
+                },
+                uri(file),
+            ));
+            self
+        }
+
+        /// `app_name.include_router(target, prefix=prefix)` made in `file`.
+        pub fn include(mut self, target: &str, prefix: &str, app_name: &str, file: &str) -> Self {
+            self.includes.push((
+                IncludeCall {
+                    target: target.to_owned(),
+                    prefix: PrefixValue::Literal(prefix.to_owned()),
+                    app_name: app_name.to_owned(),
+                    ..Default::default()
+                },
+                uri(file),
+            ));
+            self
+        }
+
+        pub fn import(mut self, file: &str, symbol: &str, module: &str) -> Self {
+            self.imports
+                .entry(uri(file))
+                .or_default()
+                .insert(symbol.to_owned(), module.to_owned());
+            self
+        }
+
+        pub fn alias(mut self, file: &str, alias: &str, original: &str) -> Self {
+            self.aliases
+                .entry(uri(file))
+                .or_default()
+                .insert(alias.to_owned(), original.to_owned());
+            self
+        }
+
+        pub fn build(self) -> LinkContext {
+            LinkContext::new(
+                self.routers,
+                self.apps,
+                self.includes,
+                self.mws,
+                self.imports,
+                self.aliases,
+                HashSet::new(),
+            )
+        }
+    }
+
+    /// Resolved paths of a module-level route `path` on `object` declared in `file`.
+    pub(super) fn paths(
+        ctx: &LinkContext,
+        file: &str,
+        object: &str,
+        path: &str,
+    ) -> Vec<ResolvedPath> {
+        ctx.resolve_route(
+            &uri(file),
+            None,
+            object,
+            &PrefixValue::Literal(path.to_owned()),
+            (0, 0),
+        )
+        .into_iter()
+        .map(|r| r.path)
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod ambiguous_router_tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// `n` files each declare `router`; main.py imports each as `mK_router` (alias of
+    /// `router`) and includes it with its own prefix.
+    fn ctx_with_aliased_routers(n: usize) -> LinkContext {
+        let main = "file:///w/main.py";
+        let mut fx = Fx::default().app("app", main);
+        for k in 0..n {
+            let alias = format!("m{k}_router");
+            fx = fx
+                .router(
+                    "router",
+                    &format!("/r{k}"),
+                    &format!("file:///w/pkg/m{k}/router.py"),
+                )
+                .import(main, &alias, &format!("pkg.m{k}.router"))
+                .alias(main, &alias, "router")
+                .include(&alias, &format!("/m{k}"), "app", main);
+        }
+        // Instance attribute include: can never bind to a module-level `router`.
+        fx.include("Resource().router", "/res", "app", main).build()
+    }
+
+    #[test]
+    fn same_named_routers_resolve_only_through_their_own_include() {
+        let ctx = ctx_with_aliased_routers(40);
+        for k in [0usize, 17, 39] {
+            assert_eq!(
+                paths(
+                    &ctx,
+                    &format!("file:///w/pkg/m{k}/router.py"),
+                    "router",
+                    "/items"
+                ),
+                vec![ResolvedPath::Resolved(format!("/m{k}/r{k}/items"))],
+                "router in m{k} must resolve through exactly its own include"
+            );
+        }
+        assert!(
+            ctx.has_unresolved_include,
+            "`Resource().router` binds to no router"
+        );
+    }
+
+    #[test]
+    fn relative_import_binds_to_sibling_module() {
+        let a = "file:///w/pkg/a/router.py";
+        let b = "file:///w/pkg/b/router.py";
+        let main = "file:///w/pkg/main.py";
+        let ctx = Fx::default()
+            .app("app", main)
+            .router("router", "/a", a)
+            .router("router", "/b", b)
+            .include("router", "", "app", main)
+            .import(main, "router", ".a.router")
+            .build();
+        assert_eq!(
+            paths(&ctx, a, "router", "/x"),
+            vec![ResolvedPath::Resolved("/a/x".to_owned())]
+        );
+        assert_eq!(
+            paths(&ctx, b, "router", "/x"),
+            vec![ResolvedPath::Unresolved]
+        );
+    }
+}
+
+#[cfg(test)]
+mod include_binding_regression_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const MAIN: &str = "file:///w/proj/main.py";
+
+    /// Routers named `router` declared in each of `decl_files`, and one include of
+    /// `target` into `app` made from `/w/proj/main.py` with prefix `/I`.
+    fn fx(decl_files: &[&str], target: &str) -> Fx {
+        let mut fx = Fx::default().app("app", MAIN);
+        for f in decl_files {
+            fx = fx.router("router", "", f);
+        }
+        fx.include(target, "/I", "app", MAIN)
+    }
+
+    fn resolve(c: &LinkContext, file: &str) -> Vec<ResolvedPath> {
+        paths(c, file, "router", "/x")
+    }
+
+    const USERS: &str = "file:///w/proj/users/router.py";
+    const ORDERS: &str = "file:///w/proj/orders/router.py";
+
+    #[test]
+    fn reexport_through_third_module_still_binds() {
+        // main: `from proj.users.views import router as users_router` where views.py
+        // re-exports users/router.py's router. The module names neither router file.
+        let c = fx(&[USERS, ORDERS], "users_router")
+            .import(MAIN, "users_router", "proj.users.views")
+            .alias(MAIN, "users_router", "router")
+            .build();
+        // Not provably another router's include → kept (both routers), never dropped.
+        assert_eq!(
+            resolve(&c, USERS),
+            vec![ResolvedPath::Resolved("/I/x".to_owned())]
+        );
+    }
+
+    #[test]
+    fn module_alias_resolves_through_original_name() {
+        // `from proj.items import routes as items_routes` + `items_routes.router`
+        let items = "file:///w/proj/items/routes.py";
+        let orders = "file:///w/proj/orders/routes.py";
+        let c = fx(&[items, orders], "items_routes.router")
+            .import(MAIN, "items_routes", "proj.items")
+            .alias(MAIN, "items_routes", "routes")
+            .build();
+        assert_eq!(
+            resolve(&c, items),
+            vec![ResolvedPath::Resolved("/I/x".to_owned())]
+        );
+        assert_eq!(resolve(&c, orders), vec![ResolvedPath::Unresolved]);
+    }
+
+    #[test]
+    fn plain_dotted_import_binds_to_named_module_only() {
+        // `import proj.admin.panel` + `proj.admin.panel.router`; no from-import recorded.
+        let panel = "file:///w/proj/admin/panel.py";
+        let other = "file:///w/proj/other/panel.py";
+        let c = fx(&[panel, other], "proj.admin.panel.router").build();
+        assert_eq!(
+            resolve(&c, panel),
+            vec![ResolvedPath::Resolved("/I/x".to_owned())]
+        );
+        assert_eq!(resolve(&c, other), vec![ResolvedPath::Unresolved]);
+    }
+
+    #[test]
+    fn exact_module_beats_package_match_deterministically() {
+        // `from pkg import router`: pkg/__init__.py declares one, pkg/sub/x.py another; the
+        // module `pkg` names the first exactly, the second only as a package.
+        let init = "file:///w/pkg/__init__.py";
+        let sub = "file:///w/pkg/sub/x.py";
+        let user = "file:///w/pkg/views.py";
+        let c = fx(&[sub, init], "router")
+            .import(user, "router", "pkg")
+            .build();
+        let key = c.lookup_obj("router", &uri(user), None);
+        assert_eq!(key.map(|k| k.uri), Some(uri(init)));
+    }
+}
+
+#[cfg(test)]
+mod link_semantics_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::state::{DepDef, RouteFact, TemplateEnvDecl};
+
+    const MAIN: &str = "file:///w/main.py";
+
+    fn lit(s: &str) -> PrefixValue {
+        PrefixValue::Literal(s.to_owned())
+    }
+
+    fn facts(file: &str) -> FileFacts {
+        FileFacts::new(uri(file))
+    }
+
+    fn app(name: &str, scope: Option<&str>) -> AppDecl {
+        AppDecl {
+            name: name.to_owned(),
+            scope: scope.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn router(name: &str, prefix: &str) -> RouterDecl {
+        RouterDecl {
+            name: name.to_owned(),
+            prefix: lit(prefix),
+            ..Default::default()
+        }
+    }
+
+    fn route(handler: &str, object: &str, path: &str) -> RouteFact {
+        RouteFact {
+            handler_name: handler.to_owned(),
+            object_name: object.to_owned(),
+            methods: vec![Method::Get],
+            path: lit(path),
+            ..Default::default()
+        }
+    }
+
+    fn include(target: &str, prefix: &str, app_name: &str, line: u32) -> IncludeCall {
+        IncludeCall {
+            target: target.to_owned(),
+            prefix: lit(prefix),
+            app_name: app_name.to_owned(),
+            range: at(line),
+            ..Default::default()
+        }
+    }
+
+    fn link(files: Vec<FileFacts>) -> Linked {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            PathBuf::from("/tmp"),
+        ));
+        for f in files {
+            state.file_facts.insert(f.uri.clone(), f);
+        }
+        build(&state, 1, &[], &[])
+    }
+
+    /// Records of `handler`, in ordinal order.
+    fn records<'a>(linked: &'a Linked, handler: &str) -> Vec<&'a RouteRecord> {
+        let needle = format!(":{handler}:");
+        let mut out: Vec<&RouteRecord> = linked
+            .route_index
+            .values()
+            .flatten()
+            .filter(|r| r.id.0.contains(&needle))
+            .collect();
+        out.sort_by_key(|r| r.ordinal);
+        out
+    }
+
+    fn resolved(rec: &RouteRecord) -> &str {
+        match &rec.resolved_path {
+            ResolvedPath::Resolved(p) => p,
+            ResolvedPath::Unresolved => "<unresolved>",
+        }
+    }
+
+    // ── H4 / REQ-ROUTE-12 ─────────────────────────────────────────────────────
+
+    #[test]
+    fn same_named_apps_in_two_files_never_cross_link() {
+        let mut a = facts("file:///w/test_a.py");
+        a.apps.push(app("app", None));
+        a.routes.push(route("test", "app", "/test"));
+        let mut b = facts("file:///w/test_b.py");
+        b.apps.push(app("app", None));
+        b.routes.push(route("test", "app", "/test"));
+        let linked = link(vec![a, b]);
+
+        assert_eq!(linked.route_index.len(), 2, "one id per file");
+        let mut roots: Vec<String> = linked
+            .route_index
+            .values()
+            .map(|recs| {
+                assert_eq!(recs.len(), 1, "each app's route has exactly one record");
+                assert_eq!(resolved(&recs[0]), "/test");
+                recs[0].root_app.clone().unwrap()
+            })
+            .collect();
+        roots.sort();
+        assert_eq!(
+            roots,
+            vec![
+                "file:///w/test_a.py#app".to_owned(),
+                "file:///w/test_b.py#app".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn function_local_apps_in_one_file_are_distinct() {
+        let mut f = facts("file:///w/test_x.py");
+        f.apps.push(app("app", Some("test_one")));
+        f.apps.push(app("app", Some("test_two")));
+        let mut r1 = route("h1", "app", "/t");
+        r1.scope = Some("test_one".to_owned());
+        let mut r2 = route("h2", "app", "/t");
+        r2.scope = Some("test_two".to_owned());
+        f.routes.push(r1);
+        f.routes.push(r2);
+        let linked = link(vec![f]);
+
+        let one = &records(&linked, "h1")[0].root_app;
+        let two = &records(&linked, "h2")[0].root_app;
+        assert_eq!(one.as_deref(), Some("file:///w/test_x.py#app@test_one"));
+        assert_eq!(two.as_deref(), Some("file:///w/test_x.py#app@test_two"));
+    }
+
+    #[test]
+    fn mounted_sub_app_gets_mount_prefix_and_qualified_name() {
+        let mut f = facts(MAIN);
+        f.apps.push(app("app", None));
+        f.apps.push(app("v1", None));
+        f.routes.push(route("sub", "v1", "/sub/{x}"));
+        f.includes.push(IncludeCall {
+            is_mount: true,
+            mount_name: Some("api".to_owned()),
+            ..include("v1", "/v1", "app", 5)
+        });
+        let linked = link(vec![f]);
+
+        let rec = records(&linked, "sub")[0];
+        assert_eq!(resolved(rec), "/v1/sub/{x}");
+        assert_eq!(rec.name, "api:sub");
+        assert_eq!(rec.root_app.as_deref(), Some("file:///w/main.py#app"));
+        let hops: Vec<&str> = rec.chain.iter().map(|l| l.object_name.as_str()).collect();
+        assert_eq!(hops, vec!["app", "v1"]);
+        assert!(linked.route_names.contains_key("api:sub"));
+        assert!(
+            !linked.route_names.contains_key("sub"),
+            "bare name is not valid under a named mount"
+        );
+        assert!(!linked.unresolvable_mounts);
+        assert!(
+            linked
+                .included_routers
+                .contains(&(uri(MAIN), "v1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn mount_does_not_apply_parent_dependencies_or_tags() {
+        let mut f = facts(MAIN);
+        f.apps.push(AppDecl {
+            dependencies: vec!["root_dep".into()],
+            tags: vec!["root".into()],
+            ..app("app", None)
+        });
+        f.apps.push(AppDecl {
+            dependencies: vec!["v1_dep".into()],
+            ..app("v1", None)
+        });
+        f.routes.push(route("sub", "v1", "/s"));
+        f.includes.push(IncludeCall {
+            is_mount: true,
+            ..include("v1", "/v1", "app", 5)
+        });
+        let linked = link(vec![f]);
+        let rec = records(&linked, "sub")[0];
+        assert_eq!(rec.dependencies, vec!["v1_dep".to_owned()]);
+        assert!(rec.tags.is_empty());
+    }
+
+    // ── ROUTE-02: dependency / tag order ──────────────────────────────────────
+
+    #[test]
+    fn app_include_router_route_dependencies_and_tags_in_fastapi_order() {
+        let mut f = facts(MAIN);
+        f.apps.push(AppDecl {
+            dependencies: vec!["app_dep".into()],
+            tags: vec!["app_tag".into()],
+            ..app("app", None)
+        });
+        f.routers.push(RouterDecl {
+            dependencies: vec!["router_dep".into()],
+            tags: vec!["router_tag".into()],
+            ..router("r", "/r")
+        });
+        f.includes.push(IncludeCall {
+            dependencies: vec!["inc_dep".into()],
+            tags: vec!["inc_tag".into()],
+            ..include("r", "", "app", 3)
+        });
+        f.routes.push(RouteFact {
+            dependencies: vec!["route_dep".into()],
+            tags: vec!["route_tag".into()],
+            ..route("h", "r", "/x")
+        });
+        let linked = link(vec![f]);
+        let rec = records(&linked, "h")[0];
+        assert_eq!(
+            rec.dependencies,
+            vec!["app_dep", "inc_dep", "router_dep", "route_dep"]
+        );
+        assert_eq!(
+            rec.tags,
+            vec!["app_tag", "inc_tag", "router_tag", "route_tag"]
+        );
+    }
+
+    // ── H9: include order ─────────────────────────────────────────────────────
+
+    #[test]
+    fn ordinals_follow_include_order_not_file_name_order() {
+        let mut main = facts(MAIN);
+        main.apps.push(app("app", None));
+        // `zparams` is included first although "a.py" sorts before "z.py".
+        main.includes.push(include("z_router", "", "app", 1));
+        main.includes.push(include("a_router", "", "app", 2));
+        let mut a = facts("file:///w/a.py");
+        a.routers.push(router("a_router", ""));
+        a.routes
+            .push(route("featured", "a_router", "/things/featured"));
+        let mut z = facts("file:///w/z.py");
+        z.routers.push(router("z_router", ""));
+        z.routes
+            .push(route("by_id", "z_router", "/things/{thing_id}"));
+        let linked = link(vec![a, z, main]);
+
+        let by_id = records(&linked, "by_id")[0].ordinal;
+        let featured = records(&linked, "featured")[0].ordinal;
+        assert!(by_id < featured, "{by_id} !< {featured}");
+    }
+
+    #[test]
+    fn own_routes_interleave_with_includes_by_source_position() {
+        let mut main = facts(MAIN);
+        main.apps.push(app("app", None));
+        let mut early = route("early", "app", "/early");
+        early.path_range = Some(at(1));
+        let mut late = route("late", "app", "/late");
+        late.path_range = Some(at(9));
+        main.routes.push(late);
+        main.routes.push(early);
+        main.includes.push(include("r", "/mid", "app", 5));
+        let mut r = facts("file:///w/r.py");
+        r.routers.push(router("r", ""));
+        r.routes.push(route("mid", "r", "/x"));
+        let linked = link(vec![main, r]);
+        let ord = |h: &str| records(&linked, h)[0].ordinal;
+        assert!(ord("early") < ord("mid") && ord("mid") < ord("late"));
+    }
+
+    // ── H6: path params from the resolved path ────────────────────────────────
+
+    #[test]
+    fn path_params_include_router_prefix_params() {
+        let mut f = facts(MAIN);
+        f.apps.push(app("app", None));
+        f.routers.push(router("r", "/orgs/{org_id}"));
+        f.includes.push(include("r", "/v1", "app", 2));
+        f.routes.push(route("get_item", "r", "/items/{item_id}"));
+        let linked = link(vec![f]);
+        let rec = records(&linked, "get_item")[0];
+        let names: Vec<&str> = rec.path_params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["org_id", "item_id"]);
+        assert_eq!(resolved(rec), "/v1/orgs/{org_id}/items/{item_id}");
+    }
+
+    // ── L4 / L5 ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn stacked_decorators_get_distinct_records() {
+        let mut f = facts(MAIN);
+        f.apps.push(app("app", None));
+        f.routes.push(route("items", "app", "/items"));
+        f.routes.push(route("items", "app", "/items/{item_id}"));
+        let linked = link(vec![f]);
+        assert_eq!(linked.route_index.len(), 2, "one RouteId per decorator");
+        let recs = records(&linked, "items");
+        assert_eq!(recs.len(), 2);
+        assert_ne!(recs[0].id, recs[1].id);
+        assert!(recs[0].path_params.is_empty());
+        assert_eq!(recs[1].path_params[0].name, "item_id");
+        assert_eq!(
+            recs[0].id,
+            RouteId::new(&uri(MAIN), "items", &Method::Get),
+            "first decorator keeps the plain id"
+        );
+    }
+
+    #[test]
+    fn unresolved_route_keeps_known_router_prefix_in_chain() {
+        let mut f = facts(MAIN);
+        f.routers.push(router("r", "/users"));
+        f.routes.push(route("get_user", "r", "/{user_id}"));
+        let linked = link(vec![f]);
+        let rec = records(&linked, "get_user")[0];
+        assert_eq!(rec.resolved_path, ResolvedPath::Unresolved);
+        assert_eq!(rec.chain.len(), 1);
+        assert_eq!(rec.chain[0].prefix, "/users");
+        assert_eq!(rec.chain[0].object_name, "r");
+        assert_eq!(rec.path_params[0].name, "user_id");
+        assert_eq!(rec.root_app, None);
+    }
+
+    // ── H11 ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn included_routers_are_bound_by_declaring_file() {
+        let mut main = facts(MAIN);
+        main.apps.push(app("app", None));
+        main.imported_from.insert("users".into(), "pkg".into());
+        main.includes.push(include("users.router", "/u", "app", 3));
+        let mut users = facts("file:///w/pkg/users.py");
+        users.routers.push(router("router", ""));
+        let mut orphan = facts("file:///w/pkg/orphan.py");
+        orphan.routers.push(router("router", ""));
+        let linked = link(vec![main, users, orphan]);
+
+        assert!(
+            linked
+                .included_routers
+                .contains(&(uri("file:///w/pkg/users.py"), "router".to_owned()))
+        );
+        assert!(
+            !linked
+                .included_routers
+                .contains(&(uri("file:///w/pkg/orphan.py"), "router".to_owned())),
+            "a same-named router in another file is not included"
+        );
+        assert!(!linked.has_unresolved_include);
+    }
+
+    #[test]
+    fn loop_variable_include_is_unresolved() {
+        let mut main = facts(MAIN);
+        main.apps.push(app("app", None));
+        main.includes.push(include("r", "", "app", 3));
+        let linked = link(vec![main]);
+        assert!(linked.has_unresolved_include);
+    }
+
+    #[test]
+    fn instance_router_include_binds_to_self_router() {
+        let mut api = facts("file:///w/api.py");
+        api.apps.push(app("app", None));
+        api.routers.push(router("admin_router", "/admin"));
+        api.imported_from
+            .insert("AdminResource".into(), "admin".into());
+        api.includes.push(include("admin_router", "/api", "app", 5));
+        api.includes
+            .push(include("AdminResource().router", "/res", "admin_router", 3));
+        let mut admin = facts("file:///w/admin.py");
+        admin.routers.push(RouterDecl {
+            scope: Some("__init__".to_owned()),
+            ..router("self.router", "/items")
+        });
+        let mut list = route("list_items", "self.router", "/list");
+        list.scope = Some("setup".to_owned());
+        admin.routes.push(list);
+        let linked = link(vec![api, admin]);
+
+        assert_eq!(
+            resolved(records(&linked, "list_items")[0]),
+            "/api/admin/res/items/list"
+        );
+        assert!(
+            linked
+                .included_routers
+                .contains(&(uri("file:///w/admin.py"), "self.router".to_owned()))
+        );
+        assert!(!linked.has_unresolved_include);
+    }
+
+    #[test]
+    fn library_mount_target_is_an_unresolvable_mount() {
+        let mut main = facts(MAIN);
+        main.apps.push(app("app", None));
+        main.includes.push(IncludeCall {
+            is_mount: true,
+            ..include("admin_app", "/ext", "app", 2)
+        });
+        let linked = link(vec![main]);
+        assert!(linked.unresolvable_mounts);
+        assert!(!linked.has_unresolved_include);
+    }
+
+    // ── H14 ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn template_roots_include_literal_directory_values_first() {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            PathBuf::from("/ws"),
+        ));
+        let mut f = facts(MAIN);
+        f.template_envs.push(TemplateEnvDecl {
+            directories: vec!["app/templates".into(), "/abs/tpl".into()],
+            var_name: "templates".into(),
+            range: Range::default(),
+        });
+        state.file_facts.insert(f.uri.clone(), f);
+        let configured = vec![
+            PathBuf::from("/ws/templates"),
+            PathBuf::from("/ws/app/templates"),
+        ];
+        assert_eq!(
+            effective_template_roots(&state, Path::new("/ws"), &configured),
+            vec![
+                PathBuf::from("/ws/app/templates"),
+                PathBuf::from("/abs/tpl"),
+                PathBuf::from("/ws/templates"),
+            ]
+        );
+    }
+
+    // ── M3 ────────────────────────────────────────────────────────────────────
+
+    fn mw(app: &str, class: &str, line: u32, from_constructor: bool) -> (MiddlewareCall, Uri) {
+        (
+            MiddlewareCall {
+                from_constructor,
+                app_name: app.to_owned(),
+                source: MwSource::Class(class.to_owned()),
+                range: at(line),
+                kwargs_start: None,
+                present_kwargs: vec![],
+            },
+            uri(MAIN),
+        )
+    }
+
+    fn chain_of(ctx: &LinkContext, object: &str) -> Vec<String> {
+        ctx.resolve_route(&uri(MAIN), None, object, &lit("/x"), (0, 0))
+            .remove(0)
+            .middleware
+    }
+
+    #[test]
+    fn constructor_middleware_keeps_list_order_after_prepended_ones() {
+        let mut fx = Fx::default().app("app", MAIN);
+        fx.mws = vec![
+            mw("app", "CORS", 1, true),
+            mw("app", "GZip", 2, true),
+            mw("app", "Timing", 5, false),
+            mw("app", "Auth", 6, false),
+        ];
+        // add_middleware prepends (last added runs first); the constructor list follows in order.
+        assert_eq!(
+            chain_of(&fx.build(), "app"),
+            vec!["Auth", "Timing", "CORS", "GZip"]
+        );
+    }
+
+    #[test]
+    fn app_middleware_is_outermost() {
+        let mut fx = Fx::default()
+            .app("app", MAIN)
+            .router("router", "/books", MAIN)
+            .include("router", "", "app", MAIN);
+        fx.mws = vec![
+            mw("app", "AppMw", 1, false),
+            mw("router", "RouterMw", 2, false),
+        ];
+        assert_eq!(chain_of(&fx.build(), "router"), vec!["AppMw", "RouterMw"]);
+    }
+
+    #[test]
+    fn include_cycle_terminates_unresolved() {
+        let f = "file:///w/cycle.py";
+        let ctx = Fx::default()
+            .router("r1", "/a", f)
+            .router("r2", "/b", f)
+            .include("r2", "", "r1", f)
+            .include("r1", "", "r2", f)
+            .build();
+        assert_eq!(paths(&ctx, f, "r1", "/x"), vec![ResolvedPath::Unresolved]);
+    }
+
+    // ── M4 ────────────────────────────────────────────────────────────────────
+
+    fn flit(s: &str) -> FStringSegment {
+        FStringSegment::Literal(s.to_owned())
+    }
+
+    fn index_of(path: &str) -> HashMap<RouteId, Vec<RouteRecord>> {
+        let id = RouteId("r".to_owned());
+        let rec = RouteRecord {
+            id: id.clone(),
+            resolved_path: ResolvedPath::Resolved(path.to_owned()),
+            ..RouteRecord::test_default()
+        };
+        HashMap::from([(id, vec![rec])])
+    }
+
+    #[test]
+    fn fstring_match_ignores_query_and_retries_trailing_slash() {
+        let with_query = [
+            flit("/items/"),
+            FStringSegment::Wildcard,
+            flit("?verbose=1"),
+        ];
+        assert_eq!(
+            match_fstring_segments(&index_of("/items/{id}"), &with_query, &Method::Get).len(),
+            1
+        );
+        let with_slash = [flit("/users/"), FStringSegment::Wildcard, flit("/")];
+        assert_eq!(
+            match_fstring_segments(&index_of("/users/{id}"), &with_slash, &Method::Get).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fstring_with_dynamic_first_segment_is_ambiguous() {
+        use FStringSegment::Wildcard;
+        assert!(fstring_is_ambiguous(&[
+            flit("/"),
+            Wildcard,
+            flit("/"),
+            Wildcard
+        ]));
+        assert!(fstring_is_ambiguous(&[Wildcard, flit("/items")]));
+        assert!(!fstring_is_ambiguous(&[flit("/items/"), Wildcard]));
+    }
+
+    #[test]
+    fn ambiguous_client_calls_are_reported_not_linked() {
+        let mut f = facts("file:///w/test_api.py");
+        f.apps.push(app("app", None));
+        f.routes.push(route("get_user", "app", "/users/{id}"));
+        let call = |range: Range, segs: Vec<FStringSegment>| crate::state::ClientCall {
+            fixture_name: "client".into(),
+            method: Method::Get,
+            path: String::new(),
+            is_prefix: false,
+            path_depth: None,
+            fstring_segments: Some(segs),
+            range,
+            path_range: range,
+        };
+        use FStringSegment::Wildcard;
+        f.client_calls
+            .push(call(at(1), vec![flit("/"), Wildcard, flit("/"), Wildcard]));
+        f.client_calls
+            .push(call(at(2), vec![flit("/users/"), Wildcard]));
+        f.client_calls
+            .push(call(at(3), vec![flit("/nope/"), Wildcard]));
+        let linked = link(vec![f]);
+
+        let file = uri("file:///w/test_api.py");
+        assert!(
+            linked
+                .ambiguous_client_calls
+                .contains(&(file.clone(), at(1)))
+        );
+        assert!(
+            !linked
+                .ambiguous_client_calls
+                .contains(&(file.clone(), at(2)))
+        );
+        assert!(
+            !linked
+                .ambiguous_client_calls
+                .contains(&(file.clone(), at(3))),
+            "a definite miss stays unmatched"
+        );
+        assert!(linked.call_site_index.contains_key(&(file.clone(), at(2))));
+        assert!(!linked.call_site_index.contains_key(&(file, at(3))));
+    }
+
+    // ── L6 ────────────────────────────────────────────────────────────────────
+
+    fn linked_for_bound() -> (Linked, RouteRecord) {
+        let mut linked = Linked::default();
+        linked
+            .sig_deps_map
+            .insert("get_book".into(), vec!["verify_owner".into()]);
+        linked
+            .sig_deps_map
+            .insert("verify_owner".into(), vec!["inner".into()]);
+        linked
+            .plain_typed_params
+            .insert("get_book".into(), vec!["CurrentProject".into()]);
+        linked
+            .dep_type_aliases
+            .insert("CurrentProject".into(), "fetch_project".into());
+        for (dep, params) in [
+            ("verify_owner", "book_id"),
+            ("inner", "owner_id"),
+            ("fetch_project", "project_id"),
+            ("router_dep", "tenant"),
+        ] {
+            linked.dep_params.insert(dep.into(), vec![params.into()]);
+        }
+        let rec = RouteRecord {
+            id: RouteId::new(&uri(MAIN), "get_book", &Method::Get),
+            name: "custom_name".into(),
+            handler: Location {
+                uri: uri(MAIN),
+                range: Range::default(),
+            },
+            handler_params: vec!["a".into()],
+            dependencies: vec!["router_dep".into()],
+            ..RouteRecord::test_default()
+        };
+        (linked, rec)
+    }
+
+    #[test]
+    fn bound_params_cover_signature_deps_aliases_and_router_deps() {
+        let (linked, rec) = linked_for_bound();
+        let bound = bound_params(&linked, &rec).unwrap();
+        for p in ["a", "book_id", "owner_id", "project_id", "tenant"] {
+            assert!(bound.contains(p), "{p} must be bound: {bound:?}");
+        }
+    }
+
+    #[test]
+    fn bound_params_is_none_for_splat_handlers() {
+        let (linked, mut rec) = linked_for_bound();
+        rec.handler_has_splat_args = true;
+        assert!(bound_params(&linked, &rec).is_none());
+    }
+
+    #[test]
+    fn handler_func_name_ignores_route_name_and_stack_suffix() {
+        let (_, mut rec) = linked_for_bound();
+        assert_eq!(handler_func_name(&rec), "get_book");
+        rec.id = RouteId(format!("{}#2", rec.id.0));
+        assert_eq!(handler_func_name(&rec), "get_book");
+    }
+
+    // ── goto helpers ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_include_target_follows_import_alias_to_declaring_file() {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            PathBuf::from("/tmp"),
+        ));
+        let mut users = facts("file:///w/users.py");
+        users.routers.push(router("router", "/u"));
+        let mut orders = facts("file:///w/orders.py");
+        orders.routers.push(router("router", "/o"));
+        let mut main = facts(MAIN);
+        main.imported_from
+            .insert("users_router".into(), "users".into());
+        main.import_alias_originals
+            .insert("users_router".into(), "router".into());
+        for f in [users, orders, main] {
+            state.file_facts.insert(f.uri.clone(), f);
+        }
+        let hits = resolve_include_target(&state, &uri(MAIN), "users_router");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uri, uri("file:///w/users.py"));
+    }
+
+    #[test]
+    fn resolve_dep_target_prefers_imported_module_over_same_name() {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            PathBuf::from("/tmp"),
+        ));
+        let def = |file: &str| DepDef {
+            is_class: false,
+            name: "get_db".into(),
+            node_id: NodeId {
+                uri: uri(file),
+                range: Range::default(),
+            },
+            has_yield: false,
+            param_names: vec![],
+        };
+        let mut a = facts("file:///w/a/deps.py");
+        a.dep_defs.push(def("file:///w/a/deps.py"));
+        let mut b = facts("file:///w/b/deps.py");
+        b.dep_defs.push(def("file:///w/b/deps.py"));
+        let mut main = facts(MAIN);
+        main.imported_from.insert("deps".into(), "a".into());
+        for f in [a, b, main] {
+            state.file_facts.insert(f.uri.clone(), f);
+        }
+        let hits = resolve_dep_target(&state, &uri(MAIN), "deps.get_db");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uri, uri("file:///w/a/deps.py"));
+        // Unbound bare name: every definition.
+        assert_eq!(resolve_dep_target(&state, &uri(MAIN), "get_db").len(), 2);
+    }
+
+    // ── Transitive model inheritance ──────────────────────────────────────────
+
+    /// Parse `src` as the file `path` with the real model extractor.
+    fn parsed(path: &str, src: &str) -> FileFacts {
+        let mut f = FileFacts::new(uri(path));
+        let tree = crate::parsing::parse_file(src.as_bytes());
+        crate::parsing::models::extract(
+            src.as_bytes(),
+            &tree,
+            &mut f,
+            crate::offset::Encoding::Utf8,
+        );
+        f
+    }
+
+    fn model_names(linked: &Linked) -> Vec<String> {
+        let mut v: Vec<String> = linked.model_index.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn transitive_chain_in_one_file_is_model() {
+        let f = parsed(
+            "file:///w/a.py",
+            "import pydantic\nclass A(pydantic.BaseModel): pass\nclass B(A): pass\nclass C(B): pass\n",
+        );
+        let linked = link(vec![f]);
+        assert_eq!(model_names(&linked), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn transitive_chain_across_files_via_import() {
+        let base = parsed("file:///w/pkg/base.py", "class Base(BaseModel): pass\n");
+        let sub = parsed(
+            "file:///w/pkg/sub.py",
+            "from pkg.base import Base\nclass Sub(Base): pass\n",
+        );
+        let linked = link(vec![base, sub]);
+        assert_eq!(model_names(&linked), ["Base", "Sub"]);
+    }
+
+    #[test]
+    fn transitive_through_alias_import() {
+        let base = parsed("file:///w/base.py", "class Base(BaseModel): pass\n");
+        let sub = parsed(
+            "file:///w/sub.py",
+            "from base import Base as B\nclass Sub(B): pass\n",
+        );
+        let linked = link(vec![base, sub]);
+        assert!(linked.model_index.contains_key("Sub"));
+    }
+
+    #[test]
+    fn transitive_through_dotted_base() {
+        let base = parsed("file:///w/schemas.py", "class Base(BaseModel): pass\n");
+        let sub = parsed(
+            "file:///w/sub.py",
+            "import schemas\nclass Sub(schemas.Base): pass\n",
+        );
+        let linked = link(vec![base, sub]);
+        assert!(linked.model_index.contains_key("Sub"));
+    }
+
+    #[test]
+    fn mixin_and_generic_bases_with_model() {
+        let f = parsed(
+            "file:///w/a.py",
+            "class A(BaseModel): pass\nclass Mixin: pass\nclass B(Mixin, A): pass\nclass C(A, Generic[T]): pass\nclass D(B[int]): pass\n",
+        );
+        let linked = link(vec![f]);
+        assert_eq!(model_names(&linked), ["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn inheritance_cycle_terminates_and_is_not_model() {
+        let f = parsed(
+            "file:///w/a.py",
+            "class A(B): pass\nclass B(A): pass\nclass C(C): pass\n",
+        );
+        let linked = link(vec![f]);
+        assert!(linked.model_index.is_empty());
+    }
+
+    #[test]
+    fn unrelated_base_is_not_model() {
+        let f = parsed(
+            "file:///w/a.py",
+            "class Foo: pass\nclass X(Foo): pass\nclass Y(Unknown): pass\n",
+        );
+        let linked = link(vec![f]);
+        assert!(linked.model_index.is_empty());
+    }
+
+    #[test]
+    fn settings_propagates_to_subclasses() {
+        let f = parsed(
+            "file:///w/a.py",
+            "class S(BaseSettings): pass\nclass T(S): pass\nclass M(BaseModel): pass\nclass N(M): pass\n",
+        );
+        let linked = link(vec![f]);
+        assert!(linked.model_index["T"][0].is_settings);
+        assert!(!linked.model_index["N"][0].is_settings);
     }
 }

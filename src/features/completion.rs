@@ -7,7 +7,15 @@ use crate::check::uri_to_display_path;
 use crate::state::{ResolvedPath, WorkspaceState};
 use crate::util::{is_secret_key, position_in_range};
 
-pub fn completion(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<CompletionResponse> {
+/// `snippets` is the client's `completionItem.snippetSupport`; when false no item uses
+/// `InsertTextFormat::SNIPPET` and the snippet-only completions (route stub, `Depends(...)`,
+/// `url_for(...)`) are not offered.
+pub fn completion(
+    state: &WorkspaceState,
+    uri: &Uri,
+    pos: Position,
+    snippets: bool,
+) -> Option<CompletionResponse> {
     let facts = state.file_facts.get(uri)?;
 
     // url_for name completion: cursor inside (or at the edge of) the route-name string argument.
@@ -39,7 +47,7 @@ pub fn completion(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Co
         .iter()
         .find(|c| position_in_range(pos, c.path_range.start, c.path_range.end))
     {
-        return client_path_completions(state, &call.method, call.path_range);
+        return client_path_completions(state, &call.method, call.path_range, snippets);
     }
 
     // OAuth2 tokenUrl/authorizationUrl completion (REQ-CPL-07): cursor inside the URL string.
@@ -69,7 +77,127 @@ pub fn completion(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Co
         return template_path_completions(state, &tpl.path, inner_range);
     }
 
+    if snippets {
+        return snippet_completions(state, uri, pos, &facts);
+    }
+
     None
+}
+
+// ── Snippet completions (route stub, Depends, url_for) ───────────────────────
+
+/// Escape the characters that are special inside a snippet body.
+fn snippet_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '$' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Snippets matching the identifier typed before the cursor (`rou…`, `Dep…`, `url_f…`); an empty
+/// prefix (blank line, manual trigger) offers the route stub and `Depends`.
+/// Only called when the client supports snippets.
+fn snippet_completions(
+    state: &WorkspaceState,
+    uri: &Uri,
+    pos: Position,
+    facts: &crate::state::FileFacts,
+) -> Option<CompletionResponse> {
+    let src = state.file_sources.get(uri)?;
+    let enc = state.get_encoding();
+    let bytes = src.as_bytes();
+    let offset = crate::offset::position_to_offset(bytes, pos, enc).min(bytes.len());
+    let before = src.get(..offset)?;
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(offset);
+    let word = &before[word_start..];
+    let word_lc = word.to_lowercase();
+    let range = Range {
+        start: crate::offset::offset_to_position(bytes, word_start, enc),
+        end: pos,
+    };
+    let make = |label: String, detail: &str, body: String| CompletionItem {
+        filter_text: Some(label.clone()),
+        label,
+        kind: Some(CompletionItemKind::SNIPPET),
+        detail: Some(detail.to_owned()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range,
+            new_text: body,
+        })),
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        ..Default::default()
+    };
+
+    let mut items: Vec<CompletionItem> = vec![];
+    if "route".starts_with(&word_lc) {
+        let object = facts
+            .routers
+            .first()
+            .map(|r| r.name.as_str())
+            .or_else(|| facts.apps.first().map(|a| a.name.as_str()))
+            .unwrap_or("router");
+        items.push(make(
+            "route".to_owned(),
+            "FastAPI route stub",
+            format!(
+                "@{}.get(\"/$1\")\nasync def ${{2:handler}}($3):\n    $0",
+                snippet_escape(object)
+            ),
+        ));
+    }
+    if "depends".starts_with(&word_lc) {
+        items.push(make(
+            "Depends".to_owned(),
+            "Depends(dependency)",
+            "Depends(${1:dep})".to_owned(),
+        ));
+    }
+    if !word.is_empty() && "url_for".starts_with(&word_lc) {
+        let linked = state.linked.load();
+        let mut named: Vec<(&String, &crate::state::RouteRecord)> = linked
+            .route_names
+            .iter()
+            .filter_map(|(name, ids)| {
+                let record = ids
+                    .first()
+                    .and_then(|id| linked.route_index.get(id))
+                    .and_then(|v| v.first())?;
+                Some((name, record))
+            })
+            .collect();
+        named.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, record) in named {
+            let params: String = record
+                .path_params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!(", {0}=${{{1}:{0}}}", snippet_escape(&p.name), i + 1))
+                .collect();
+            items.push(make(
+                format!("url_for(\"{name}\")"),
+                &format!("{} {}", record.method, record.decorator_path),
+                format!("url_for(\"{}\"{params})", snippet_escape(name)),
+            ));
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+    Some(CompletionResponse::List(CompletionList {
+        is_incomplete: false,
+        items,
+    }))
 }
 
 // ── Env key completion (REQ-CPL-05) ──────────────────────────────────────────
@@ -169,6 +297,7 @@ fn client_path_completions(
     state: &WorkspaceState,
     method: &crate::state::Method,
     replace_range: Range,
+    snippets: bool,
 ) -> Option<CompletionResponse> {
     let linked = state.linked.load();
 
@@ -182,7 +311,11 @@ fn client_path_completions(
                 ResolvedPath::Resolved(p) => p.clone(),
                 ResolvedPath::Unresolved => return None,
             };
-            let snippet = path_to_snippet(&path);
+            let snippet = if snippets {
+                path_to_snippet(&path)
+            } else {
+                path.clone()
+            };
             let is_snippet = snippet != path;
             Some(CompletionItem {
                 label: path.clone(),
@@ -393,29 +526,15 @@ mod tests {
         let id = RouteId(format!("app.{name}"));
         let record = RouteRecord {
             id: id.clone(),
-            ordinal: 0,
             name: name.to_owned(),
             method,
             resolved_path: ResolvedPath::Resolved(path.to_owned()),
             decorator_path: path.to_owned(),
-            chain: vec![],
             handler: StateLocation {
                 uri,
                 range: Range::default(),
             },
-            path_params: vec![],
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            dependencies: vec![],
-            middleware: vec![],
-            path_range: None,
-            path_quote_width: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            params_insert_pos: None,
-            handler_has_splat_args: false,
-            handler_params_known: false,
+            ..RouteRecord::test_default()
         };
         (id, record)
     }
@@ -482,7 +601,7 @@ mod tests {
         linked.route_index.insert(id3, vec![r3]); // POST — should NOT appear
         state.linked.store(Arc::new(linked));
 
-        let resp = completion(&state, &uri, Position::new(3, 14)).unwrap();
+        let resp = completion(&state, &uri, Position::new(3, 14), true).unwrap();
         let items = match resp {
             CompletionResponse::List(l) => l.items,
             CompletionResponse::Array(a) => a,
@@ -558,7 +677,7 @@ mod tests {
             ],
         );
 
-        let resp = completion(&state, &uri, Position::new(3, 41));
+        let resp = completion(&state, &uri, Position::new(3, 41), true);
         let items = match resp.unwrap() {
             CompletionResponse::List(l) => l.items,
             CompletionResponse::Array(a) => a,
@@ -580,7 +699,7 @@ mod tests {
             ],
         );
 
-        let resp = completion(&state, &uri, Position::new(3, 41)).unwrap();
+        let resp = completion(&state, &uri, Position::new(3, 41), true).unwrap();
         let list = match resp {
             CompletionResponse::List(l) => l,
             _ => panic!("expected list"),
@@ -625,7 +744,7 @@ mod tests {
             ],
         );
 
-        let resp = completion(&state, &uri, Position::new(3, 46)).unwrap();
+        let resp = completion(&state, &uri, Position::new(3, 46), true).unwrap();
         let list = match resp {
             CompletionResponse::List(l) => l,
             _ => panic!("expected list"),
@@ -643,7 +762,7 @@ mod tests {
         use crate::state::Linked;
         state.linked.store(Arc::new(Linked::default()));
 
-        let resp = completion(&state, &uri, Position::new(3, 41));
+        let resp = completion(&state, &uri, Position::new(3, 41), true);
         assert!(resp.is_none(), "no completion when index empty");
     }
 
@@ -653,7 +772,7 @@ mod tests {
         store_index(&state, &[("index.html", "file:///project/tpl/index.html")]);
 
         // Cursor is on a completely different line
-        let resp = completion(&state, &uri, Position::new(10, 0));
+        let resp = completion(&state, &uri, Position::new(10, 0), true);
         assert!(resp.is_none());
     }
 
@@ -664,7 +783,7 @@ mod tests {
         let (state, uri) = make_template_state("");
         store_index(&state, &[("index.html", "file:///project/tpl/index.html")]);
 
-        let resp = completion(&state, &uri, Position::new(3, 52));
+        let resp = completion(&state, &uri, Position::new(3, 52), true);
         assert!(
             resp.is_none(),
             "col 52 is past the closing quote — must not trigger completion"
@@ -691,7 +810,7 @@ mod tests {
         state.file_facts.insert(uri.clone(), facts);
         store_index(&state, &[("index.html", "file:///project/tpl/index.html")]);
 
-        let resp = completion(&state, &uri, Position::new(3, 41)).unwrap();
+        let resp = completion(&state, &uri, Position::new(3, 41), true).unwrap();
         let items = match resp {
             CompletionResponse::List(l) => l.items,
             CompletionResponse::Array(a) => a,
@@ -739,7 +858,7 @@ mod tests {
             .insert("create_item".to_owned(), vec![id2]);
         state.linked.store(Arc::new(linked));
 
-        let resp = completion(&state, &uri, Position::new(0, 20)).unwrap();
+        let resp = completion(&state, &uri, Position::new(0, 20), true).unwrap();
         let items = match resp {
             CompletionResponse::List(l) => l.items,
             CompletionResponse::Array(a) => a,
@@ -762,5 +881,131 @@ mod tests {
         } else {
             panic!("expected a TextEdit for list_items");
         }
+    }
+
+    // ── Snippet gating and snippet completions (L3) ───────────────────────────
+
+    fn client_state() -> (Arc<crate::state::WorkspaceState>, Uri, Range) {
+        let uri: Uri = "file:///tests/test_routes.py".parse().unwrap();
+        let path_range = Range {
+            start: Position::new(3, 14),
+            end: Position::new(3, 16),
+        };
+        let mut facts = FileFacts::new(uri.clone());
+        facts.client_calls.push(ClientCall {
+            fixture_name: "client".to_owned(),
+            method: Method::Get,
+            path: String::new(),
+            is_prefix: false,
+            path_depth: None,
+            fstring_segments: None,
+            range: Range::default(),
+            path_range,
+        });
+        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/tmp"),
+        ));
+        state.file_facts.insert(uri.clone(), facts);
+        let mut linked = Linked::default();
+        let (id, r) = make_route("get_item", "/items/{id}", Method::Get, "file:///app.py");
+        linked.route_index.insert(id, vec![r]);
+        state.linked.store(Arc::new(linked));
+        (state, uri, path_range)
+    }
+
+    #[test]
+    fn no_snippet_items_without_client_support() {
+        let (state, uri, _) = client_state();
+        let resp = completion(&state, &uri, Position::new(3, 14), false).unwrap();
+        let items = match resp {
+            CompletionResponse::List(l) => l.items,
+            CompletionResponse::Array(a) => a,
+        };
+        for item in &items {
+            assert_eq!(item.insert_text_format, Some(InsertTextFormat::PLAIN_TEXT));
+            if let Some(CompletionTextEdit::Edit(e)) = &item.text_edit {
+                assert_eq!(e.new_text, "/items/{id}", "must insert the plain path");
+            }
+        }
+    }
+
+    fn snippet_state(src: &str) -> (Arc<crate::state::WorkspaceState>, Uri) {
+        let uri: Uri = "file:///app/views.py".parse().unwrap();
+        let mut facts = FileFacts::new(uri.clone());
+        facts.routers.push(crate::state::RouterDecl {
+            name: "api".to_owned(),
+            ..Default::default()
+        });
+        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/project"),
+        ));
+        state.file_facts.insert(uri.clone(), facts);
+        state.file_sources.insert(uri.clone(), src.to_owned());
+        let mut linked = Linked::default();
+        let (id, mut r) = make_route("get_item", "/items/{id}", Method::Get, "file:///app.py");
+        r.path_params = vec![crate::state::PathParam {
+            name: "id".to_owned(),
+            converter: crate::state::PathConverter::Int,
+        }];
+        linked
+            .route_names
+            .insert("get_item".to_owned(), vec![id.clone()]);
+        linked.route_index.insert(id, vec![r]);
+        state.linked.store(Arc::new(linked));
+        (state, uri)
+    }
+
+    fn snippet_items(
+        state: &crate::state::WorkspaceState,
+        uri: &Uri,
+        pos: Position,
+    ) -> Vec<CompletionItem> {
+        match completion(state, uri, pos, true) {
+            Some(CompletionResponse::List(l)) => l.items,
+            Some(CompletionResponse::Array(a)) => a,
+            None => vec![],
+        }
+    }
+
+    #[test]
+    fn route_stub_snippet_uses_declared_router() {
+        let (state, uri) = snippet_state("rou");
+        let items = snippet_items(&state, &uri, Position::new(0, 3));
+        let item = items
+            .iter()
+            .find(|i| i.label == "route")
+            .expect("route stub");
+        let Some(CompletionTextEdit::Edit(e)) = &item.text_edit else {
+            panic!("expected edit")
+        };
+        assert_eq!(
+            e.new_text,
+            "@api.get(\"/$1\")\nasync def ${2:handler}($3):\n    $0"
+        );
+        assert_eq!(e.range.start, Position::new(0, 0));
+        assert_eq!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
+        // Blank position (manual trigger): stub offered, url_for needs a prefix.
+        let blank = snippet_items(&state, &uri, Position::new(0, 0));
+        assert!(blank.iter().any(|i| i.label == "route"));
+        assert!(blank.iter().all(|i| !i.label.starts_with("url_for")));
+        assert!(completion(&state, &uri, Position::new(0, 3), false).is_none());
+    }
+
+    #[test]
+    fn depends_and_url_for_snippets() {
+        let (state, uri) = snippet_state("x = Dep\ny = url_f");
+        let dep = snippet_items(&state, &uri, Position::new(0, 7));
+        assert!(dep.iter().any(|i| matches!(&i.text_edit,
+            Some(CompletionTextEdit::Edit(e)) if e.new_text == "Depends(${1:dep})")));
+        let url = snippet_items(&state, &uri, Position::new(1, 9));
+        let item = url
+            .iter()
+            .find(|i| i.label == "url_for(\"get_item\")")
+            .expect("url_for item");
+        let Some(CompletionTextEdit::Edit(e)) = &item.text_edit else {
+            panic!("expected edit")
+        };
+        assert_eq!(e.new_text, "url_for(\"get_item\", id=${1:id})");
+        assert_eq!(e.range.start, Position::new(1, 4));
     }
 }

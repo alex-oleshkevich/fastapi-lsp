@@ -66,11 +66,17 @@ pub const KNOWN_CODES: &[&str] = &[
     "route/param-missing-arg",
     "route/arg-missing-param",
     "route/router-not-included",
+    "route/include-before-routes",
+    "route/prefix-no-leading-slash",
+    "route/prefix-trailing-slash",
+    "route/path-param-marker",
+    "route/duplicate-operation-id",
     "route/no-content-return",
     "url/unknown-name",
     "url/param-mismatch",
     "model/unknown-response-model",
     "env/undefined-key",
+    "settings/env-key-missing",
     "tpl/missing-template",
     "test/unknown-path",
     "oauth2/unknown-token-url",
@@ -126,5 +132,21 @@ mod tests {
         assert!(KNOWN_CODES.contains(&"di/cycle"));
         assert!(KNOWN_CODES.contains(&"url/unknown-name"));
         assert!(KNOWN_CODES.contains(&"route/no-content-return"));
+    }
+
+    #[test]
+    fn known_codes_cover_new_checks_and_are_unique() {
+        for code in [
+            "settings/env-key-missing",
+            "route/include-before-routes",
+            "route/prefix-no-leading-slash",
+            "route/prefix-trailing-slash",
+            "route/path-param-marker",
+            "route/duplicate-operation-id",
+        ] {
+            assert!(KNOWN_CODES.contains(&code), "{code} must be registered");
+        }
+        let unique: std::collections::HashSet<_> = KNOWN_CODES.iter().collect();
+        assert_eq!(unique.len(), KNOWN_CODES.len());
     }
 }
