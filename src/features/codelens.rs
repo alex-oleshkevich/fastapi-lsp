@@ -171,7 +171,7 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
         }
 
         // ── 3. Router route count ─────────────────────────────────────────────
-        for router_decl in &facts.routers {
+        for router_decl in linked.routers_of(&facts) {
             let handlers: Vec<Range> = facts
                 .routes
                 .iter()

@@ -96,62 +96,74 @@ fn extract_module_level_names(src: &[u8], root: Node<'_>, facts: &mut FileFacts)
     }
 }
 
-/// Collect names brought into scope by `import` and `from ... import` statements, at module
-/// level (including inside `if`/`try`/`with` blocks) and nested in function/class bodies
-/// (lazy imports). Module-level bindings are recorded first and win name collisions; among
-/// nested bindings the first one wins.
-fn extract_imports(src: &[u8], root: Node<'_>, facts: &mut FileFacts) {
-    let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
-    walk_imports(src, root, facts, false, false, &mut bound);
-    walk_imports(src, root, facts, true, false, &mut bound);
+/// Where one import statement records its bindings: the module-level fields of
+/// [`FileFacts`], or the table of the function/class body it appears in.
+struct ImportSink<'a> {
+    names: &'a mut Vec<String>,
+    from: &'a mut std::collections::HashMap<String, String>,
+    aliases: &'a mut std::collections::HashMap<String, String>,
 }
 
-/// `nested_pass` selects which pass runs: the module-level pass skips function/class bodies,
-/// the nested pass records only imports found inside them (`in_scope`) and never overrides a
-/// name already bound.
+/// Collect names brought into scope by `import` and `from ... import` statements. Module
+/// level (including inside `if`/`try`/`with` blocks) fills `imported_names`, `imported_from`
+/// and `import_alias_originals`; imports nested in function/class bodies (lazy imports) go
+/// to `scoped_imports` under the enclosing scope name, so two functions importing the same
+/// name from different modules never collide and a lazy import never makes a name look
+/// available at module level.
+fn extract_imports(src: &[u8], root: Node<'_>, facts: &mut FileFacts) {
+    let mut frames: Vec<(bool, Option<String>)> = Vec::new();
+    walk_imports(src, root, facts, &mut frames);
+}
+
 fn walk_imports(
     src: &[u8],
     node: Node<'_>,
     facts: &mut FileFacts,
-    nested_pass: bool,
-    in_scope: bool,
-    bound: &mut std::collections::HashSet<String>,
+    frames: &mut Vec<(bool, Option<String>)>,
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "import_statement" => {
-                if in_scope == nested_pass {
-                    record_import(src, child, facts, nested_pass, bound);
-                }
-            }
-            "import_from_statement" => {
-                if in_scope == nested_pass {
-                    record_from_import(src, child, facts, nested_pass, bound);
+            "import_statement" | "import_from_statement" => {
+                let view: Vec<(bool, Option<&str>)> =
+                    frames.iter().map(|(c, n)| (*c, n.as_deref())).collect();
+                let scope = crate::state::scope_of(&view);
+                let from_stmt = child.kind() == "import_from_statement";
+                let sink = match scope {
+                    None => ImportSink {
+                        names: &mut facts.imported_names,
+                        from: &mut facts.imported_from,
+                        aliases: &mut facts.import_alias_originals,
+                    },
+                    Some(scope) => {
+                        let entry = facts.scoped_imports.entry(scope).or_default();
+                        ImportSink {
+                            names: &mut entry.names,
+                            from: &mut entry.from,
+                            aliases: &mut entry.aliases,
+                        }
+                    }
+                };
+                if from_stmt {
+                    record_from_import(src, child, sink);
+                } else {
+                    record_import(src, child, sink);
                 }
             }
             "function_definition" | "class_definition" => {
-                if nested_pass {
-                    walk_imports(src, child, facts, nested_pass, true, bound);
-                }
+                let name = child
+                    .child_by_field_name("name")
+                    .map(|n| node_text(src, n).to_owned());
+                frames.push((child.kind() == "class_definition", name));
+                walk_imports(src, child, facts, frames);
+                frames.pop();
             }
             _ => {
                 if child.child_count() > 0 {
-                    walk_imports(src, child, facts, nested_pass, in_scope, bound);
+                    walk_imports(src, child, facts, frames);
                 }
             }
         }
-    }
-}
-
-/// Whether `name` may be recorded: always in the module pass, only when still unbound in
-/// the nested pass. Marks it bound.
-fn claim(name: &str, nested_pass: bool, bound: &mut std::collections::HashSet<String>) -> bool {
-    if nested_pass {
-        bound.insert(name.to_owned())
-    } else {
-        bound.insert(name.to_owned());
-        true
     }
 }
 
@@ -160,27 +172,19 @@ fn claim(name: &str, nested_pass: bool, bound: &mut std::collections::HashSet<St
 ///   from the written path alone, nothing is recorded in `imported_from`).
 /// - `import a.b.c as z` is a module alias: `z` → original `c` in package `a.b`, the same
 ///   shape as `from a.b import c as z`, so `z.router` resolves to module `a.b.c`.
-fn record_import(
-    src: &[u8],
-    stmt: Node<'_>,
-    facts: &mut FileFacts,
-    nested_pass: bool,
-    bound: &mut std::collections::HashSet<String>,
-) {
+fn record_import(src: &[u8], stmt: Node<'_>, sink: ImportSink<'_>) {
     let mut c = stmt.walk();
     for item in stmt.children(&mut c) {
         match item.kind() {
             "dotted_name" => {
-                if let Some(first) = first_identifier_in_dotted(src, item)
-                    && claim(first, nested_pass, bound)
-                {
-                    facts.imported_names.push(first.to_owned());
+                if let Some(first) = first_identifier_in_dotted(src, item) {
+                    sink.names.push(first.to_owned());
                 }
             }
             "identifier" => {
                 let text = node_text(src, item);
-                if !text.is_empty() && claim(text, nested_pass, bound) {
-                    facts.imported_names.push(text.to_owned());
+                if !text.is_empty() {
+                    sink.names.push(text.to_owned());
                 }
             }
             "aliased_import" => {
@@ -188,10 +192,10 @@ fn record_import(
                     continue;
                 };
                 let alias_text = node_text(src, alias);
-                if alias_text.is_empty() || !claim(alias_text, nested_pass, bound) {
+                if alias_text.is_empty() {
                     continue;
                 }
-                facts.imported_names.push(alias_text.to_owned());
+                sink.names.push(alias_text.to_owned());
                 let Some(name_node) = item.child_by_field_name("name") else {
                     continue;
                 };
@@ -201,13 +205,10 @@ fn record_import(
                     None => (None, full),
                 };
                 if let Some(p) = package {
-                    facts
-                        .imported_from
-                        .insert(alias_text.to_owned(), p.to_owned());
+                    sink.from.insert(alias_text.to_owned(), p.to_owned());
                 }
                 if !original.is_empty() && original != alias_text {
-                    facts
-                        .import_alias_originals
+                    sink.aliases
                         .insert(alias_text.to_owned(), original.to_owned());
                 }
             }
@@ -218,13 +219,7 @@ fn record_import(
 
 /// `from foo import bar, baz as b, (multi, line as l)` / `from . import x` / `from .. import *`.
 /// Tree-sitter structure: "from" <dotted_name/relative_import> "import" <names…>
-fn record_from_import(
-    src: &[u8],
-    stmt: Node<'_>,
-    facts: &mut FileFacts,
-    nested_pass: bool,
-    bound: &mut std::collections::HashSet<String>,
-) {
+fn record_from_import(src: &[u8], stmt: Node<'_>, sink: ImportSink<'_>) {
     let mut c = stmt.walk();
     let mut module_path: Option<String> = None;
     let mut past_import_kw = false;
@@ -242,12 +237,10 @@ fn record_from_import(
         match item.kind() {
             "dotted_name" => {
                 // `from foo import Book` or `from foo import bar.Baz`: rightmost identifier.
-                if let Some(last) = last_identifier_in_dotted(src, item)
-                    && claim(last, nested_pass, bound)
-                {
-                    facts.imported_names.push(last.to_owned());
+                if let Some(last) = last_identifier_in_dotted(src, item) {
+                    sink.names.push(last.to_owned());
                     if let Some(mp) = &module_path {
-                        facts.imported_from.insert(last.to_owned(), mp.clone());
+                        sink.from.insert(last.to_owned(), mp.clone());
                     }
                 }
             }
@@ -257,26 +250,23 @@ fn record_from_import(
                     continue;
                 };
                 let alias_text = node_text(src, alias);
-                if alias_text.is_empty() || !claim(alias_text, nested_pass, bound) {
+                if alias_text.is_empty() {
                     continue;
                 }
-                facts.imported_names.push(alias_text.to_owned());
+                sink.names.push(alias_text.to_owned());
                 if let Some(mp) = &module_path {
-                    facts
-                        .imported_from
-                        .insert(alias_text.to_owned(), mp.clone());
+                    sink.from.insert(alias_text.to_owned(), mp.clone());
                 }
                 if let Some(name_node) = item.child_by_field_name("name") {
                     let original = node_text(src, name_node);
                     if !original.is_empty() && original != alias_text {
-                        facts
-                            .import_alias_originals
+                        sink.aliases
                             .insert(alias_text.to_owned(), original.to_owned());
                     }
                 }
             }
             "wildcard_import" => {
-                facts.imported_names.push("*".to_owned());
+                sink.names.push("*".to_owned());
             }
             _ => {}
         }
@@ -428,22 +418,31 @@ mod tests {
     }
 
     #[test]
-    fn lazy_imports_in_function_and_class_bodies_are_recorded() {
+    fn lazy_imports_are_recorded_per_scope_not_at_module_level() {
         let facts = extract_from(
             "def create_app():\n    from pkg.api import router\n    import a.b as z\n\
              class K:\n    def m(self):\n        from .sub import r2 as rr\n",
         );
-        assert_eq!(from_of(&facts, "router"), Some("pkg.api"));
-        assert_eq!(from_of(&facts, "z"), Some("a"));
-        assert_eq!(
-            facts.import_alias_originals.get("z").map(String::as_str),
-            Some("b")
+        assert!(facts.imported_from.is_empty());
+        for lazy in ["router", "z", "rr"] {
+            assert!(!facts.imported_names.iter().any(|n| n == lazy), "{lazy}");
+        }
+        let f = &facts.scoped_imports["create_app"];
+        assert_eq!(f.from.get("router").map(String::as_str), Some("pkg.api"));
+        assert_eq!(f.from.get("z").map(String::as_str), Some("a"));
+        assert_eq!(f.aliases.get("z").map(String::as_str), Some("b"));
+        let m = &facts.scoped_imports["K.m"];
+        assert_eq!(m.from.get("rr").map(String::as_str), Some(".sub"));
+        assert_eq!(m.aliases.get("rr").map(String::as_str), Some("r2"));
+    }
+
+    #[test]
+    fn same_name_imported_in_two_functions_stays_apart() {
+        let facts = extract_from(
+            "def a():\n    from x.users import router\ndef b():\n    from x.items import router\n",
         );
-        assert_eq!(from_of(&facts, "rr"), Some(".sub"));
-        assert_eq!(
-            facts.import_alias_originals.get("rr").map(String::as_str),
-            Some("r2")
-        );
+        assert_eq!(facts.scoped_imports["a"].from["router"], "x.users");
+        assert_eq!(facts.scoped_imports["b"].from["router"], "x.items");
     }
 
     #[test]
@@ -456,9 +455,10 @@ mod tests {
     }
 
     #[test]
-    fn module_level_binding_beats_nested_one() {
+    fn module_level_binding_is_not_touched_by_nested_one() {
         let facts = extract_from("def f():\n    from lazy import router\nfrom top import router\n");
         assert_eq!(from_of(&facts, "router"), Some("top"));
+        assert_eq!(facts.scoped_imports["f"].from["router"], "lazy");
     }
 
     #[test]

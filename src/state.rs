@@ -41,6 +41,20 @@ pub struct FileFacts {
     /// Maps alias → original symbol name for aliased imports: `from X import Y as Z` → Z → Y.
     /// Used in the linker to resolve `include_router(alias)` back to the original router name.
     pub import_alias_originals: HashMap<String, String>,
+    /// Imports made inside a function or class body (lazy imports), keyed by the enclosing
+    /// scope name (same format as `RouterDecl::scope`). Never merged into the module-level
+    /// maps above: two functions may bind one name to different modules.
+    pub scoped_imports: HashMap<String, ScopedImports>,
+    /// `name = callee(...)` where `callee` is an imported name that reads like an app/router
+    /// class or factory. Only the linker can tell whether the import reaches a workspace
+    /// class/factory that builds one; confirmed ones become declarations there.
+    pub pending_decls: Vec<PendingDecl>,
+    /// Module-level `def` names (defined once) whose body builds an app (`true`) or an
+    /// `APIRouter` (`false`): local factories other files may import.
+    pub ctor_defs: HashMap<String, bool>,
+    /// Scope names (`RouterDecl::scope` format) that are class bodies at module level, as
+    /// opposed to functions: code there runs at import time, like module-level code.
+    pub class_scopes: std::collections::HashSet<String>,
     /// Parameters using `Depends(...)` — either inline (`T = Depends(fn)`) or Annotated-style.
     /// Drives the "Convert to Annotated / Convert to inline" refactor actions.
     pub annotated_params: Vec<AnnotatedParam>,
@@ -74,6 +88,11 @@ pub struct FileFacts {
 }
 
 impl FileFacts {
+    /// Does code in `scope` run at import time of this file: module level or a class body?
+    pub fn runs_at_import(&self, scope: Option<&str>) -> bool {
+        scope.is_none_or(|s| self.class_scopes.contains(s))
+    }
+
     pub fn new(uri: Uri) -> Self {
         Self {
             uri,
@@ -98,6 +117,10 @@ impl FileFacts {
             imported_names: vec![],
             imported_from: HashMap::new(),
             import_alias_originals: HashMap::new(),
+            scoped_imports: HashMap::new(),
+            pending_decls: vec![],
+            ctor_defs: HashMap::new(),
+            class_scopes: std::collections::HashSet::new(),
             annotated_params: vec![],
             dep_type_aliases: std::collections::HashMap::new(),
             dep_type_alias_ranges: std::collections::HashMap::new(),
@@ -111,6 +134,49 @@ impl FileFacts {
             class_str_attrs: HashMap::new(),
         }
     }
+}
+
+/// Imports of one function/class body: the scoped counterpart of `FileFacts::imported_from`
+/// and `FileFacts::import_alias_originals`.
+#[derive(Debug, Clone, Default)]
+pub struct ScopedImports {
+    /// Every local name the scope's imports bind (the scoped `imported_names`).
+    pub names: Vec<String>,
+    pub from: HashMap<String, String>,
+    pub aliases: HashMap<String, String>,
+}
+
+/// An app/router assignment whose callee is an imported name (see `FileFacts::pending_decls`).
+/// `router` / `app` are the declarations as a constructor call would produce them.
+#[derive(Debug, Clone)]
+pub struct PendingDecl {
+    /// Callee as written (`make_router`, `factories.make_router`).
+    pub callee: String,
+    pub scope: Option<String>,
+    pub router: RouterDecl,
+    pub app: AppDecl,
+    /// The call passes `prefix=`.
+    pub has_prefix_kw: bool,
+}
+
+/// Qualified name of the scope code lives in, given the enclosing definitions outermost
+/// first as `(is_class, name)`: the innermost function with the classes directly around it
+/// (`Class.method`), or the class chain for a class body at module level; `None` at module
+/// level.
+pub fn scope_of(frames: &[(bool, Option<&str>)]) -> Option<String> {
+    let Some(at) = frames
+        .iter()
+        .rposition(|(class, name)| !class && name.is_some())
+    else {
+        let parts: Vec<&str> = frames.iter().filter_map(|(_, n)| *n).collect();
+        return (!parts.is_empty()).then(|| parts.join("."));
+    };
+    let mut start = at;
+    while start > 0 && frames[start - 1].0 {
+        start -= 1;
+    }
+    let parts: Vec<&str> = frames[start..=at].iter().filter_map(|(_, n)| *n).collect();
+    Some(parts.join("."))
 }
 
 /// Class-level string defaults of one class (`API_V1_STR: str = "/api/v1"`, or
@@ -730,6 +796,14 @@ pub struct TrieNode {
     pub routes: Vec<RouteId>,
 }
 
+/// Declarations the linker confirmed for one file (`FileFacts::pending_decls`): routers and
+/// apps built by a workspace class or factory imported from another file.
+#[derive(Debug, Clone, Default)]
+pub struct PromotedDecls {
+    pub routers: Vec<RouterDecl>,
+    pub apps: Vec<AppDecl>,
+}
+
 #[derive(Default)]
 pub struct Linked {
     pub generation: u64,
@@ -782,10 +856,39 @@ pub struct Linked {
     /// receiver (not a test fixture/parameter receiver). Gates `oauth2/*` and `test/unknown-path`
     /// (REQ-DIAG-21): an unlinked route may be the one a reference points at.
     pub has_unresolved_routes: bool,
+    /// True when an include's target expression names no identifiable candidate (loop variable,
+    /// function parameter, subscript/call result, `for r in ROUTERS: include_router(r)`).
+    /// Per REQ-DIAG-08 this suppresses `route/router-not-included` workspace-wide.
+    pub has_dynamic_include: bool,
+    /// Per file: declarations that exist only after linking. Consumers that read
+    /// `FileFacts::routers`/`apps` also read these (see `Linked::routers_of`).
+    pub promoted_decls: HashMap<Uri, PromotedDecls>,
     /// Include-binding index of this link (import chains, declarations by file). Lets
     /// go-to-definition on an include target bind without rebuilding the context per request.
     /// `None` for hand-built snapshots.
     pub link_ctx: Option<Arc<crate::linking::LinkContext>>,
+}
+
+impl Linked {
+    /// Routers declared in `facts`' file: the extracted ones plus linker-confirmed ones.
+    pub fn routers_of<'a>(&'a self, facts: &'a FileFacts) -> impl Iterator<Item = &'a RouterDecl> {
+        facts.routers.iter().chain(
+            self.promoted_decls
+                .get(&facts.uri)
+                .into_iter()
+                .flat_map(|p| p.routers.iter()),
+        )
+    }
+
+    /// Apps declared in `facts`' file: the extracted ones plus linker-confirmed ones.
+    pub fn apps_of<'a>(&'a self, facts: &'a FileFacts) -> impl Iterator<Item = &'a AppDecl> {
+        facts.apps.iter().chain(
+            self.promoted_decls
+                .get(&facts.uri)
+                .into_iter()
+                .flat_map(|p| p.apps.iter()),
+        )
+    }
 }
 
 // ── WorkspaceState ────────────────────────────────────────────────────────────

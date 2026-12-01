@@ -31,8 +31,12 @@ pub fn completion(
     }) {
         return url_for_name_completions(state, site.name_range.unwrap());
     }
-
-    // Env key completion: cursor must be inside the key string itself.
+    // Env key completion: cursor must be inside the key string itself. While typing, the
+    // string is usually unterminated and the tree holds ERROR nodes, so the lookup sites (and
+    // their ranges) are unreliable: derive the key span from the current line instead.
+    if let Some(range) = env_key_range_from_text(state, uri, pos) {
+        return env_key_completions(state, range);
+    }
     if let Some(site) = facts
         .env_lookups
         .iter()
@@ -218,11 +222,12 @@ fn snippet_completions(
 
     let mut items: Vec<CompletionItem> = vec![];
     if "route".starts_with(&word_lc) {
-        let object = facts
-            .routers
-            .first()
+        let linked = state.linked.load();
+        let object = linked
+            .routers_of(facts)
+            .next()
             .map(|r| r.name.as_str())
-            .or_else(|| facts.apps.first().map(|a| a.name.as_str()))
+            .or_else(|| linked.apps_of(facts).next().map(|a| a.name.as_str()))
             .unwrap_or("router");
         items.push(make(
             "route".to_owned(),
@@ -279,6 +284,86 @@ fn snippet_completions(
 }
 
 // ── Env key completion (REQ-CPL-05) ──────────────────────────────────────────
+
+/// Replace range of the env key being typed at `pos`, found by scanning the current line for
+/// `os.environ[`, `environ.get(` or `getenv(` followed by an open quote. Only used when the
+/// syntax tree has errors; `None` when the cursor is not in such a string (or is in a comment).
+fn env_key_range_from_text(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Range> {
+    let src = state.file_sources.get(uri)?;
+    if !state.parse_trees.get(uri)?.root_node().has_error() {
+        return None;
+    }
+    let enc = state.get_encoding();
+    let bytes = src.as_bytes();
+    let offset = crate::offset::position_to_offset(bytes, pos, enc).min(bytes.len());
+    let line_start = src.get(..offset)?.rfind('\n').map_or(0, |i| i + 1);
+    let line_end = src[offset..].find('\n').map_or(src.len(), |i| offset + i);
+    let line = src.get(line_start..line_end)?;
+    let (start, end) = env_key_span(line, offset - line_start)?;
+    Some(Range {
+        start: crate::offset::offset_to_position(bytes, line_start + start, enc),
+        end: crate::offset::offset_to_position(bytes, line_start + end, enc),
+    })
+}
+
+/// Byte span (within `line`) of the key content when `cursor` lies in a string opened right
+/// after an env lookup. The span ends at the closing quote when there is one, else at `cursor`.
+fn env_key_span(line: &str, cursor: usize) -> Option<(usize, usize)> {
+    let mut open: Option<(char, usize)> = None;
+    let mut chars = line[..cursor].char_indices();
+    while let Some((i, c)) = chars.next() {
+        match (open, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some((q, _)), c) if c == q => open = None,
+            (None, '"' | '\'') => {
+                if line[i..].starts_with(&c.to_string().repeat(3)) {
+                    return None;
+                }
+                open = Some((c, i));
+            }
+            (None, '#') => return None,
+            _ => {}
+        }
+    }
+    let (quote, qi) = open?;
+    let head = line[..qi]
+        .trim_end_matches(['r', 'R', 'b', 'B', 'u', 'U'])
+        .trim_end();
+    let is_lookup = if let Some(h) = head.strip_suffix('[') {
+        ends_with_word(h.trim_end(), "environ")
+    } else if let Some(h) = head.strip_suffix('(') {
+        let h = h.trim_end();
+        ends_with_word(h, "environ.get") || ends_with_word(h, "getenv")
+    } else {
+        false
+    };
+    if !is_lookup {
+        return None;
+    }
+    let mut end = cursor;
+    let mut rest = line[cursor..].char_indices();
+    while let Some((j, c)) = rest.next() {
+        match c {
+            '\\' => {
+                rest.next();
+            }
+            c if c == quote => {
+                end = cursor + j;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some((qi + 1, end))
+}
+
+/// True when `s` ends with `word` and the char before it is not an identifier character.
+fn ends_with_word(s: &str, word: &str) -> bool {
+    s.strip_suffix(word)
+        .is_some_and(|p| !p.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
 
 fn env_key_completions(state: &WorkspaceState, replace_range: Range) -> Option<CompletionResponse> {
     let linked = state.linked.load();
@@ -1146,6 +1231,119 @@ mod tests {
                 !snippet_items(&state, &uri, Position::new(last, 3)).is_empty(),
                 "{src:?}"
             );
+        }
+    }
+
+    // ── Env key completion while typing ───────────────────────────────────────
+
+    fn env_state(src: &str) -> (Arc<crate::state::WorkspaceState>, Uri) {
+        let uri: Uri = "file:///app/main.py".parse().unwrap();
+        let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/project"),
+        ));
+        let tree = crate::parsing::parse_file(src.as_bytes());
+        let mut facts = FileFacts::new(uri.clone());
+        crate::parsing::env::extract(src.as_bytes(), &tree, &mut facts, state.get_encoding());
+        state.file_facts.insert(uri.clone(), facts);
+        state.file_sources.insert(uri.clone(), src.to_owned());
+        state.parse_trees.insert(uri.clone(), tree);
+        let mut linked = Linked::default();
+        for k in ["APP_ENV", "APP_PORT"] {
+            linked.env_index.insert(
+                k.to_owned(),
+                crate::state::EnvEntry {
+                    value: "v".to_owned(),
+                    locations: vec![],
+                    from_process_env: false,
+                },
+            );
+        }
+        state.linked.store(Arc::new(linked));
+        (state, uri)
+    }
+
+    /// Completion at the end of `needle` (first occurrence, or just before its end when
+    /// `back` > 0 chars) on the last line; returns sorted labels and the edit range.
+    fn env_complete(src: &str, needle: &str, back: usize) -> (Vec<String>, Option<Range>) {
+        let (state, uri) = env_state(src);
+        let line_idx = src.lines().count() as u32 - 1;
+        let line = src.lines().last().unwrap();
+        let at = line.rfind(needle).unwrap() + needle.len() - back;
+        let col = match state.get_encoding() {
+            crate::offset::Encoding::Utf8 => at as u32,
+            crate::offset::Encoding::Utf16 => line[..at].encode_utf16().count() as u32,
+        };
+        let items = snippet_items(&state, &uri, Position::new(line_idx, col));
+        let range = items.first().and_then(|i| match &i.text_edit {
+            Some(CompletionTextEdit::Edit(e)) => Some(e.range),
+            _ => None,
+        });
+        let mut labels: Vec<String> = items.into_iter().map(|i| i.label).collect();
+        labels.sort();
+        (labels, range)
+    }
+
+    #[test]
+    fn env_completes_inside_unterminated_strings() {
+        for line in [
+            "x = os.environ[\"APP_E",
+            "x = os.environ['APP_E",
+            "x = os.getenv(\"APP_E",
+            "x = os.environ.get('APP_E",
+            "x = environ[\"APP_E",
+        ] {
+            let src = format!("import os\n{line}");
+            let (labels, range) = env_complete(&src, "APP_E", 0);
+            assert_eq!(labels, ["APP_ENV", "APP_PORT"], "{line:?}");
+            let r = range.unwrap();
+            let w = line.len() as u32;
+            assert_eq!((r.start.character, r.end.character), (w - 5, w), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn env_completes_in_terminated_string_with_cursor_inside() {
+        for line in [
+            "x = os.environ[\"APP_E\"]",
+            "x = os.getenv('APP_E')",
+            "x = os.environ.get(\"APP_E\")",
+        ] {
+            let src = format!("import os\n{line}");
+            let (labels, range) = env_complete(&src, "APP_E", 0);
+            assert_eq!(labels, ["APP_ENV", "APP_PORT"], "{line:?}");
+            let r = range.unwrap();
+            assert_eq!(r.end.character - r.start.character, 5, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn env_completes_unterminated_with_non_ascii_before_string() {
+        let src = "import os\ns = '😀é'; x = os.environ[\"APP_E";
+        let (state, _) = env_state(src);
+        let (labels, range) = env_complete(src, "APP_E", 0);
+        assert_eq!(labels, ["APP_ENV", "APP_PORT"]);
+        let r = range.unwrap();
+        let line = src.lines().last().unwrap();
+        let units = |s: &str| match state.get_encoding() {
+            crate::offset::Encoding::Utf8 => s.len() as u32,
+            crate::offset::Encoding::Utf16 => s.encode_utf16().count() as u32,
+        };
+        assert_eq!(r.end.character, units(line));
+        assert_eq!(r.start.character, units(line) - 5);
+    }
+
+    #[test]
+    fn no_env_completion_in_comment_or_unrelated_string() {
+        for line in [
+            "x = 1  # os.environ[\"APP_E",
+            "x = os.environ[\"APP_E\"]  # \"APP_E",
+            "x = print(\"APP_E",
+            "x = 'APP_E",
+            "x = notenviron[\"APP_E",
+        ] {
+            let src = format!("import os\n{line}");
+            let (labels, _) = env_complete(&src, "APP_E", 0);
+            assert!(labels.is_empty(), "{line:?}: {labels:?}");
         }
     }
 }

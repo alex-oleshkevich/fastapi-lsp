@@ -41,8 +41,24 @@ enum Command {
     Routes(RoutesArgs),
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Diagnostics and scans run on the blocking pool; an unbounded pool (default 512 threads)
+    // multiplies malloc arenas and peak RSS under typing load.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to start async runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),

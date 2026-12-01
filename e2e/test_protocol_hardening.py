@@ -563,3 +563,69 @@ async def test_native_watcher_reports_files_in_new_directories(client, tmp_path)
     await eventually(
         lambda: workspace_symbols(client), lambda s: any(x.name.startswith("GET /c") for x in s)
     )
+
+
+# ── (19) a closed file named in another spelling keeps its findings (R3S-1) ───
+
+async def test_watched_event_in_client_spelling_keeps_diagnostics(client, tmp_path):
+    root = tmp_path / "w (copy)@x"
+    main = root / "app" / "main.py"
+    write_project(root, {"app/main.py": ROUTE_MISSING_ARG, "pyproject.toml": ""})
+    await init_session(client, root)
+    canonical, client_spelling = _server_uri(main), main.as_uri()
+    assert canonical != client_spelling
+    await eventually(
+        lambda: client.diagnostics.get(canonical),
+        lambda d: d is not None and _has(d, "route/param-missing-arg"),
+    )
+    # The client's file watcher reports the unchanged closed file (git checkout, touch).
+    client.workspace_did_change_watched_files(types.DidChangeWatchedFilesParams(
+        changes=[types.FileEvent(uri=client_spelling, type=types.FileChangeType.Changed)]
+    ))
+    await eventually(
+        lambda: client.diagnostics.get(client_spelling),
+        lambda d: d is not None and _has(d, "route/param-missing-arg"),
+    )
+    await eventually(lambda: client.diagnostics.get(canonical), lambda d: d is not None and not d)
+    await settle(client)
+    last = _last_published(client)
+    assert _has(last[client_spelling], "route/param-missing-arg")
+    assert not last[canonical]
+
+
+# ── (20) `.env-<name>` files feed env completion and diagnostics ──────────────
+
+async def test_dash_suffixed_env_files_are_indexed(client, tmp_path):
+    src = (
+        'import os\nfrom fastapi import FastAPI\napp = FastAPI()\n'
+        'v = os.environ["BAR"]\nw = os.environ["F"]\n'
+    )
+    write_project(tmp_path, {
+        "main.py": src,
+        ".env-fastapi": "FOO=1\n",
+        ".env-sample-fastapi": "FOO=\n",
+        "pyproject.toml": "",
+    })
+    await init_session(client, tmp_path)
+    uri = open_text(client, tmp_path / "main.py")
+    diags = await eventually(
+        lambda: client.diagnostics.get(uri),
+        lambda d: d is not None and _has(d, "env/undefined-key"),
+    )
+    assert [d.message for d in diags if d.code == "env/undefined-key" and "FOO" in d.message] == []
+    res = await client.text_document_completion_async(types.CompletionParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(4, 17),
+    ))
+    items = res.items if isinstance(res, types.CompletionList) else (res or [])
+    assert "FOO" in [i.label for i in items], [i.label for i in items]
+
+    # Editing the open env buffer defines BAR: that finding clears.
+    env = tmp_path / ".env-fastapi"
+    env_uri = open_text(client, env, "FOO=1\n")
+    change_text(client, env_uri, 2, ("FOO=1\nBAR=2\n",))
+    await eventually(
+        lambda: client.diagnostics.get(uri),
+        lambda d: d is not None
+        and not [x for x in d if x.code == "env/undefined-key" and "BAR" in x.message],
+    )

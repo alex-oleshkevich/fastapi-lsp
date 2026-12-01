@@ -59,7 +59,7 @@ pub fn start(
 
             for path in &event.paths {
                 if matches!(event.kind, EventKind::Create(_))
-                    && path.is_dir()
+                    && is_real_dir(path)
                     && !is_ignored_dir(path, &ignore)
                 {
                     // Files written into the new directory before its watch existed produce
@@ -98,6 +98,12 @@ fn is_ignored_dir(dir: &Path, ignore: &[String]) -> bool {
     dir.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| ignore.iter().any(|i| i == n))
+}
+
+/// A directory itself, not a symlink to one: like the scan (`follow_links(false)`), the
+/// watcher never follows a link, which could lead back into the workspace or to `/` (R3S-3).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// Watch `dir` and every non-ignored subdirectory (non-recursive watches, so ignored
@@ -139,12 +145,9 @@ fn watch_tree(
 fn is_relevant(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str());
     let name = path.file_name().and_then(|n| n.to_str());
-    matches!(ext, Some("py" | "html" | "jinja" | "jinja2" | "j2" | "env"))
+    matches!(ext, Some("py" | "html" | "jinja" | "jinja2" | "j2"))
         || name.is_some_and(|n| {
-            n == ".env"
-                || n.starts_with(".env.")
-                || n == "pyproject.toml"
-                || n == "fastapi-lsp.toml"
+            crate::server::is_env_filename(n) || n == "pyproject.toml" || n == "fastapi-lsp.toml"
         })
 }
 
@@ -162,13 +165,21 @@ mod tests {
             "/p/t/a.j2",
             "/p/.env",
             "/p/.env.local",
+            "/p/.env-fastapi",
+            "/p/.env-sample-fastapi",
             "/p/prod.env",
             "/p/pyproject.toml",
             "/p/fastapi-lsp.toml",
         ] {
             assert!(is_relevant(Path::new(p)), "{p}");
         }
-        for p in ["/p/a.txt", "/p/other.toml", "/p/environment", "/p/a.pyc"] {
+        for p in [
+            "/p/a.txt",
+            "/p/other.toml",
+            "/p/environment",
+            "/p/a.pyc",
+            "/p/.envrc",
+        ] {
             assert!(!is_relevant(Path::new(p)), "{p}");
         }
     }
@@ -196,5 +207,36 @@ mod tests {
         let ignore = vec!["venv".to_owned()];
         watch_tree(&mut watcher, &dir.path().join("pkg"), &ignore, &mut found).unwrap();
         assert_eq!(found, vec![sub.join("c.py")]);
+    }
+
+    /// R3S-3: a directory symlink is neither followed when it appears nor walked into.
+    #[cfg(unix)]
+    #[test]
+    fn directory_symlinks_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("pkg")).unwrap();
+        std::fs::write(outside.join("pkg/m.py"), "x = 1\n").unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.py"), "x = 1\n").unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(link.is_dir(), "fixture: the link resolves to a directory");
+        assert!(
+            !is_real_dir(&link),
+            "a new directory symlink must not be walked"
+        );
+        assert!(is_real_dir(&ws));
+        let mut watcher =
+            notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap();
+        let mut found = Vec::new();
+        watch_tree(&mut watcher, &ws, &[], &mut found).unwrap();
+        assert_eq!(
+            found,
+            vec![ws.join("main.py")],
+            "nothing reported through the link"
+        );
     }
 }

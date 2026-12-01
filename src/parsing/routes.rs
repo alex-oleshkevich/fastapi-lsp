@@ -6,8 +6,8 @@ use tree_sitter::{Node, Tree};
 use super::unquote;
 use crate::offset::{Encoding, offset_to_position};
 use crate::state::{
-    AppDecl, ClassStrAttrs, FileFacts, IncludeCall, Method, ParamInsert, ParamMarker, PrefixPart,
-    PrefixValue, RouteFact, RouterDecl, ViewResponseFact, range_from_node,
+    AppDecl, ClassStrAttrs, FileFacts, IncludeCall, Method, ParamInsert, ParamMarker, PendingDecl,
+    PrefixPart, PrefixValue, RouteFact, RouterDecl, ViewResponseFact, range_from_node,
 };
 
 const ROUTE_METHODS: &[&str] = &[
@@ -24,8 +24,31 @@ const ROUTE_METHODS: &[&str] = &[
     "api_route",
 ];
 
-const APP_CTORS: &[&str] = &["FastAPI", "Starlette"];
-const ROUTER_CTORS: &[&str] = &["APIRouter"];
+pub(crate) const APP_CTORS: &[&str] = &["FastAPI", "Starlette"];
+pub(crate) const ROUTER_CTORS: &[&str] = &["APIRouter"];
+/// Top-level modules whose app/router classes are known without looking at the workspace.
+const LIBRARY_MODULES: &[&str] = &["fastapi", "starlette", "fastapi_utils"];
+
+/// What an assignment's callee builds, as far as this file can tell.
+enum DeclKind {
+    Known {
+        is_app: bool,
+        direct: bool,
+    },
+    /// An imported class or factory; resolved by the linker (`FileFacts::pending_decls`).
+    Imported,
+}
+
+/// `Some(is_app)` when a function's source builds an app or a router (a factory).
+fn def_ctor_kind(text: &str) -> Option<bool> {
+    if text.contains("FastAPI(") || text.contains("Starlette(") {
+        Some(true)
+    } else if text.contains("APIRouter(") {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 /// Parameter default markers that move a handler parameter out of the path.
 const MARKER_KINDS: &[&str] = &["Query", "Body", "Header", "Cookie", "Form", "File"];
@@ -84,6 +107,7 @@ pub fn extract(src: &[u8], tree: &Tree, uri: &Uri, enc: Encoding) -> FileFacts {
         })
         .collect();
     extractor.facts.class_str_attrs = extractor.class_str_attrs();
+    extractor.facts.ctor_defs = extractor.ctor_defs(root);
     extractor.facts.dunder_all = dunder_all(src, root);
     extractor.facts
 }
@@ -103,6 +127,14 @@ enum Binding<'t> {
     Other,
 }
 
+/// What an import statement binds a local name to.
+struct ImportRef {
+    /// Module path (`from <module> import x`, `import <module> [as x]`).
+    module: String,
+    /// Symbol imported by `from <module> import <original> [as x]`; `None` for `import`.
+    original: Option<String>,
+}
+
 #[derive(Default)]
 struct Tables<'t> {
     /// Bindings per scope node id (module, function or class definition).
@@ -111,8 +143,8 @@ struct Tables<'t> {
     classes: HashMap<String, Option<usize>>,
     /// Function/class name → definition; `None` when the name is defined more than once.
     defs: HashMap<String, Option<Node<'t>>>,
-    /// Local name → module path of every import.
-    imports: HashMap<String, String>,
+    /// Per scope node id: local name → what an import there binds it to.
+    imports: HashMap<usize, HashMap<String, ImportRef>>,
     /// Class name → names of its base classes (last dotted segment); `None` when the class
     /// is defined more than once.
     class_bases: HashMap<String, Option<Vec<String>>>,
@@ -247,7 +279,7 @@ impl<'t> Tables<'t> {
             .map(|n| node_text(src, n));
         let mut cursor = node.walk();
         for name in node.children_by_field_name("name", &mut cursor) {
-            let (local, path) = match name.kind() {
+            let (local, path, original) = match name.kind() {
                 "aliased_import" => {
                     let (Some(real), Some(alias)) = (
                         name.child_by_field_name("name"),
@@ -258,17 +290,24 @@ impl<'t> Tables<'t> {
                     (
                         node_text(src, alias),
                         from_module.unwrap_or_else(|| node_text(src, real)),
+                        from_module.map(|_| node_text(src, real)),
                     )
                 }
                 _ => {
                     let text = node_text(src, name);
                     match from_module {
-                        Some(module) => (text, module),
-                        None => (text.split('.').next().unwrap_or(text), text),
+                        Some(module) => (text, module, Some(text)),
+                        None => (text.split('.').next().unwrap_or(text), text, None),
                     }
                 }
             };
-            self.imports.insert(local.to_owned(), path.to_owned());
+            self.imports.entry(scope).or_default().insert(
+                local.to_owned(),
+                ImportRef {
+                    module: path.to_owned(),
+                    original: original.map(str::to_owned),
+                },
+            );
             self.bind(scope, local, Binding::Other);
         }
     }
@@ -341,23 +380,27 @@ impl Handler {
 impl<'a, 't> Extractor<'a, 't> {
     // ── Scope-aware lookups ──────────────────────────────────────────────────
 
-    /// Enclosing function name, qualified with the classes around it (`Class.method`);
-    /// `None` at module (or class-in-module) level.
+    /// Enclosing function name, qualified with the classes around it (`Class.method`); the
+    /// class chain for a class body at module level; `None` at module level.
     fn scope_name(&self) -> Option<String> {
-        let at = self
+        let frames: Vec<(bool, Option<&str>)> = self
             .frames
             .iter()
-            .rposition(|f| !f.class && f.name.is_some())?;
-        // The contiguous class chain directly enclosing the function.
-        let mut start = at;
-        while start > 0 && self.frames[start - 1].class {
-            start -= 1;
-        }
-        let parts: Vec<&str> = self.frames[start..=at]
-            .iter()
-            .filter_map(|f| f.name.as_deref())
+            .map(|f| (f.class, f.name.as_deref()))
             .collect();
-        Some(parts.join("."))
+        crate::state::scope_of(&frames)
+    }
+
+    /// What the innermost import of `name` visible here binds it to. Class bodies are only
+    /// visible from their own level.
+    fn import_of(&self, name: &str) -> Option<&ImportRef> {
+        let last = self.frames.len().checked_sub(1)?;
+        self.frames
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, f)| !f.class || *i == last)
+            .find_map(|(_, f)| self.t.imports.get(&f.id).and_then(|m| m.get(name)))
     }
 
     /// Innermost binding of `name`. Class bodies are only visible from their own level.
@@ -458,7 +501,7 @@ impl<'a, 't> Extractor<'a, 't> {
                 let name = node_text(self.src, node);
                 match self.lookup(name) {
                     Some(Binding::Const(s)) => out.push(PrefixPart::Lit(s.clone())),
-                    Some(Binding::Other) | None if self.t.imports.contains_key(name) => {
+                    Some(Binding::Other) | None if self.import_of(name).is_some() => {
                         out.push(PrefixPart::Name(name.to_owned()));
                     }
                     _ => return None,
@@ -477,7 +520,7 @@ impl<'a, 't> Extractor<'a, 't> {
                     .split('.')
                     .all(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'));
                 if dotted
-                    && self.t.imports.contains_key(root)
+                    && self.import_of(root).is_some()
                     && matches!(self.lookup(root), Some(Binding::Other) | None)
                 {
                     out.push(PrefixPart::Name(text.to_owned()));
@@ -574,8 +617,8 @@ impl<'a, 't> Extractor<'a, 't> {
         let text = node_text(self.src, obj);
         let root = text.split(['.', '(']).next().unwrap_or("");
         MOCK_ROOTS.contains(&root)
-            || self.t.imports.get(root).is_some_and(|module| {
-                MOCK_MODULES.contains(&module.split('.').next().unwrap_or(""))
+            || self.import_of(root).is_some_and(|imp| {
+                MOCK_MODULES.contains(&imp.module.split('.').next().unwrap_or(""))
             })
     }
 
@@ -611,6 +654,11 @@ impl<'a, 't> Extractor<'a, 't> {
                     class: true,
                     name,
                 });
+                if !self.frames.iter().any(|f| !f.class && f.name.is_some())
+                    && let Some(scope) = self.scope_name()
+                {
+                    self.facts.class_scopes.insert(scope);
+                }
                 self.recurse(node);
                 self.frames.pop();
             }
@@ -716,6 +764,27 @@ impl<'a, 't> Extractor<'a, 't> {
             PrefixValue::Unresolved => path_node(self.src, args).and_then(|n| self.prefix_parts(n)),
             PrefixValue::Literal(_) => None,
         }
+    }
+
+    /// Module-level factory functions (defined once) that build an app (`true`) or a router.
+    fn ctor_defs(&self, root: Node<'_>) -> HashMap<String, bool> {
+        let mut out = HashMap::new();
+        for (name, def) in &self.t.defs {
+            let Some(def) = def else { continue };
+            if def.kind() != "function_definition" {
+                continue;
+            }
+            let top = match def.parent() {
+                Some(p) if p.kind() == "decorated_definition" => p.parent(),
+                p => p,
+            };
+            if top.is_some_and(|t| t.id() == root.id())
+                && let Some(is_app) = def_ctor_kind(node_text(self.src, *def))
+            {
+                out.insert(name.clone(), is_app);
+            }
+        }
+        out
     }
 
     /// Class-level string defaults and bases of every class defined once in this file.
@@ -848,8 +917,17 @@ impl<'a, 't> Extractor<'a, 't> {
         let Some(callee) = callee_name(self.src, rhs) else {
             return;
         };
-        let Some((is_app, direct)) = self.decl_kind(callee, lhs.kind() == "identifier") else {
+        let callee_text = rhs
+            .child_by_field_name("function")
+            .map_or(callee, |f| node_text(self.src, f));
+        let Some(kind) = self.decl_kind(callee_text, callee, lhs.kind() == "identifier") else {
             return;
+        };
+        let (is_app, direct, pending) = match kind {
+            DeclKind::Known { is_app, direct } => (is_app, direct, false),
+            // A class or factory from another module: the linker decides which, and what
+            // the arguments mean.
+            DeclKind::Imported => (false, true, true),
         };
 
         let range = self.range(lhs);
@@ -858,79 +936,128 @@ impl<'a, 't> Extractor<'a, 't> {
         let args = rhs.child_by_field_name("arguments").filter(|_| direct);
         let dependencies = args.map_or_else(Vec::new, |a| extract_dependencies_kwarg(self.src, a));
         let tags = args.map_or_else(Vec::new, |a| extract_string_list_kwarg(self.src, a, "tags"));
-        if let Some(args) = args {
+        if !pending && let Some(args) = args {
             self.extract_table_routes(args, &var_name);
         }
         let scope = self.scope_name();
-        if is_app {
-            self.facts.apps.push(AppDecl {
-                name: var_name,
-                dependencies,
-                tags,
+        let app = AppDecl {
+            name: var_name.clone(),
+            dependencies: dependencies.clone(),
+            tags: tags.clone(),
+            scope: scope.clone(),
+            range,
+        };
+        if is_app && !pending {
+            self.facts.apps.push(app);
+            return;
+        }
+        // The prefix of a router built by a factory is the factory's business: unknown.
+        let (prefix, prefix_range) = match args {
+            Some(a) => self.prefix_kwarg(a, "prefix"),
+            None => (PrefixValue::Unresolved, None),
+        };
+        let prefix_parts = match (&prefix, args) {
+            (PrefixValue::Unresolved, Some(a)) => {
+                find_kwarg_node(self.src, a, "prefix").and_then(|n| self.prefix_parts(n))
+            }
+            _ => None,
+        };
+        let router = RouterDecl {
+            name: var_name,
+            prefix,
+            prefix_range,
+            tags,
+            prefix_parts,
+            dependencies,
+            scope: scope.clone(),
+            range,
+        };
+        if pending {
+            let has_prefix_kw =
+                args.is_some_and(|a| find_kwarg_node(self.src, a, "prefix").is_some());
+            self.facts.pending_decls.push(PendingDecl {
+                callee: callee_text.to_owned(),
                 scope,
-                range,
+                router,
+                app,
+                has_prefix_kw,
             });
         } else {
-            let (prefix, prefix_range) = match args {
-                Some(a) => self.prefix_kwarg(a, "prefix"),
-                None => (PrefixValue::Literal(String::new()), None),
-            };
-            let prefix_parts = match (&prefix, args) {
-                (PrefixValue::Unresolved, Some(a)) => {
-                    find_kwarg_node(self.src, a, "prefix").and_then(|n| self.prefix_parts(n))
-                }
-                _ => None,
-            };
-            self.facts.routers.push(RouterDecl {
-                name: var_name,
-                prefix,
-                prefix_range,
-                tags,
-                prefix_parts,
-                dependencies,
-                scope,
-                range,
-            });
+            self.facts.routers.push(router);
         }
     }
 
-    /// What `callee(...)` constructs: `(is_app, direct)`. `direct` is true for a constructor
-    /// (`FastAPI`, `APIRouter` or a class deriving from them in this file); a local factory
-    /// function returning one, or an imported name that reads like an app/router factory,
-    /// is not direct, so its arguments say nothing about the object (`app = create_app()`).
-    fn decl_kind(&self, callee: &str, plain_target: bool) -> Option<(bool, bool)> {
+    /// What `callee(...)` (written `callee_text`, last segment `callee`) constructs. A
+    /// constructor (`FastAPI`, `APIRouter` or a class deriving from them in this file) is
+    /// `direct`; a local factory function returning one is not, so its arguments say nothing
+    /// about the object (`app = create_app()`). An app/router class imported from
+    /// `fastapi`/`starlette` is a constructor too. Any other imported callee that reads like
+    /// an app/router class or factory is [`DeclKind::Imported`]: nothing can be said until
+    /// the linker has seen the module it comes from.
+    fn decl_kind(&self, callee_text: &str, callee: &str, plain_target: bool) -> Option<DeclKind> {
         if APP_CTORS.contains(&callee) {
-            return Some((true, true));
+            return Some(DeclKind::Known {
+                is_app: true,
+                direct: true,
+            });
         }
         if ROUTER_CTORS.contains(&callee) {
-            return Some((false, true));
+            return Some(DeclKind::Known {
+                is_app: false,
+                direct: true,
+            });
         }
         if let Some(bases) = self.t.class_bases.get(callee) {
-            return self.class_kind(bases.as_deref()?, 0).map(|a| (a, true));
+            return self
+                .class_kind(bases.as_deref()?, 0)
+                .map(|is_app| DeclKind::Known {
+                    is_app,
+                    direct: true,
+                });
         }
         if let Some(def) = self.t.defs.get(callee) {
-            let text = node_text(self.src, (*def)?);
-            return if text.contains("FastAPI(") || text.contains("Starlette(") {
-                Some((true, false))
-            } else if text.contains("APIRouter(") {
-                Some((false, false))
-            } else {
-                None
-            };
+            return def_ctor_kind(node_text(self.src, (*def)?)).map(|is_app| DeclKind::Known {
+                is_app,
+                direct: false,
+            });
         }
         if !plain_target {
             return None;
         }
-        // Imported (or otherwise unseen) callee: judge by name only.
-        let lower = callee.to_ascii_lowercase();
-        let has_token = |t: &str| lower.split('_').any(|p| p == t);
-        if has_token("router") || callee.ends_with("Router") {
-            Some((false, false))
-        } else if has_token("app") || has_token("application") || callee.ends_with("App") {
-            Some((true, false))
+        let head = callee_text.split('.').next().unwrap_or("");
+        let imp = self.import_of(head)?;
+        let dotted = callee_text.contains('.');
+        let original = if dotted {
+            callee
         } else {
-            None
+            imp.original.as_deref().unwrap_or(callee)
+        };
+        let top = imp.module.split('.').next().unwrap_or("");
+        if LIBRARY_MODULES.contains(&top) {
+            return match original {
+                "FastAPI" | "Starlette" => Some(DeclKind::Known {
+                    is_app: true,
+                    direct: true,
+                }),
+                "APIRouter" | "InferringRouter" => Some(DeclKind::Known {
+                    is_app: false,
+                    direct: true,
+                }),
+                "Router" if top == "starlette" => Some(DeclKind::Known {
+                    is_app: false,
+                    direct: true,
+                }),
+                _ => None,
+            };
         }
+        let lower = original.to_ascii_lowercase();
+        let has_token = |t: &str| lower.split('_').any(|p| p == t);
+        (has_token("router")
+            || original.ends_with("Router")
+            || has_token("app")
+            || has_token("application")
+            || original.ends_with("App"))
+        .then_some(DeclKind::Imported)
     }
 
     /// `Some(is_app)` when a class with these `bases` derives from an app/router constructor.
@@ -3006,7 +3133,14 @@ d = Deeper()
 x = unrelated()
 "#);
         let apps: Vec<_> = facts.apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(apps, vec!["a", "b"]);
+        assert_eq!(apps, vec!["b"]);
+        // An imported factory is judged by the linker, not by its name.
+        let pending: Vec<_> = facts
+            .pending_decls
+            .iter()
+            .map(|p| (p.app.name.as_str(), p.callee.as_str()))
+            .collect();
+        assert_eq!(pending, vec![("a", "create_app")]);
         let routers: Vec<_> = facts
             .routers
             .iter()
@@ -3295,6 +3429,70 @@ def create_app():
     }
 
     #[test]
+    fn local_factory_router_has_unknown_prefix() {
+        let facts = run(r#"
+from fastapi import APIRouter
+
+def make_router(prefix):
+    return APIRouter(prefix=prefix)
+
+users = make_router("/users")
+direct = APIRouter(prefix="/d")
+"#);
+        let prefixes: Vec<_> = facts
+            .routers
+            .iter()
+            .map(|r| (r.name.as_str(), lit(&r.prefix)))
+            .collect();
+        assert_eq!(prefixes, vec![("users", None), ("direct", Some("/d"))]);
+    }
+
+    #[test]
+    fn imported_router_names_need_evidence() {
+        let facts = run(r#"
+from litellm import Router
+from aiogram import Router as TgRouter
+from fastapi import APIRouter as AR
+from starlette.routing import Router as StarRouter
+from lib import make_router
+
+router = Router(model_list=[])
+tg_router = TgRouter()
+api = AR(prefix="/api")
+star = StarRouter()
+mine = make_router("/x")
+"#);
+        let names: Vec<_> = facts.routers.iter().map(|r| r.name.as_str()).collect();
+        // Only fastapi/starlette classes are declarations here; library-looking names are
+        // pending until the linker finds a workspace class or factory behind them.
+        assert_eq!(names, vec!["api", "star"]);
+        assert_eq!(lit(&facts.routers[0].prefix), Some("/api"));
+        let pending: Vec<_> = facts
+            .pending_decls
+            .iter()
+            .map(|p| p.callee.as_str())
+            .collect();
+        assert_eq!(pending, vec!["Router", "TgRouter", "make_router"]);
+    }
+
+    #[test]
+    fn class_body_declarations_get_the_class_scope() {
+        let facts = run(r#"
+from fastapi import APIRouter
+router = APIRouter()
+
+class UserView:
+    router = APIRouter(prefix="/users")
+
+    @router.get("/")
+    def index(self): ...
+"#);
+        let scopes: Vec<_> = facts.routers.iter().map(|r| r.scope.as_deref()).collect();
+        assert_eq!(scopes, vec![None, Some("UserView")]);
+        assert_eq!(facts.routes[0].scope.as_deref(), Some("UserView"));
+    }
+
+    #[test]
     fn module_level_route_has_no_scope() {
         let facts = run(r#"
 from fastapi import FastAPI
@@ -3319,7 +3517,7 @@ class View:
 "#);
         assert_eq!(facts.routes.len(), 1);
         assert_eq!(facts.routes[0].handler_name, "items");
-        assert_eq!(facts.routes[0].scope, None);
+        assert_eq!(facts.routes[0].scope.as_deref(), Some("View"));
     }
 
     // ── M8 / M9: names, methods, keyword paths ────────────────────────────────

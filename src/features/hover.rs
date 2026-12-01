@@ -56,10 +56,15 @@ fn route_fact_lines(state: &WorkspaceState, record: &RouteRecord) -> Vec<String>
     let Some(facts) = state.file_facts.get(&record.handler.uri) else {
         return vec![];
     };
+    // `record.name` may be the route's `name=`; match on the decorated block, preferring the
+    // exact decorator among stacked ones.
+    let same_block = |f: &&crate::state::RouteFact| f.block_range == record.block_range;
     let Some(fact) = facts
         .routes
         .iter()
-        .find(|f| f.block_range == record.block_range && f.handler_name == record.name)
+        .filter(same_block)
+        .find(|f| f.path_range == record.path_range)
+        .or_else(|| facts.routes.iter().find(same_block))
     else {
         return vec![];
     };
@@ -1229,6 +1234,26 @@ mod tests {
         let (state, uri) = status_state(None);
         let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
         assert!(md.contains("- status: 200 (default)"), "{md}");
+    }
+
+    #[test]
+    fn route_card_shows_status_for_route_with_explicit_name() {
+        let (_, mut r) = make_route("h", "file:///app.py", vec![]);
+        r.name = "custom_name".to_owned();
+        let (state, uri) = card_state(vec![r]);
+        let fact = crate::state::RouteFact {
+            handler_name: "h".to_owned(),
+            block_range: Range::new(Position::new(2, 0), Position::new(6, 12)),
+            status_code: Some(202),
+            summary: Some("Named".to_owned()),
+            ..Default::default()
+        };
+        let mut facts = crate::state::FileFacts::new(uri.clone());
+        facts.routes.push(fact);
+        state.file_facts.insert(uri.clone(), facts);
+        let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
+        assert!(md.contains("- status: 202"), "{md}");
+        assert!(md.contains("- summary: Named"), "{md}");
     }
 
     #[test]

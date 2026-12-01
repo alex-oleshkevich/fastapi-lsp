@@ -102,6 +102,10 @@ pub fn collect_fixes(state: &WorkspaceState) -> Vec<FileFix> {
             let Some(bound) = crate::linking::bound_params(&linked, record) else {
                 continue;
             };
+            // Stacked routes with different path params: no single signature fits them all.
+            if crate::features::code_actions::handler_has_divergent_params(&linked, record) {
+                continue;
+            }
 
             let unbound_path_params: Vec<&str> = record
                 .path_params

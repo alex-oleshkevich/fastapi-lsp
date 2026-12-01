@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -35,6 +35,9 @@ const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// limit would stop the server from reading `shutdown`, `$/cancelRequest` or edits (M2).
 const MAX_CONCURRENCY: usize = 64;
 
+/// How long handlers may still run once the client's input ended (R3S-2).
+const INPUT_CLOSED_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Files whose diagnostics are computed per blocking task in `publish_all`.
 const PUBLISH_BATCH: usize = 32;
 
@@ -51,6 +54,9 @@ pub(crate) fn is_ignored_scan_directory(path: &Path, ignore: &[String]) -> bool 
 struct Session {
     /// Workspace folders (multi-root); empty when the client sent no root at all.
     roots: std::sync::RwLock<Vec<PathBuf>>,
+    /// `roots` with symlinks resolved, to recognise a file reached through another path to
+    /// the same directory (R3S-7). Roots that do not exist are left out.
+    canonical_roots: std::sync::RwLock<Vec<PathBuf>>,
     /// initializationOptions deep-merged with every didChangeConfiguration payload (REQ-CFG-06).
     overlay: std::sync::Mutex<serde_json::Value>,
     /// Hash of the last diagnostics set published per URI; a missing entry means "empty".
@@ -63,13 +69,17 @@ struct Session {
     ready: tokio::sync::watch::Sender<bool>,
     /// Scans not finished yet. Starts at 1 for the initial scan, so requests that arrive
     /// before `initialized` wait as well; readiness flips only when the count drops to 0 (M4).
-    pending_scans: AtomicUsize,
+    /// `ready` is only changed while this lock is held, so both always agree (R3S-5).
+    pending_scans: std::sync::Mutex<usize>,
     /// Requests stop waiting for readiness at this instant (M2).
     ready_deadline: std::time::Instant,
     /// Set by `shutdown` and `exit`: background work stops at its next check (M3).
     cancel: tokio::sync::watch::Sender<bool>,
-    /// Asks the debouncer, the only publisher, for a full publish after a scan finished.
+    /// Wakes the debouncer, the only publisher: after a scan finished (`scan_publish_pending`)
+    /// or for files queued in `republish`.
     publish_request: tokio::sync::Notify,
+    /// The last scan finished and its full publish has not run yet.
+    scan_publish_pending: AtomicBool,
     /// Generation that the last full publish computed; equal generation → nothing to redo.
     published_gen: AtomicU64,
     /// Generation the current linked snapshot was built from (at least).
@@ -79,6 +89,10 @@ struct Session {
     client_uris: DashMap<String, String>,
     /// Spellings the client stopped using while they still showed diagnostics.
     retired_spellings: std::sync::Mutex<Vec<String>>,
+    /// Wakes the output writer so queued clears go out without waiting for another frame.
+    retired_notify: tokio::sync::Notify,
+    /// Files whose current diagnostics must be sent again (under a new client spelling).
+    republish: std::sync::Mutex<Vec<Uri>>,
     /// Open documents outside the workspace (libraries, ignored directories): their text is
     /// tracked for edits but never indexed, linked or diagnosed (M8).
     library_docs: DashMap<Uri, String>,
@@ -89,43 +103,82 @@ struct Session {
 
 impl Session {
     fn new(roots: Vec<PathBuf>, overlay: serde_json::Value) -> Self {
-        Self {
-            roots: std::sync::RwLock::new(roots),
+        let session = Self {
+            roots: std::sync::RwLock::new(Vec::new()),
+            canonical_roots: std::sync::RwLock::new(Vec::new()),
             overlay: std::sync::Mutex::new(overlay),
             published: DashMap::new(),
             inlay_refresh_supported: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
             linked_digest: AtomicU64::new(0),
             ready: tokio::sync::watch::channel(false).0,
-            pending_scans: AtomicUsize::new(1),
+            pending_scans: std::sync::Mutex::new(1),
             ready_deadline: std::time::Instant::now() + READY_TIMEOUT,
             cancel: tokio::sync::watch::channel(false).0,
             publish_request: tokio::sync::Notify::new(),
+            scan_publish_pending: AtomicBool::new(false),
             published_gen: AtomicU64::new(u64::MAX),
             linked_gen: AtomicU64::new(u64::MAX),
             client_uris: DashMap::new(),
             retired_spellings: std::sync::Mutex::new(Vec::new()),
+            retired_notify: tokio::sync::Notify::new(),
+            republish: std::sync::Mutex::new(Vec::new()),
             library_docs: DashMap::new(),
             config_gate: tokio::sync::Mutex::new(()),
+        };
+        session.set_roots(roots);
+        session
+    }
+
+    /// Replace the workspace roots (and their symlink-resolved forms).
+    fn set_roots(&self, roots: Vec<PathBuf>) {
+        let canonical: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .collect();
+        *self.roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
+        *self
+            .canonical_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = canonical;
+    }
+
+    /// True when `path` lies outside every root or below a `scan_ignore` directory (P7). A
+    /// path that misses the roots as given is checked again with symlinks resolved, so a
+    /// realpath buffer under a symlinked root (or the reverse) stays in scope (R3S-7).
+    fn is_out_of_scope(&self, path: &Path, scan_ignore: &[String]) -> bool {
+        let roots = self.roots.read().unwrap_or_else(|e| e.into_inner());
+        if !is_excluded(path, &roots, scan_ignore) {
+            return false;
         }
+        if roots.iter().any(|r| path.starts_with(r)) {
+            return true; // inside a root, below an ignored directory
+        }
+        drop(roots);
+        let Some(real) = resolve_path(path) else {
+            return true;
+        };
+        let canonical = self
+            .canonical_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        is_excluded(&real, &canonical, scan_ignore)
     }
 
     /// A scan starts: the index is incomplete until every pending scan finished.
     fn begin_scan(&self) {
-        self.pending_scans.fetch_add(1, Ordering::SeqCst);
+        let mut pending = self.pending_scans.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
         self.ready.send_replace(false);
     }
 
     /// A scan finished; the last one marks the session ready and asks for a full publish.
     fn end_scan(&self) {
-        let previous = self
-            .pending_scans
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        if previous <= 1 {
+        let mut pending = self.pending_scans.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        if *pending == 0 {
             self.ready.send_replace(true);
+            self.scan_publish_pending.store(true, Ordering::SeqCst);
             self.publish_request.notify_one();
         }
     }
@@ -191,15 +244,14 @@ impl Session {
     /// is keyed by, remembering the client's own spelling; `exit` cancels background work.
     /// `None` when the body needs no change.
     fn canonicalize_incoming(&self, body: &[u8]) -> Option<Vec<u8>> {
-        let mut exit = false;
-        let out = crate::uri::rewrite_json_strings(
+        if is_exit_notification(body) {
+            self.cancel();
+            return None;
+        }
+        crate::uri::rewrite_json_strings(
             body,
-            |slot| matches!(slot, JsonSlot::ValueOf(k) if is_uri_key(k) || *k == "method"),
-            |slot, s| {
-                if let JsonSlot::ValueOf("method") = slot {
-                    exit |= s == "exit";
-                    return None;
-                }
+            |slot| matches!(slot, JsonSlot::ValueOf(k) if is_uri_key(k)),
+            |_, s| {
                 let canonical = crate::uri::canonical_file_uri(s)?;
                 if canonical == s {
                     if !self.client_uris.is_empty()
@@ -216,28 +268,41 @@ impl Session {
                 }
                 Some(canonical)
             },
-        );
-        if exit {
-            self.cancel();
-        }
-        out
+        )
     }
 
     /// The client switched to another spelling of `canonical`. If diagnostics were shown
     /// under the old one, a client that does not normalize URIs keeps them as a second,
-    /// stale entry: queue an empty publish for the old spelling.
+    /// stale entry, and one that does (VS Code) applies the clear to the very file: clear the
+    /// old spelling right away, then publish the current set again under the new one (R3S-1).
     fn retire_spelling(&self, canonical: &str, old: String) {
-        let shown = canonical
-            .parse::<Uri>()
-            .ok()
-            .and_then(|uri| self.published.get(&uri).map(|hash| *hash))
-            .is_some_and(|hash| hash != diag_hash(&[]));
-        if shown {
-            self.retired_spellings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(old);
+        let Ok(uri) = canonical.parse::<Uri>() else {
+            return;
+        };
+        let shown = self
+            .published
+            .get(&uri)
+            .is_some_and(|hash| *hash != diag_hash(&[]));
+        if !shown {
+            return;
         }
+        self.retired_spellings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(old);
+        self.retired_notify.notify_one();
+        // Forget what the client holds for this file so the next publish of any kind
+        // resends it; the debouncer republishes it explicitly as well.
+        self.published.remove(&uri);
+        self.republish
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(uri);
+        self.publish_request.notify_one();
+    }
+
+    fn take_republish(&self) -> Vec<Uri> {
+        std::mem::take(&mut *self.republish.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Empty `publishDiagnostics` bodies for retired spellings, to send before the next frame.
@@ -328,7 +393,25 @@ async fn is_excluded_uri(state: &WorkspaceState, session: &Session, uri: &Uri) -
         return true;
     };
     let cfg = state.config.read().await;
-    is_excluded(&path, &session.roots(), &cfg.scan_ignore)
+    session.is_out_of_scope(&path, &cfg.scan_ignore)
+}
+
+/// `path` with symlinks resolved; for a file that does not exist (yet), its directory is
+/// resolved instead.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
+        let dir = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(dir.join(path.file_name()?))
+    })
+}
+
+/// Exactly the `exit` notification: only the top-level `method` counts, never a `method`
+/// key nested in params or settings (R3S-4). An exit message is a few dozen bytes.
+fn is_exit_notification(body: &[u8]) -> bool {
+    body.len() <= 256
+        && body.windows(6).any(|w| w == b"\"exit\"")
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|v| v.get("method").and_then(|m| m.as_str()) == Some("exit"))
 }
 
 /// A file opened from outside the workspace or below an ignored directory (site-packages,
@@ -339,12 +422,11 @@ async fn is_library(state: &WorkspaceState, session: &Session, uri: &Uri) -> boo
     let Some(path) = crate::uri::uri_to_path(uri) else {
         return false;
     };
-    let roots = session.roots();
-    if roots.is_empty() {
+    if session.roots().is_empty() {
         return false;
     }
     let cfg = state.config.read().await;
-    is_excluded(&path, &roots, &cfg.scan_ignore)
+    session.is_out_of_scope(&path, &cfg.scan_ignore)
 }
 
 /// Config values that change what pass-1 extraction produces (need a rescan when they change).
@@ -596,11 +678,7 @@ impl LanguageServer for FastApiLsp {
             .initialization_options
             .filter(|v| v.is_object())
             .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-        *self
-            .session
-            .roots
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = roots.clone();
+        self.session.set_roots(roots.clone());
         *self
             .session
             .overlay
@@ -931,17 +1009,14 @@ impl LanguageServer for FastApiLsp {
             .filter_map(|f| crate::uri::uri_to_path(&f.uri))
             .collect();
         {
-            let mut roots = self
-                .session
-                .roots
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut roots = self.session.roots();
             roots.retain(|r| !removed.contains(r));
             for path in &added {
                 if !roots.contains(path) {
                     roots.push(path.clone());
                 }
             }
+            self.session.set_roots(roots);
         }
         if !removed.is_empty() {
             // Running scans skip the removed folders from here on and reconcile again when
@@ -1098,10 +1173,9 @@ impl LanguageServer for FastApiLsp {
         // Library/ignored files opened in the editor stay out of workspace-wide results (P7).
         if let WorkspaceSymbolResponse::Nested(symbols) = &mut response {
             let scan_ignore = self.state.config.read().await.scan_ignore.clone();
-            let roots = self.session.roots();
             symbols.retain(|sym| match &sym.location {
                 OneOf::Left(loc) => crate::uri::uri_to_path(&loc.uri)
-                    .is_some_and(|p| !is_excluded(&p, &roots, &scan_ignore)),
+                    .is_some_and(|p| !self.session.is_out_of_scope(&p, &scan_ignore)),
                 OneOf::Right(_) => true,
             });
         }
@@ -1555,13 +1629,12 @@ fn indexed_uris(state: &WorkspaceState) -> HashSet<Uri> {
 /// that are now out of scope are evicted (open ones continue as library documents), and
 /// library documents that are now in scope are indexed as workspace documents.
 async fn reconcile_scope(state: &WorkspaceState, session: &Session) {
-    let roots = session.roots();
-    if roots.is_empty() {
+    if session.roots().is_empty() {
         return; // single-file mode: nothing is a library file
     }
     let scan_ignore = state.config.read().await.scan_ignore.clone();
     let out_of_scope = |uri: &Uri| {
-        crate::uri::uri_to_path(uri).is_some_and(|p| is_excluded(&p, &roots, &scan_ignore))
+        crate::uri::uri_to_path(uri).is_some_and(|p| session.is_out_of_scope(&p, &scan_ignore))
     };
 
     for uri in indexed_uris(state) {
@@ -1932,9 +2005,25 @@ async fn debounce_linker(state: Arc<WorkspaceState>, client: Client, session: Ar
             biased;
             _ = session.cancelled() => break,
             _ = session.publish_request.notified() => {
-                // The scan relinked before it finished.
-                publish_all(&client, &state, &session, true).await;
-                refresh_derived(&state, &client, &session);
+                if !session.is_ready() {
+                    continue; // the running scan asks again when it ends
+                }
+                if session.scan_publish_pending.swap(false, Ordering::SeqCst) {
+                    // The scan relinked before it finished.
+                    publish_all(&client, &state, &session, true).await;
+                    refresh_derived(&state, &client, &session);
+                }
+                let republish = session.take_republish();
+                if !republish.is_empty() {
+                    let (env_ignore, enabled) = {
+                        let cfg = state.config.read().await;
+                        (cfg.env_ignore.clone(), cfg.features.diagnostics)
+                    };
+                    for uri in republish {
+                        publish_uri(&client, &state, &session, &uri, env_ignore.clone(), enabled, true)
+                            .await;
+                    }
+                }
             }
             changed = rx.changed() => {
                 if changed.is_err() {
@@ -2152,10 +2241,17 @@ async fn scan_workspace(
     roots: Vec<PathBuf>,
     evict_unseen: bool,
 ) {
+    /// Counts the scan as finished however it ends: return, panic or cancellation (R3S-6).
+    struct EndScan<'a>(&'a Session);
+    impl Drop for EndScan<'_> {
+        fn drop(&mut self) {
+            self.0.end_scan();
+        }
+    }
+    let _end = EndScan(session);
     if !roots.is_empty() && !session.is_cancelled() {
         scan_roots(state, client, session, roots, evict_unseen).await;
     }
-    session.end_scan();
 }
 
 async fn scan_roots(
@@ -2243,8 +2339,13 @@ async fn scan_roots(
     }
 }
 
+/// Dotenv files: `.env`, `.env.<suffix>`, `.env-<suffix>` (e.g. `.env-fastapi`) and
+/// `<name>.env`. Shared by the server scan/watch/open paths, the native watcher and the CLI.
 pub fn is_env_filename(filename: &str) -> bool {
-    filename == ".env" || filename.starts_with(".env.") || filename.ends_with(".env")
+    filename == ".env"
+        || filename.starts_with(".env.")
+        || filename.starts_with(".env-")
+        || filename.ends_with(".env")
 }
 
 fn index_env_file(state: &WorkspaceState, uri: &Uri, src: &str) {
@@ -2329,7 +2430,7 @@ async fn serve<I, O>(
     let (server_in, mut feed) = tokio::io::duplex(1 << 16);
     let (server_out, drain) = tokio::io::duplex(1 << 16);
     let reader_session = session.clone();
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         let mut input = tokio::io::BufReader::new(input);
         // EOF or a broken pipe ends the loop; dropping `feed` then ends the server's input.
         while let Ok(Some(body)) = read_frame(&mut input).await {
@@ -2338,15 +2439,35 @@ async fn serve<I, O>(
                 break;
             }
         }
+        // The client is gone: stop background work as `exit` would (R3S-2).
+        reader_session.cancel();
+    });
+    // Frames the server wrote, read by their own task so the writer can also wake up for
+    // queued clears without losing a half-read frame.
+    let (frames_tx, mut frames) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let mut drain = tokio::io::BufReader::new(drain);
+        while let Ok(Some(body)) = read_frame(&mut drain).await {
+            if frames_tx.send(body).await.is_err() {
+                break;
+            }
+        }
     });
     let writer = tokio::spawn(async move {
-        let mut drain = tokio::io::BufReader::new(drain);
         let mut output = output;
-        while let Ok(Some(body)) = read_frame(&mut drain).await {
-            for clear in session.take_retired_clears() {
-                if write_frame(&mut output, &clear).await.is_err() {
-                    return;
+        loop {
+            let frame = tokio::select! {
+                frame = frames.recv() => frame,
+                _ = session.retired_notify.notified() => {
+                    if flush_retired(&session, &mut output).await.is_err() {
+                        return;
+                    }
+                    continue;
                 }
+            };
+            let Some(body) = frame else { break };
+            if flush_retired(&session, &mut output).await.is_err() {
+                return;
             }
             let body = session.restore_outgoing(&body).unwrap_or(body);
             if write_frame(&mut output, &body).await.is_err() {
@@ -2354,12 +2475,35 @@ async fn serve<I, O>(
             }
         }
     });
-    Server::new(server_in, server_out, socket)
+    let server = Server::new(server_in, server_out, socket)
         .concurrency_level(MAX_CONCURRENCY)
-        .serve(service)
-        .await;
+        .serve(service);
+    // `serve` waits for every in-flight handler, and one waiting for a client reply (a
+    // location picker, showDocument) never finishes once the client is gone: give the
+    // handlers a short grace period after input ends, then stop regardless (R3S-2).
+    tokio::select! {
+        _ = server => {}
+        _ = async {
+            let _ = reader.await;
+            tokio::time::sleep(INPUT_CLOSED_GRACE).await;
+        } => {
+            tracing::info!("client input closed; not waiting for unfinished handlers");
+            return;
+        }
+    }
     // `serve` dropped its end of the output pipe: flush what is left to the client.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer).await;
+}
+
+/// Write the queued empty publishes for retired spellings.
+async fn flush_retired<W: AsyncWrite + Unpin>(
+    session: &Session,
+    output: &mut W,
+) -> std::io::Result<()> {
+    for clear in session.take_retired_clears() {
+        write_frame(output, &clear).await?;
+    }
+    Ok(())
 }
 
 /// Read one `Content-Length`-framed message body; `None` at end of input.
@@ -2756,6 +2900,12 @@ mod tests {
         assert_eq!(clear["params"]["uri"], canonical.as_str());
         assert_eq!(clear["params"]["diagnostics"], serde_json::json!([]));
         assert!(s.take_retired_clears().is_empty());
+        // R3S-1: the current set is sent again under the new spelling.
+        assert!(
+            !s.published.contains_key(&canonical),
+            "the next publish must not be skipped as unchanged"
+        );
+        assert_eq!(s.take_republish(), vec![canonical.clone()]);
         s.canonicalize_incoming(open.to_string().as_bytes());
         assert!(
             s.take_retired_clears().is_empty(),
@@ -2799,12 +2949,128 @@ mod tests {
             Some(PathBuf::from("/tmp/a[1]^|b/m.py"))
         );
 
-        assert!(!s.is_cancelled());
+        // R3S-4: only the top-level method of the message counts.
+        for nested in [
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"hooks":{"method":"exit"}}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"method":"exit"}}}"#,
+            br#"{"jsonrpc":"2.0","id":2,"method":"workspace/executeCommand","params":{"command":"x","arguments":["exit"]}}"#,
+        ] {
+            s.canonicalize_incoming(nested);
+            assert!(!s.is_cancelled(), "{}", String::from_utf8_lossy(nested));
+        }
         assert!(
             s.canonicalize_incoming(br#"{"jsonrpc":"2.0","method":"exit"}"#)
                 .is_none()
         );
         assert!(s.is_cancelled());
+    }
+
+    #[test]
+    fn env_file_names_include_dash_suffixes() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".env-fastapi",
+            ".env-sample-fastapi",
+            ".env-test",
+            "prod.env",
+        ] {
+            assert!(is_env_filename(name), "{name}");
+        }
+        for name in [".envrc", "environment", "env.py", ".environment"] {
+            assert!(!is_env_filename(name), "{name}");
+        }
+    }
+
+    /// R3S-7: a file reached through a symlinked root (or the realpath of one) is in scope.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scope_check_resolves_symlinked_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("data/proj");
+        std::fs::create_dir_all(real.join(".venv")).unwrap();
+        std::fs::write(real.join("main.py"), "x = 1\n").unwrap();
+        let link = dir.path().join("proj");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ignore = vec![".venv".to_owned()];
+        for (root, other) in [(&link, &real), (&real, &link)] {
+            let session = Session::new(vec![root.clone()], serde_json::json!({}));
+            assert!(!session.is_out_of_scope(&root.join("main.py"), &ignore));
+            assert!(!session.is_out_of_scope(&other.join("main.py"), &ignore));
+            assert!(!session.is_out_of_scope(&other.join("new_file.py"), &ignore));
+            assert!(session.is_out_of_scope(&other.join(".venv/x.py"), &ignore));
+            assert!(session.is_out_of_scope(&dir.path().join("elsewhere.py"), &ignore));
+        }
+    }
+
+    /// R3S-2: once the client's input ends, `serve` returns within the grace period even
+    /// while a handler waits for a client reply (a location picker) that never comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_returns_after_input_ends_with_a_pending_client_request() {
+        let session = Arc::new(make_session("/tmp"));
+        let service_session = session.clone();
+        let (service, socket) = LspService::build(move |client| FastApiLsp {
+            client,
+            state: make_state(),
+            session: service_session,
+        })
+        .finish();
+        let (client_in, server_in) = tokio::io::duplex(1 << 16);
+        let (server_out, client_out) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve(
+            server_in,
+            server_out,
+            service,
+            socket,
+            session.clone(),
+        ));
+
+        let (mut to_server, mut from_server) = (client_in, tokio::io::BufReader::new(client_out));
+        let loc = |line: u32| {
+            serde_json::json!({"uri": "file:///tmp/a.py",
+            "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 1}}})
+        };
+        let messages = [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "capabilities": {"window": {"showDocument": {"support": true}}}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/executeCommand",
+                "params": {"command": COMMAND_SHOW_LOCATIONS, "arguments": [[loc(1), loc(2)]]}}),
+        ];
+        // Send `initialize`, wait for its answer, then the rest; return once the server asks
+        // the client to pick a location.
+        let mut next_frame = async || -> serde_json::Value {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_frame(&mut from_server),
+            )
+            .await
+            .expect("server output")
+            .unwrap()
+            .expect("frame");
+            serde_json::from_slice(&frame).unwrap()
+        };
+        write_frame(&mut to_server, messages[0].to_string().as_bytes())
+            .await
+            .unwrap();
+        while next_frame().await["id"] != 1 {}
+        for m in &messages[1..] {
+            write_frame(&mut to_server, m.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+        while next_frame().await["method"] != "window/showMessageRequest" {}
+        drop(to_server);
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            INPUT_CLOSED_GRACE + std::time::Duration::from_secs(2),
+            served,
+        )
+        .await
+        .expect("serve must return after the input ended")
+        .unwrap();
+        assert!(started.elapsed() >= INPUT_CLOSED_GRACE / 2);
+        assert!(session.is_cancelled(), "input EOF cancels background work");
     }
 
     #[tokio::test]
@@ -2855,7 +3121,7 @@ mod tests {
             Some(src)
         );
 
-        *session.roots.write().unwrap() = vec![root.join(".venv/lib")];
+        session.set_roots(vec![root.join(".venv/lib")]);
         assert!(!is_library(&state, &session, &uri).await);
         reconcile_scope(&state, &session).await;
         assert!(state.file_facts.contains_key(&uri));
@@ -2863,7 +3129,7 @@ mod tests {
         assert!(!session.library_docs.contains_key(&uri));
 
         // Without any root nothing is a library file (single-file mode).
-        session.roots.write().unwrap().clear();
+        session.set_roots(Vec::new());
         assert!(!is_library(&state, &session, &uri).await);
     }
 

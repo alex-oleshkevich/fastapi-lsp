@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "fastapi-lsp"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "clap",

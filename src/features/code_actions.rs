@@ -334,6 +334,9 @@ pub fn code_actions(
             let Some(bound) = crate::linking::bound_params(&linked, record) else {
                 continue;
             };
+            if handler_has_divergent_params(&linked, record) {
+                continue;
+            }
 
             // route/param-missing-arg: offer "Add parameter `X: str`"
             if let Some(src) = source_text.as_deref()
@@ -656,8 +659,7 @@ pub fn code_actions(
                 start: ap.annotation_range.start,
                 end: default_range.end,
             };
-            let needs_annotated_import = !facts
-                .imported_names
+            let needs_annotated_import = !runtime_imported_names(ctx.tree, ctx.source.as_bytes())
                 .iter()
                 .any(|n| n == "Annotated" || n == "*");
             let mut edits = vec![];
@@ -2701,6 +2703,141 @@ fn fresh_router_name(root: tree_sitter::Node<'_>, src: &[u8], prefix: &str) -> S
     name
 }
 
+/// True when `record`'s handler is bound to several routes whose path-parameter sets differ
+/// (stacked `@get("/a/{x}") @get("/b/{y}")`): one signature cannot satisfy them all, so adding
+/// parameters would turn every route into a 422.
+pub fn handler_has_divergent_params(
+    linked: &crate::state::Linked,
+    record: &crate::state::RouteRecord,
+) -> bool {
+    let names = |r: &crate::state::RouteRecord| {
+        r.path_params
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mine = names(record);
+    linked.route_index.values().flat_map(|v| v.iter()).any(|r| {
+        r.handler.uri == record.handler.uri
+            && r.handler.range == record.handler.range
+            && names(r) != mine
+    })
+}
+
+/// Names bound by imports that run at import time: module-level statements, including those
+/// inside `try`/`else`/`if` blocks, but not under `if TYPE_CHECKING:` nor inside a function or
+/// class. `*` stands for a wildcard import.
+fn runtime_imported_names(
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> std::collections::HashSet<String> {
+    fn text(n: tree_sitter::Node, src: &[u8]) -> String {
+        n.utf8_text(src).unwrap_or_default().to_owned()
+    }
+    fn is_type_checking(cond: tree_sitter::Node, src: &[u8]) -> bool {
+        let t = text(cond, src);
+        t == "TYPE_CHECKING" || t.ends_with(".TYPE_CHECKING")
+    }
+    fn walk(node: tree_sitter::Node, src: &[u8], out: &mut std::collections::HashSet<String>) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "import_from_statement" => {
+                    let mut c = child.walk();
+                    for name in child.children_by_field_name("name", &mut c) {
+                        match name.kind() {
+                            "aliased_import" => {
+                                if let Some(a) = name.child_by_field_name("alias") {
+                                    out.insert(text(a, src));
+                                }
+                            }
+                            _ => {
+                                out.insert(text(name, src));
+                            }
+                        }
+                    }
+                    let mut c = child.walk();
+                    if child
+                        .children(&mut c)
+                        .any(|n| n.kind() == "wildcard_import")
+                    {
+                        out.insert("*".to_owned());
+                    }
+                }
+                "import_statement" => {
+                    let mut c = child.walk();
+                    for name in child.children_by_field_name("name", &mut c) {
+                        let bound = match name.kind() {
+                            "aliased_import" => name.child_by_field_name("alias"),
+                            _ => name.child(0),
+                        };
+                        if let Some(b) = bound {
+                            out.insert(text(b, src));
+                        }
+                    }
+                }
+                "if_statement" => {
+                    let guarded = child
+                        .child_by_field_name("condition")
+                        .is_some_and(|c| is_type_checking(c, src));
+                    if let Some(body) = child.child_by_field_name("consequence")
+                        && !guarded
+                    {
+                        walk(body, src, out);
+                    }
+                    let mut c = child.walk();
+                    for alt in child.children_by_field_name("alternative", &mut c) {
+                        walk(alt, src, out);
+                    }
+                }
+                "try_statement" | "elif_clause" | "else_clause" | "except_clause"
+                | "finally_clause" | "block" | "with_statement" => walk(child, src, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    walk(tree.root_node(), src, &mut out);
+    out
+}
+
+/// Line at which module-level code that must run after the routers are built begins: the
+/// first top-level `if __name__ == ...:` block, or the trailing run of `*.run(...)` calls.
+/// The insertion goes on the line after the statement preceding it; `None` when the module
+/// has no such tail (or nothing precedes it).
+fn include_insert_line_before_tail(root: tree_sitter::Node, src: &[u8]) -> Option<u32> {
+    let mut cursor = root.walk();
+    let top: Vec<tree_sitter::Node> = root.named_children(&mut cursor).collect();
+    let is_run_call = |n: &tree_sitter::Node| {
+        n.kind() == "expression_statement"
+            && n.named_child(0).is_some_and(|e| {
+                e.kind() == "call"
+                    && e.child_by_field_name("function").is_some_and(|f| {
+                        f.utf8_text(src)
+                            .is_ok_and(|t| t.ends_with(".run") || t == "run")
+                    })
+            })
+    };
+    let is_main_guard = |n: &tree_sitter::Node| {
+        n.kind() == "if_statement"
+            && n.child_by_field_name("condition")
+                .and_then(|c| c.utf8_text(src).ok())
+                .is_some_and(|t| t.contains("__name__"))
+    };
+    let mut tail = top.iter().position(is_main_guard);
+    if tail.is_none() {
+        let mut i = top.len();
+        while i > 0 && is_run_call(&top[i - 1]) {
+            i -= 1;
+        }
+        if i < top.len() {
+            tail = Some(i);
+        }
+    }
+    let prev = top.get(tail?.checked_sub(1)?)?;
+    Some(prev.end_position().row as u32 + 1)
+}
+
 /// Build the "Extract router with prefix" code action, or None when the gate conditions are not met.
 ///
 /// Every route of the object in this file must share the prefix, so the route set is unchanged:
@@ -2835,8 +2972,7 @@ fn extract_router_action(
         .min_by_key(|r| (r.block_range.start.line, r.block_range.start.character))?;
 
     let router_name = fresh_router_name(tree.root_node(), source.as_bytes(), &prefix);
-    let needs_apirouter_import = !facts
-        .imported_names
+    let needs_apirouter_import = !runtime_imported_names(tree, source.as_bytes())
         .iter()
         .any(|n| n == "APIRouter" || n == "*");
 
@@ -2845,11 +2981,16 @@ fn extract_router_action(
         tower_lsp_server::ls_types::OneOf<TextEdit, tower_lsp_server::ls_types::AnnotatedTextEdit>,
     > = Vec::new();
 
-    // Append include_router at end (highest effective line)
+    // Include right after the module-level construction code, ahead of an
+    // `if __name__ == "__main__":` block or a trailing `uvicorn.run(app)`; else append.
+    let include_at = match include_insert_line_before_tail(tree.root_node(), source.as_bytes()) {
+        Some(line) => Position::new(line, 0),
+        None => Position::new(APPEND_LINE, 0),
+    };
     edits.push(tower_lsp_server::ls_types::OneOf::Left(TextEdit {
         range: Range {
-            start: Position::new(APPEND_LINE, 0),
-            end: Position::new(APPEND_LINE, 0),
+            start: include_at,
+            end: include_at,
         },
         new_text: format!("\n{cursor_obj}.include_router({router_name})\n"),
     }));
@@ -3523,20 +3664,35 @@ mod tests {
 
     #[test]
     fn convert_inline_to_annotated_no_import_when_already_imported() {
-        let src = "def get_book(db: Session = Depends(get_db)):\n    ...\n";
+        let src = "from typing import Annotated\n\n\ndef get_book(db: Session = Depends(get_db)):\n    ...\n";
         let (uri, state, cursor) = convert_state(src, false);
-        state
-            .file_facts
-            .get_mut(&uri)
-            .unwrap()
-            .imported_names
-            .push("Annotated".to_owned());
         let actions = run(&state, &uri, cursor);
         let action = action_titled(&actions, "Annotated style").expect("convert action");
         assert_eq!(
             apply_action(action, &uri, src),
-            "def get_book(db: Annotated[Session, Depends(get_db)]):\n    ...\n"
+            "from typing import Annotated\n\n\ndef get_book(db: Annotated[Session, Depends(get_db)]):\n    ...\n"
         );
+    }
+
+    #[test]
+    fn convert_inline_to_annotated_adds_import_when_only_type_checking_or_local() {
+        for head in [
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from typing import Annotated\n",
+            "def helper():\n    from typing import Annotated\n",
+        ] {
+            let src = format!("{head}\n\ndef get_book(db: Session = Depends(get_db)):\n    ...\n");
+            let (uri, state, cursor) = convert_state(&src, false);
+            state
+                .file_facts
+                .get_mut(&uri)
+                .unwrap()
+                .imported_names
+                .push("Annotated".to_owned());
+            let actions = run(&state, &uri, cursor);
+            let action = action_titled(&actions, "Annotated style").expect("convert action");
+            let out = apply_action(action, &uri, &src);
+            assert!(out.starts_with("from typing import Annotated\n"), "{out}");
+        }
     }
 
     #[test]
@@ -5469,6 +5625,55 @@ mod tests {
             out.contains("items_router = APIRouter(prefix=\"/items\")\n\n\n@items_router.get(\"/a\")\n@cache\ndef a()"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn extract_router_includes_before_main_guard_and_trailing_run() {
+        for tail in [
+            "if __name__ == \"__main__\":\n    uvicorn.run(app)\n",
+            "uvicorn.run(app)\n",
+        ] {
+            let src = format!(
+                "import uvicorn\n{APP_HEAD}@app.get(\"/items/a\")\ndef a():\n    return 1\n\n\n@app.get(\"/items/b\")\ndef b():\n    return 2\n\n\n{tail}"
+            );
+            let state = real_state(&[("main.py", &src)]).await;
+            let actions = actions_at(&state, "main.py", &src, "def a(", 0);
+            let action = action_titled(&actions, "Extract router").expect("extract");
+            let out = apply_action(action, &puri("main.py"), &src);
+            let inc = out
+                .find("app.include_router(items_router)")
+                .expect("include");
+            let run = out.find("uvicorn.run(app)").expect("run");
+            assert!(inc < run, "{out}");
+            assert!(out.trim_end().ends_with("uvicorn.run(app)"), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_router_adds_apirouter_import_when_only_imported_in_a_function() {
+        let src = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\ndef later():\n    from fastapi import APIRouter\n    return APIRouter()\n\n\n@app.get(\"/items/a\")\ndef a():\n    return 1\n\n\n@app.get(\"/items/b\")\ndef b():\n    return 2\n";
+        let state = real_state(&[("main.py", src)]).await;
+        let actions = actions_at(&state, "main.py", src, "def a(", 0);
+        let action = action_titled(&actions, "Extract router").expect("extract");
+        let out = apply_action(action, &puri("main.py"), src);
+        assert!(out.starts_with("from fastapi import APIRouter\n"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn add_parameter_not_offered_for_stacked_routes_with_different_params() {
+        let src = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/a/{x}\")\n@app.get(\"/b/{y}\")\ndef f():\n    return 1\n";
+        let state = real_state(&[("main.py", src)]).await;
+        for needle in ["{x}", "{y}"] {
+            let actions = actions_at(&state, "main.py", src, needle, 1);
+            assert!(
+                !titles(&actions)
+                    .iter()
+                    .any(|t| t.starts_with("Add parameter")),
+                "{:?}",
+                titles(&actions)
+            );
+        }
+        assert!(crate::fixes::collect_fixes(&state).is_empty());
     }
 
     #[tokio::test]

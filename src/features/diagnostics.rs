@@ -562,7 +562,10 @@ fn declaration_diags(
 ) -> Vec<Diagnostic> {
     let mut diags = vec![];
 
-    for router in &facts.routers {
+    for router in linked.routers_of(facts) {
+        if linked.has_dynamic_include {
+            break;
+        }
         if linked
             .included_routers
             .contains(&(uri.clone(), router.name.clone()))
@@ -586,7 +589,7 @@ fn declaration_diags(
     for inc in facts
         .includes
         .iter()
-        .filter(|i| !i.is_mount && i.scope.is_none())
+        .filter(|i| !i.is_mount && facts.runs_at_import(i.scope.as_deref()))
     {
         if !facts
             .routers
@@ -595,8 +598,16 @@ fn declaration_diags(
         {
             continue;
         }
+        // Routes in a class body run at import time too, unless the class declares a router
+        // of that name itself (then the route belongs to that one).
         let later_route = facts.routes.iter().find(|r| {
-            r.object_name == inc.target && r.scope.is_none() && r.block_range.start > inc.range.end
+            r.object_name == inc.target
+                && facts.runs_at_import(r.scope.as_deref())
+                && !facts
+                    .routers
+                    .iter()
+                    .any(|d| d.name == r.object_name && d.scope.is_some() && d.scope == r.scope)
+                && r.block_range.start > inc.range.end
         });
         if let Some(route) = later_route {
             diags.push(include_before_routes_diag(
@@ -610,7 +621,7 @@ fn declaration_diags(
         }
     }
 
-    for router in &facts.routers {
+    for router in linked.routers_of(facts) {
         prefix_diags(
             &router.prefix,
             router.prefix_range.unwrap_or(router.range),
@@ -628,8 +639,9 @@ fn declaration_diags(
     diags
 }
 
-/// A router named in its module's `__all__`, or re-exported by a package `__init__.py`
-/// (`from .routes import router`), is a library export: something outside the scan may
+/// A router named in its module's `__all__`, or re-exported by a package `__init__.py` that
+/// lists it in its own `__all__` (a plain `from .routes import router` is not an export),
+/// is a library export: something outside the scan may
 /// include it.
 fn exported_externally(state: &WorkspaceState, uri: &Uri, facts: &FileFacts, name: &str) -> bool {
     if facts.dunder_all.iter().any(|n| n == name) {
@@ -640,12 +652,14 @@ fn exported_externally(state: &WorkspaceState, uri: &Uri, facts: &FileFacts, nam
         init != uri
             && init.path().as_str().ends_with("/__init__.py")
             && entry.value().imported_from.iter().any(|(local, module)| {
-                let original = entry
-                    .value()
-                    .import_alias_originals
-                    .get(local)
-                    .map_or(local.as_str(), String::as_str);
-                original == name && crate::linking::module_names_file(module, init, uri)
+                entry.value().dunder_all.iter().any(|n| n == local) && {
+                    let original = entry
+                        .value()
+                        .import_alias_originals
+                        .get(local)
+                        .map_or(local.as_str(), String::as_str);
+                    original == name && crate::linking::module_names_file(module, init, uri)
+                }
             })
     })
 }
@@ -3741,6 +3755,15 @@ mod tests {
     }
 
     #[test]
+    fn router_not_included_suppressed_workspace_wide_by_dynamic_include() {
+        let (state, uri) = router_state("never_router", |l, _| {
+            l.has_dynamic_include = true;
+        });
+        let diags = compute(&state, &uri, &[]);
+        assert!(with_code(&diags, "route/router-not-included").is_empty());
+    }
+
+    #[test]
     fn router_not_included_not_suppressed_by_unrelated_unresolved_include() {
         let (state, uri) = router_state("never_router", |l, _| {
             l.has_unresolved_include = true;
@@ -3752,8 +3775,8 @@ mod tests {
 
     /// Parse `files` for real, link them, and return the diagnostics of `of`.
     async fn linked_diags(files: &[(&str, &str)], of: &str) -> Vec<Diagnostic> {
-        let state = std::sync::Arc::new(WorkspaceState::new(
-            crate::config::ResolvedConfig::default_for_root(std::path::PathBuf::from("/w")),
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/w"),
         ));
         for (path, src) in files {
             let u: Uri = format!("file:///w/{path}").parse().unwrap();
@@ -3850,10 +3873,24 @@ mod tests {
     async fn router_reexported_by_package_init_is_not_reported() {
         let files = [
             ("pkg/routes.py", ORPHAN),
-            ("pkg/__init__.py", "from .routes import forgotten\n"),
+            (
+                "pkg/__init__.py",
+                "from .routes import forgotten\n__all__ = [\"forgotten\"]\n",
+            ),
         ];
         let diags = linked_diags(&files, "pkg/routes.py").await;
         assert!(with_code(&diags, "route/router-not-included").is_empty());
+
+        // A plain re-export without `__all__` is not a deliberate export.
+        let diags = linked_diags(
+            &[
+                ("pkg/routes.py", ORPHAN),
+                ("pkg/__init__.py", "from .routes import forgotten\n"),
+            ],
+            "pkg/routes.py",
+        )
+        .await;
+        assert_eq!(with_code(&diags, "route/router-not-included").len(), 1);
 
         // An import in an ordinary module is not a re-export.
         let diags = linked_diags(
@@ -4471,6 +4508,82 @@ mod tests {
                 "{inc} {route} {scope:?} {target}: {diags:?}"
             );
         }
+    }
+
+    // ── Linker-confirmed declarations and class-body scopes (real extraction) ───
+
+    fn linked_state(files: &[(&str, &str)]) -> std::sync::Arc<WorkspaceState> {
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            std::path::PathBuf::from("/w"),
+        ));
+        for (path, src) in files {
+            let u: Uri = format!("file:///w/{path}").parse().unwrap();
+            let tree = crate::parsing::parse_file(src.as_bytes());
+            let facts = crate::server::extract_all_facts(
+                src.as_bytes(),
+                &tree,
+                &u,
+                false,
+                &[],
+                Encoding::Utf8,
+            );
+            state.file_facts.insert(u, facts);
+        }
+        let linked = crate::linking::link_for_test(&state);
+        state.linked.store(Arc::new(linked));
+        state
+    }
+
+    fn codes_in(state: &WorkspaceState, path: &str, code: &str) -> usize {
+        let u: Uri = format!("file:///w/{path}").parse().unwrap();
+        with_code(&compute(state, &u, &[]), code).len()
+    }
+
+    #[test]
+    fn subclass_built_router_from_another_file_is_checked_for_inclusion() {
+        let base = "from fastapi import APIRouter\n\nclass AuditedRouter(APIRouter):\n    pass\n";
+        let mk = "from app.base import AuditedRouter\nrouter = AuditedRouter(prefix=\"/x\")\n";
+        let main = "from fastapi import FastAPI\nfrom app import used\napp = FastAPI()\napp.include_router(used.router)\n";
+        let state = linked_state(&[
+            ("app/base.py", base),
+            ("app/used.py", mk),
+            ("app/orphan.py", mk),
+            ("app/main.py", main),
+        ]);
+        assert_eq!(
+            codes_in(&state, "app/orphan.py", "route/router-not-included"),
+            1
+        );
+        assert_eq!(
+            codes_in(&state, "app/used.py", "route/router-not-included"),
+            0
+        );
+    }
+
+    #[test]
+    fn class_body_route_after_module_include_is_include_before_routes() {
+        let head = "from fastapi import APIRouter, FastAPI\nrouter = APIRouter()\napp = FastAPI()\napp.include_router(router)\n";
+        let own = format!(
+            "{head}class V:\n    router = APIRouter()\n\n    @router.get(\"/x\")\n    def x(self): ...\n"
+        );
+        let shared = format!("{head}class V:\n    @router.get(\"/x\")\n    def x(self): ...\n");
+        let state = linked_state(&[("a.py", shared.as_str())]);
+        assert_eq!(codes_in(&state, "a.py", "route/include-before-routes"), 1);
+        let state = linked_state(&[("a.py", own.as_str())]);
+        assert_eq!(codes_in(&state, "a.py", "route/include-before-routes"), 0);
+    }
+
+    #[test]
+    fn class_body_router_is_silenced_by_unrelated_unresolved_include() {
+        let src = "import ext\nfrom fastapi import APIRouter, FastAPI\napp = FastAPI()\norphan = APIRouter()\n\nclass V:\n    inner = APIRouter()\n\napp.include_router(ext.thing)\n";
+        let state = linked_state(&[("a.py", src)]);
+        let u: Uri = "file:///w/a.py".parse().unwrap();
+        let diags = compute(&state, &u, &[]);
+        let msgs: Vec<&str> = with_code(&diags, "route/router-not-included")
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(msgs, ["Router not included: orphan."]);
     }
 
     // ── H6: prefix params are path params ─────────────────────────────────────

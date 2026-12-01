@@ -3,27 +3,30 @@
 [![CI](https://github.com/alex-oleshkevich/fastapi-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/alex-oleshkevich/fastapi-lsp/actions/workflows/ci.yml)
 [![Release](https://github.com/alex-oleshkevich/fastapi-lsp/actions/workflows/release.yml/badge.svg)](https://github.com/alex-oleshkevich/fastapi-lsp/releases)
 
-Language server for FastAPI and Starlette — routes, `Depends()` graph, `url_for`, Jinja templates, env/settings. One Rust binary, any LSP-capable editor. Static analysis only.
+A language server for FastAPI and Starlette. It understands routes, the `Depends()` graph, `url_for`, Jinja templates and env/settings files. It is a single Rust binary that works with any LSP-capable editor and reads your code statically, so it never imports or runs the app.
 
 ## Features
 
 | | |
 |---|---|
-| **Diagnostics** | param mismatches, shadowed routes, unincluded routers, `Depends(fn())`, dep cycles, broken `url_for`, missing templates, undefined env keys, include before routes, prefix without or with trailing slash, path param marker, duplicate operation IDs, missing settings env keys |
-| **Navigation** | test call → handler, `Depends()` chains both ways, template files, `.env` lines |
-| **Hover** | route card: resolved path, router chain, response model, deps, middleware |
-| **Completions** | route paths, `url_for` names, template paths, env keys; snippet stubs for routes, `Depends()` and `url_for` when the client supports snippets |
-| **Symbols** | `GET /api/books/{book_id}` in the symbol picker |
-| **Code lenses** | test count, dep usage, override count per handler |
-| **Linked editing** | `{item_id}` in a path and the handler's `item_id` parameter are edited together |
-| **Rename** | route `name=` (updates `url_for` and template references), path parameters, dependency functions; other symbols return no rename so pyright handles them |
-| **Call hierarchy** | incoming and outgoing calls over the `Depends()` graph |
-| **Highlight** | route name and `url_for` sites; path parameter and handler parameter, within one file |
-| **Implementation** | dependency → its `dependency_overrides` sites |
-| **File renames** | template renames rewrite `TemplateResponse("x.html")` and `{% extends %}` / `{% include %}` references (`workspace/willRenameFiles`) |
-| **`check` CLI** | same diagnostics as a linter — `fastapi-lsp check .` |
+| Diagnostics | param mismatches, shadowed and duplicate routes, unincluded routers, `Depends(fn())`, dependency cycles, broken `url_for`, missing templates, undefined env keys, includes placed before routes, prefixes without a leading slash or with a trailing one, path parameter markers, duplicate operation IDs, settings fields missing from env files |
+| Navigation | test call to handler, `Depends()` chains in both directions, template files, `.env` lines |
+| Hover | route card with resolved path, router chain, status code, summary, description, response model, dependencies and middleware |
+| Completions | route paths, `url_for` names, template paths, env keys, plus snippet stubs for routes, `Depends()` and `url_for` when the client supports snippets |
+| Symbols | `GET /api/books/{book_id}` in the symbol picker |
+| Code lenses | test count, dependency usage and override count per handler, route count per model |
+| Code actions | add a missing parameter, rename a parameter to match the path, convert to `Annotated`, extract a named dependency or router, create a dependency or model, fix template names |
+| Linked editing | `{item_id}` in a path and the handler's `item_id` parameter are edited together |
+| Rename | route `name=` (updates `url_for` calls and template references) and path parameters (also updates `url_for` keyword arguments). Other symbols, including dependency functions, return no rename, so pyright handles them |
+| Call hierarchy | incoming and outgoing calls over the `Depends()` graph |
+| Highlight | route name and `url_for` sites, and a path parameter with its handler parameter, within one file |
+| Implementation | a dependency and its `dependency_overrides` sites |
+| File renames | renaming a template rewrites `TemplateResponse("x.html")` and `{% extends %}` / `{% include %}` references (`workspace/willRenameFiles`) |
+| `check` CLI | the same diagnostics as a linter: `fastapi-lsp check .`, with `--fix` for the safe fixes |
 
-Diagnostics are push-only: the server publishes them with `textDocument/publishDiagnostics` and does not offer pull diagnostics. They are republished only when their content changes. When the client does not support dynamic file-watch registration, the server watches project files itself.
+Diagnostics are push-only. The server sends them with `textDocument/publishDiagnostics`, does not offer pull diagnostics, and republishes a file only when its diagnostics change. If the client cannot register file watchers dynamically, the server watches the project itself.
+
+Files under ignored directories such as `.venv` or `site-packages` are treated as read-only library code when you open them. They get no diagnostics or lenses.
 
 ## Installation
 
@@ -37,7 +40,7 @@ Or with pip:
 pip install fastapi-lsp
 ```
 
-Or download a pre-built binary from the [releases page](https://github.com/alex-oleshkevich/fastapi-lsp/releases).
+You can also download a pre-built binary from the [releases page](https://github.com/alex-oleshkevich/fastapi-lsp/releases).
 
 ## Editor setup
 
@@ -57,7 +60,7 @@ vim.lsp.codelens.enable(true)
 vim.lsp.inlay_hint.enable(true)
 ```
 
-Neovim 0.12 has no document link UI, so the document-link feature is not visible there.
+Neovim 0.12 has no document link UI, so document links do not show up there.
 
 ### Helix
 
@@ -80,11 +83,11 @@ name = "jinja"
 language-servers = ["fastapi-lsp"]
 ```
 
-Pyright is listed first, so its hover and goto stay primary for Python files and fastapi-lsp's hover and goto are not used there. Helix has no code lens or document link UI, so those features are not visible.
+Pyright comes first, so its hover and goto stay primary in Python files and fastapi-lsp's are not used there. Helix has no code lens or document link UI, so those features do not show up.
 
 ### Zed
 
-Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-lsp** and click Install. The extension only declares the server; Zed starts a non-default language server only for languages that list it. Add the server to each language you want it on in `~/.config/zed/settings.json` (the `"..."` entry keeps Zed's default servers running):
+Install the extension from the Zed extensions panel (`Cmd+Shift+X`): search for fastapi-lsp and click Install. The extension only declares the server, and Zed starts a non-default language server only for languages that list it. Add it to each language you want in `~/.config/zed/settings.json`. The `"..."` entry keeps Zed's default servers running:
 
 ```jsonc
 {
@@ -98,13 +101,13 @@ Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-l
 
 Without this, the server never starts.
 
-For Python, list your regular language server (`pyright` above; use `basedpyright`, `pylsp`, `ty`, … if that is what you run) **before** `fastapi-lsp`. Zed sends rename, document highlight and linked editing requests only to the first server in the list that advertises them, so putting `fastapi-lsp` first would hide your Python server's symbol rename and highlights. With the order above, fastapi-lsp still serves the features other servers lack (diagnostics, completion of route names and paths, code lens, code actions, and so on). Keep `fastapi-lsp` first for `HTML` and `Jinja2`, where no other server competes for these features.
+For Python, list your regular language server before `fastapi-lsp`. The example uses `pyright`; use `basedpyright`, `pylsp`, `ty` or whatever you run. Zed sends rename, document highlight and linked editing requests only to the first listed server that advertises them. If `fastapi-lsp` came first, it would hide your Python server's rename and highlights. With the order above, fastapi-lsp still provides what other servers lack: diagnostics, route and path completion, code lenses and code actions. For `HTML` and `Jinja2` keep `fastapi-lsp` first, since no other server competes for those features there.
 
-To turn off fastapi-lsp's own handling of the symbol-level features (rename, highlight, linked editing, call hierarchy, implementation, go to definition and references), set `"features": { "navigation": false }` in the initialization options. This also disables route and dependency navigation, so prefer the language-server ordering above.
+To turn off fastapi-lsp's symbol-level features (rename, highlight, linked editing, call hierarchy, implementation, go to definition and references), set `"features": { "navigation": false }` in the initialization options. That also turns off route and dependency navigation, so the ordering above is usually the better fix.
 
-The `HTML` and `Jinja2` entries let the server index template files, so `url_for` sites and template references in them resolve; the server does not filter by language itself.
+The `HTML` and `Jinja2` entries let the server index template files, so `url_for` calls and template references inside them resolve. The server does not filter by language on its own.
 
-Configure the server under `lsp.fastapi-lsp.initialization_options`. This is the supported configuration path; the `settings` key is not a supported configuration path for this server:
+Configure the server under `lsp.fastapi-lsp.initialization_options`. The `settings` key is not read:
 
 ```jsonc
 {
@@ -116,7 +119,7 @@ Configure the server under `lsp.fastapi-lsp.initialization_options`. This is the
 }
 ```
 
-Zed turns code lenses and inlay hints off by default. To see the lenses and hints, enable them:
+Zed turns code lenses and inlay hints off by default. Enable them to see the lenses and hints:
 
 ```jsonc
 {
@@ -127,7 +130,7 @@ Zed turns code lenses and inlay hints off by default. To see the lenses and hint
 
 ## Configuration
 
-Zero config for standard projects. Priority: `InitializationOptions` › `fastapi-lsp.toml` › `[tool.fastapi-lsp]` in `pyproject.toml`.
+Standard projects need no configuration. When the same option is set in several places, the order of priority is `InitializationOptions`, then `fastapi-lsp.toml`, then `[tool.fastapi-lsp]` in `pyproject.toml`.
 
 | Option | Default | |
 |---|---|---|
@@ -140,9 +143,9 @@ Zero config for standard projects. Priority: `InitializationOptions` › `fastap
 | `process_env_show_values` | `false` | show process-env values in hover |
 | `client_fixtures` | `["client", "async_client"]` | pytest HTTP client fixture names |
 | `env.ignore` | `[]` | env keys to suppress from diagnostics |
-| `scan.ignore` | `[".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".nox", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "site-packages", "target", "venv"]` | directory names excluded from workspace scans (replaces, not extends, the default) |
+| `scan.ignore` | `[".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".nox", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "site-packages", "target", "venv"]` | directory names excluded from workspace scans (replaces the default list instead of extending it) |
 
-Feature toggles — all `true` by default except `test_unknown_paths`:
+Every feature toggle is `true` by default except `test_unknown_paths`:
 
 | Toggle | Default |
 |---|---|
@@ -175,6 +178,8 @@ ignore = ["env/undefined-key"]
 ignore = [".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".nox", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "site-packages", "target", "venv", ".worktrees"]
 ```
 
+`[check]` sets the default `only` and `ignore` code lists for the `check` command. Passing `--only` or `--ignore` on the command line replaces both config lists.
+
 ## CLI
 
 ```
@@ -183,7 +188,9 @@ fastapi-lsp check [PATH ...] [--only CODES] [--ignore CODES] [--format text|json
 fastapi-lsp routes [PATH] [--format text|json]
 ```
 
-`fastapi-lsp lsp` serves over stdio by default; `--tcp` switches to TCP.
+`fastapi-lsp lsp` serves over stdio by default. Pass `--tcp` to serve over TCP instead.
+
+`check` accepts several paths, so it works as a pre-commit hook. Each file is analysed against its own project root. With `--fix` it applies only fixes that keep the file valid Python and leaves the finding reported when it can't be sure.
 
 ## Development
 
