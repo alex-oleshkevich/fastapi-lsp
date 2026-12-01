@@ -121,6 +121,7 @@ impl Default for FeatureToggles {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CheckDefaults {
     pub only: Vec<String>,
     pub ignore: Vec<String>,

@@ -1,79 +1,69 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use owo_colors::OwoColorize;
-use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Range};
 
 use crate::cli::{CheckArgs, OutputFormat};
 use crate::{config, linking, state::WorkspaceState};
 
+/// What to report for one workspace root.
+#[derive(Default)]
+struct Scope {
+    /// A directory argument: report every file under the root.
+    whole_root: bool,
+    /// File arguments (canonical paths) under this root.
+    files: BTreeSet<PathBuf>,
+}
+
 /// Exit codes:
 /// 0 — clean (no Warning/Error diagnostics)
-/// 1 — at least one Warning or Error diagnostic emitted
+/// 1 — at least one Warning or Error diagnostic emitted (in any of the given paths)
 /// 2 — usage or config error
 pub async fn run(args: CheckArgs) -> i32 {
-    let Ok(target) = args.path.canonicalize() else {
-        eprintln!("error: path does not exist: {}", args.path.display());
-        return 2;
-    };
-
-    let root = find_workspace_root(&target);
-    // When PATH is a single file, only report diagnostics for that file.
-    let file_scope = if target.is_file() {
-        let Some(uri) = crate::uri::path_to_uri(&target) else {
-            eprintln!("error: cannot form a file URI for {}", target.display());
+    let mut groups: BTreeMap<PathBuf, Scope> = BTreeMap::new();
+    for path in &args.paths {
+        let Ok(target) = path.canonicalize() else {
+            eprintln!("error: path does not exist: {}", path.display());
             return 2;
         };
-        Some(uri.as_str().to_owned())
-    } else {
-        None
-    };
-
-    let only_codes: Vec<&str> = args.only.iter().map(|c| c.0.as_str()).collect();
-    let ignore_codes: Vec<&str> = args.ignore.iter().map(|c| c.0.as_str()).collect();
-
-    let (state, mut all_diags) =
-        analyze(&root, file_scope.as_deref(), &only_codes, &ignore_codes).await;
-
-    if args.fix {
-        let all_fixes = crate::fixes::collect_fixes(&state);
-
-        // Match fixes to the filtered diagnostic set; group edits by file.
-        let mut edits_by_path: HashMap<
-            PathBuf,
-            (Vec<(tower_lsp_server::ls_types::Range, String)>, usize),
-        > = HashMap::new();
-        for fix in all_fixes.iter().filter(|fix| {
-            all_diags
-                .iter()
-                .any(|(uri, d)| uri == &fix.uri && d.range == fix.diag_range)
-        }) {
-            let entry = edits_by_path.entry(fix.path.clone()).or_default();
-            entry.0.extend(fix.edits.iter().cloned());
-            entry.1 += 1;
+        let root = find_workspace_root(&target);
+        let scope = groups.entry(root).or_default();
+        if target.is_file() {
+            scope.files.insert(target);
+        } else {
+            scope.whole_root = true;
         }
+    }
 
-        let mut applied = 0usize;
-        for (path, (edits, count)) in &edits_by_path {
-            match crate::fixes::apply_fixes_to_file(path, edits) {
-                Ok(()) => applied += count,
-                Err(e) => eprintln!("warning: could not apply fix to {}: {}", path.display(), e),
-            }
+    let mut all_diags: Vec<(String, Diagnostic)> = Vec::new();
+    for (root, scope) in &groups {
+        let mut uris: HashSet<String> = HashSet::new();
+        for file in &scope.files {
+            let Some(uri) = crate::uri::path_to_uri(file) else {
+                eprintln!("error: cannot form a file URI for {}", file.display());
+                return 2;
+            };
+            uris.insert(uri.as_str().to_owned());
         }
+        let file_scope = (!scope.whole_root).then_some(&uris);
+        let files: Vec<PathBuf> = scope.files.iter().cloned().collect();
 
-        // Fixed findings no longer exist: re-analyze the rewritten files and report what remains.
-        if applied > 0 {
-            eprintln!(
-                "Applied {} fix{}.",
-                applied,
-                if applied == 1 { "" } else { "es" }
-            );
-            all_diags = analyze(&root, file_scope.as_deref(), &only_codes, &ignore_codes)
+        let (only_codes, ignore_codes) =
+            effective_filters(&args.only, &args.ignore, &config::load(root, None).check);
+        let (state, mut diags) =
+            analyze(root, file_scope, &files, &only_codes, &ignore_codes).await;
+
+        if args.fix && fix_root(&state, &diags) > 0 {
+            diags = analyze(root, file_scope, &files, &only_codes, &ignore_codes)
                 .await
                 .1;
         }
+        all_diags.extend(diags);
     }
+    sort_diags(&mut all_diags);
+    all_diags.dedup();
 
     match args.format {
         OutputFormat::Json => print_json(&all_diags, args.fix),
@@ -89,19 +79,101 @@ pub async fn run(args: CheckArgs) -> i32 {
     if has_findings { 1 } else { 0 }
 }
 
+/// Code filters for one root. CLI `--only`/`--ignore` replace the `[check]` config defaults
+/// entirely; config codes that are not known are skipped with a warning.
+fn effective_filters(
+    cli_only: &[crate::cli::DiagCode],
+    cli_ignore: &[crate::cli::DiagCode],
+    cfg: &config::CheckDefaults,
+) -> (Vec<String>, Vec<String>) {
+    if !cli_only.is_empty() || !cli_ignore.is_empty() {
+        let names = |v: &[crate::cli::DiagCode]| v.iter().map(|c| c.0.clone()).collect();
+        return (names(cli_only), names(cli_ignore));
+    }
+    (
+        known_config_codes(&cfg.only, "only"),
+        known_config_codes(&cfg.ignore, "ignore"),
+    )
+}
+
+fn known_config_codes(codes: &[String], key: &str) -> Vec<String> {
+    codes
+        .iter()
+        .filter(|code| {
+            let known = crate::cli::KNOWN_CODES.contains(&code.as_str());
+            if !known {
+                eprintln!("warning: unknown diagnostic code '{code}' in [check] {key}; ignored");
+            }
+            known
+        })
+        .cloned()
+        .collect()
+}
+
+/// Apply the fixes matching `diags`; returns how many were applied. Files whose edits
+/// conflict or would not parse are left untouched (their findings stay reported).
+fn fix_root(state: &WorkspaceState, diags: &[(String, Diagnostic)]) -> usize {
+    type FileEdits = (Vec<(Range, String)>, usize);
+    let mut edits_by_path: BTreeMap<PathBuf, FileEdits> = BTreeMap::new();
+    for fix in crate::fixes::collect_fixes(state).iter().filter(|fix| {
+        diags
+            .iter()
+            .any(|(uri, d)| uri == &fix.uri && fix.diag_ranges.contains(&d.range))
+    }) {
+        let entry = edits_by_path.entry(fix.path.clone()).or_default();
+        entry.0.extend(fix.edits.iter().cloned());
+        entry.1 += 1;
+    }
+
+    let mut applied = 0usize;
+    for (path, (edits, count)) in &edits_by_path {
+        match crate::fixes::apply_fixes_to_file(path, edits) {
+            Ok(()) => applied += count,
+            Err(e) => eprintln!("note: fixes not applied to {}: {}", path.display(), e),
+        }
+    }
+    if applied > 0 {
+        eprintln!(
+            "Applied {} fix{}.",
+            applied,
+            if applied == 1 { "" } else { "es" }
+        );
+    }
+    applied
+}
+
+fn sort_diags(diags: &mut [(String, Diagnostic)]) {
+    diags.sort_by(|(ua, a), (ub, b)| {
+        ua.cmp(ub)
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+            .then_with(|| code_str(&a.code).cmp(code_str(&b.code)))
+    });
+}
+
 /// Scan `root`, link, and compute the filtered diagnostics (sorted by file, line, column,
-/// code). `file_scope` restricts output to one file URI.
+/// code). `file_scope` restricts output to those file URIs; `extra_files` are indexed even
+/// when the scan skipped them (e.g. inside an ignored directory).
 async fn analyze(
     root: &Path,
-    file_scope: Option<&str>,
-    only_codes: &[&str],
-    ignore_codes: &[&str],
+    file_scope: Option<&HashSet<String>>,
+    extra_files: &[PathBuf],
+    only_codes: &[String],
+    ignore_codes: &[String],
 ) -> (Arc<WorkspaceState>, Vec<(String, Diagnostic)>) {
     let cfg = config::load(root, None);
     let env_ignore = cfg.env_ignore.clone();
     let state = WorkspaceState::new(cfg);
+    // Facts are extracted in UTF-8 by `scan`; keep the analysis encoding consistent.
+    state.set_encoding(crate::offset::Encoding::Utf8);
 
     scan(&state, root).await;
+    if !extra_files.is_empty() {
+        let client_fixtures = state.config.read().await.client_fixtures.clone();
+        for file in extra_files {
+            index_path(&state, file, root, &client_fixtures);
+        }
+    }
     linking::relink(&state).await;
 
     let mut all_diags: Vec<(String, Diagnostic)> = vec![];
@@ -112,7 +184,7 @@ async fn analyze(
         state.file_facts.iter().map(|e| e.key().clone()).collect();
     for uri in uris {
         if let Some(scope) = file_scope
-            && uri.as_str() != scope
+            && !scope.contains(uri.as_str())
         {
             continue;
         }
@@ -127,22 +199,17 @@ async fn analyze(
                 Some(NumberOrString::String(s)) => s.as_str(),
                 _ => "",
             };
-            if !only_codes.is_empty() && !only_codes.contains(&code) {
+            if !only_codes.is_empty() && !only_codes.iter().any(|c| c == code) {
                 continue;
             }
-            if ignore_codes.contains(&code) {
+            if ignore_codes.iter().any(|c| c == code) {
                 continue;
             }
             all_diags.push((uri.as_str().to_owned(), d));
         }
     }
 
-    all_diags.sort_by(|(ua, a), (ub, b)| {
-        ua.cmp(ub)
-            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
-            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
-            .then_with(|| code_str(&a.code).cmp(code_str(&b.code)))
-    });
+    sort_diags(&mut all_diags);
 
     (state, all_diags)
 }
@@ -296,37 +363,51 @@ fn code_str(code: &Option<NumberOrString>) -> &str {
     }
 }
 
+/// Human-readable path for a `file://` URI: percent-decoded, relative to the cwd when inside it.
 pub fn uri_to_display_path(uri: &str) -> String {
-    let abs = uri.strip_prefix("file://").unwrap_or(uri);
+    let decoded = uri
+        .parse::<tower_lsp_server::ls_types::Uri>()
+        .ok()
+        .and_then(|u| crate::uri::uri_to_path(&u));
+    let Some(path) = decoded else {
+        return uri.strip_prefix("file://").unwrap_or(uri).to_owned();
+    };
     if let Ok(cwd) = std::env::current_dir()
-        && let Some(cwd_str) = cwd.to_str()
+        && let Ok(rel) = path.strip_prefix(&cwd)
+        && !rel.as_os_str().is_empty()
     {
-        let prefix = format!("{}/", cwd_str);
-        if let Some(rel) = abs.strip_prefix(prefix.as_str()) {
-            return rel.to_owned();
-        }
+        return rel.to_string_lossy().into_owned();
     }
-    abs.to_owned()
+    path.to_string_lossy().into_owned()
 }
 
 /// Locate the workspace root. A directory is the root itself (no climbing, so only that
-/// tree is analysed); a file climbs to the nearest ancestor with pyproject.toml or .git.
+/// tree is analysed); a file climbs to the nearest ancestor with `pyproject.toml`, `.git` or
+/// `fastapi-lsp.toml`. Markers at a filesystem root or `$HOME` do not count; without a marker
+/// the file's own directory is the root.
 pub fn find_workspace_root(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok());
+    climb_root(path, home.as_deref())
+}
+
+fn climb_root(path: &Path, home: Option<&Path>) -> PathBuf {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if canonical.is_dir() {
         return canonical;
     }
     let dir = canonical.parent().unwrap_or(&canonical);
-    let mut cursor = dir;
-    loop {
-        if cursor.join("pyproject.toml").exists() || cursor.join(".git").exists() {
+    for cursor in dir.ancestors() {
+        if cursor.parent().is_none() || Some(cursor) == home {
+            break;
+        }
+        if ["pyproject.toml", ".git", "fastapi-lsp.toml"]
+            .iter()
+            .any(|m| cursor.join(m).exists())
+        {
             return cursor.to_path_buf();
         }
-        match cursor.parent() {
-            Some(p) => cursor = p,
-            None => return dir.to_path_buf(),
-        }
     }
+    dir.to_path_buf()
 }
 
 pub async fn scan(state: &Arc<WorkspaceState>, root: &std::path::Path) {
@@ -334,45 +415,51 @@ pub async fn scan(state: &Arc<WorkspaceState>, root: &std::path::Path) {
         let cfg = state.config.read().await;
         (cfg.client_fixtures.clone(), cfg.scan_ignore.clone())
     };
-    let enc = crate::offset::Encoding::Utf8;
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            !entry.file_type().is_dir()
+            // The root itself is always scanned, whatever its name (same as the LSP walker).
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
                 || !crate::server::is_ignored_scan_directory(entry.path(), &scan_ignore)
         })
         .filter_map(|e| e.ok())
     {
-        let path = entry.path();
-        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-        let filename = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
+        index_path(state, entry.path(), root, &client_fixtures);
+    }
+}
 
-        if ext == "py" {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Some(uri) = crate::uri::path_to_uri(path)
-            {
-                let is_test = crate::server::is_test_file(&uri, root);
-                let tree = crate::parsing::parse_file(&bytes);
-                let facts = crate::server::extract_all_facts(
-                    &bytes,
-                    &tree,
-                    &uri,
-                    is_test,
-                    &client_fixtures,
-                    enc,
-                );
-                state.file_facts.insert(uri, facts);
-                state.bump_generation();
-            }
-        } else if crate::server::is_env_filename(filename)
-            && let Ok(src) = std::fs::read_to_string(path)
+/// Index one `.py` or env file into `state`; other paths are ignored.
+fn index_path(state: &Arc<WorkspaceState>, path: &Path, root: &Path, client_fixtures: &[String]) {
+    let enc = crate::offset::Encoding::Utf8;
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+    let filename = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
+
+    if ext == "py" {
+        if let Ok(bytes) = std::fs::read(path)
             && let Some(uri) = crate::uri::path_to_uri(path)
         {
-            let entries = crate::parsing::dotenv::parse(&src, &uri);
-            state.env_file_entries.insert(uri, entries);
+            let is_test = crate::server::is_test_file(&uri, root);
+            let tree = crate::parsing::parse_file(&bytes);
+            let facts = crate::server::extract_all_facts(
+                &bytes,
+                &tree,
+                &uri,
+                is_test,
+                client_fixtures,
+                enc,
+            );
+            state.file_facts.insert(uri, facts);
             state.bump_generation();
         }
+    } else if crate::server::is_env_filename(filename)
+        && let Ok(src) = std::fs::read_to_string(path)
+        && let Some(uri) = crate::uri::path_to_uri(path)
+    {
+        let entries = crate::parsing::dotenv::parse(&src, &uri);
+        state.env_file_entries.insert(uri, entries);
+        state.bump_generation();
     }
 }
 
@@ -548,7 +635,7 @@ mod tests {
 
     fn args(path: PathBuf, fix: bool) -> CheckArgs {
         CheckArgs {
-            path,
+            paths: vec![path],
             format: OutputFormat::Text,
             only: vec![],
             ignore: vec![],
@@ -594,7 +681,7 @@ mod tests {
 
         let root = find_workspace_root(&sub);
         assert_eq!(root, sub.canonicalize().unwrap());
-        let (_, diags) = analyze(&root, None, &[], &[]).await;
+        let (_, diags) = analyze(&root, None, &[], &[], &[]).await;
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(run(args(sub, false)).await, 0);
     }
@@ -606,7 +693,7 @@ mod tests {
             std::fs::write(dir.path().join(name), BAD_ROUTE).unwrap();
         }
         let root = dir.path().canonicalize().unwrap();
-        let (_, diags) = analyze(&root, None, &[], &[]).await;
+        let (_, diags) = analyze(&root, None, &[], &[], &[]).await;
         assert!(diags.len() >= 3, "{diags:?}");
         let keys: Vec<_> = diags
             .iter()
@@ -638,7 +725,7 @@ mod tests {
         )
         .unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (state, diags) = analyze(&root, None, &[], &[]).await;
+        let (state, diags) = analyze(&root, None, &[], &[], &[]).await;
         assert_eq!(state.file_facts.len(), 2);
         assert!(
             !diags
@@ -646,5 +733,169 @@ mod tests {
                 .any(|(_, d)| code_str(&d.code) == "route/param-missing-arg"),
             "{diags:?}"
         );
+    }
+
+    const FX2: &str = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/m/{x}/{y}\")\ndef multi():\n    return 1\n\n\n@app.get(\"/s/{item_id}\")\n@app.post(\"/s/{item_id}\")\ndef stacked():\n    return 1\n\n\n@app.get(\"/r/{user_id}\")\n@app.post(\"/r/{user_id}\")\ndef stacked_rename(user_idd: int):\n    return {\"id\": user_idd}\n";
+
+    fn parses_clean(src: &str) -> bool {
+        !crate::parsing::parse_file(src.as_bytes())
+            .root_node()
+            .has_error()
+    }
+
+    #[tokio::test]
+    async fn fix_merges_multi_param_and_stacked_decorators_into_valid_python() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let file = dir.path().join("main.py");
+        std::fs::write(&file, FX2).unwrap();
+        run(args(file.clone(), true)).await;
+        let fixed = std::fs::read_to_string(&file).unwrap();
+        assert!(parses_clean(&fixed), "{fixed}");
+        assert!(fixed.contains("def multi(x: str, y: str):"), "{fixed}");
+        assert!(fixed.contains("def stacked(item_id: str):"), "{fixed}");
+        assert!(
+            fixed.contains("def stacked_rename(user_id: int):"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("{\"id\": user_id}"), "{fixed}");
+        assert_eq!(run(args(file, false)).await, 0);
+    }
+
+    #[tokio::test]
+    async fn fix_leaves_keyword_path_param_reported_and_file_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let file = dir.path().join("main.py");
+        let src = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/rate/{from}\")\ndef rate():\n    return 1\n";
+        std::fs::write(&file, src).unwrap();
+        assert_eq!(run(args(file.clone(), true)).await, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    }
+
+    #[tokio::test]
+    async fn fix_handles_non_ascii_before_path_param() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let file = dir.path().join("main.py");
+        let src = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/\u{fc}/{item_id}\")\ndef h(\u{e9}: int = 0):\n    return 1\n";
+        std::fs::write(&file, src).unwrap();
+        assert_eq!(run(args(file.clone(), true)).await, 0);
+        let fixed = std::fs::read_to_string(&file).unwrap();
+        assert!(fixed.contains("item_id: str"), "{fixed}");
+        assert!(parses_clean(&fixed), "{fixed}");
+    }
+
+    #[tokio::test]
+    async fn root_named_like_an_ignored_directory_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("build");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.py"), BAD_ROUTE).unwrap();
+        assert_eq!(run(args(root, false)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_file_inside_ignored_directory_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let sub = dir.path().join("build");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("main.py");
+        std::fs::write(&file, BAD_ROUTE).unwrap();
+        assert_eq!(run(args(file, false)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn multiple_paths_in_different_roots_fail_if_any_fails() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for d in [&a, &b] {
+            std::fs::write(d.path().join("pyproject.toml"), "").unwrap();
+        }
+        std::fs::write(a.path().join("ok.py"), "x = 1\n").unwrap();
+        std::fs::write(b.path().join("bad.py"), BAD_ROUTE).unwrap();
+        let mut multi = args(a.path().join("ok.py"), false);
+        multi.paths.push(b.path().join("bad.py"));
+        assert_eq!(run(multi).await, 1);
+        let mut clean = args(a.path().join("ok.py"), false);
+        clean.paths.push(b.path().to_path_buf());
+        assert_eq!(run(clean).await, 1);
+        assert_eq!(run(args(a.path().join("ok.py"), false)).await, 0);
+    }
+
+    #[test]
+    fn display_path_is_percent_decoded() {
+        let p = std::path::Path::new("/tmp/sp ace \u{e9}/main.py");
+        let uri = crate::uri::path_to_uri(p).unwrap();
+        assert_eq!(
+            uri_to_display_path(uri.as_str()),
+            "/tmp/sp ace \u{e9}/main.py"
+        );
+    }
+
+    #[test]
+    fn cli_codes_replace_config_defaults() {
+        use crate::cli::DiagCode;
+        let cfg = config::CheckDefaults {
+            only: vec![],
+            ignore: vec!["env/undefined-key".into(), "bogus/code".into()],
+        };
+        let (only, ignore) = effective_filters(&[], &[], &cfg);
+        assert!(only.is_empty());
+        assert_eq!(
+            ignore,
+            ["env/undefined-key"],
+            "unknown config code is dropped"
+        );
+
+        let cli = [DiagCode("di/cycle".into())];
+        let (only, ignore) = effective_filters(&cli, &[], &cfg);
+        assert_eq!(only, ["di/cycle"]);
+        assert!(ignore.is_empty(), "CLI flags override config entirely");
+    }
+
+    #[test]
+    fn check_table_loads_with_only_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("fastapi-lsp.toml"),
+            "[check]\nignore = [\"env/undefined-key\"]\n",
+        )
+        .unwrap();
+        let cfg = config::load(dir.path(), None);
+        assert_eq!(cfg.check.ignore, ["env/undefined-key"]);
+        assert!(cfg.check.only.is_empty());
+    }
+
+    #[tokio::test]
+    async fn config_ignore_filters_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.fastapi-lsp.check]\nignore = [\"route/param-missing-arg\", \"route/arg-missing-param\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("main.py"), BAD_ROUTE).unwrap();
+        assert_eq!(run(args(dir.path().to_path_buf(), false)).await, 0);
+        let mut cli = args(dir.path().to_path_buf(), false);
+        cli.ignore = vec![crate::cli::DiagCode("di/cycle".into())];
+        assert_eq!(run(cli).await, 1, "CLI flag replaces config ignore");
+    }
+
+    #[test]
+    fn markerless_file_falls_back_to_its_directory() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let sub = dir.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("x.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        // A marker at the "home" directory is not a project root.
+        std::fs::write(dir.join("pyproject.toml"), "").unwrap();
+        let canon = dir.canonicalize().unwrap();
+        assert_eq!(climb_root(&file, Some(&canon)), sub.canonicalize().unwrap());
+        // Without the home exemption the marker is found.
+        assert_eq!(climb_root(&file, None), canon);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -28,9 +28,10 @@ pub struct LspArgs {
 
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Path to analyse (file or directory; directory is treated as workspace root)
-    #[arg(default_value = ".")]
-    pub path: PathBuf,
+    /// Paths to analyse (files or directories; a directory is treated as workspace root,
+    /// files are grouped by their workspace root, as passed by pre-commit)
+    #[arg(default_value = ".", value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
     /// Output format
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
@@ -117,6 +118,24 @@ mod tests {
         let msg = result.unwrap_err();
         assert!(msg.contains("not/a/real-code"));
         assert!(msg.contains("valid codes are"));
+    }
+
+    #[test]
+    fn check_accepts_multiple_paths_and_defaults_to_dot() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: CheckArgs,
+        }
+        let many = Cli::try_parse_from(["x", "a.py", "b/c.py", "--fix"]).unwrap();
+        assert_eq!(
+            many.args.paths,
+            [PathBuf::from("a.py"), PathBuf::from("b/c.py")]
+        );
+        assert!(many.args.fix);
+        let none = Cli::try_parse_from(["x"]).unwrap();
+        assert_eq!(none.args.paths, [PathBuf::from(".")]);
     }
 
     #[test]

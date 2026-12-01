@@ -96,98 +96,187 @@ fn extract_module_level_names(src: &[u8], root: Node<'_>, facts: &mut FileFacts)
     }
 }
 
-/// Collect names directly brought into scope by `import` and `from ... import` statements.
+/// Collect names brought into scope by `import` and `from ... import` statements, at module
+/// level (including inside `if`/`try`/`with` blocks) and nested in function/class bodies
+/// (lazy imports). Module-level bindings are recorded first and win name collisions; among
+/// nested bindings the first one wins.
 fn extract_imports(src: &[u8], root: Node<'_>, facts: &mut FileFacts) {
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
+    let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
+    walk_imports(src, root, facts, false, false, &mut bound);
+    walk_imports(src, root, facts, true, false, &mut bound);
+}
+
+/// `nested_pass` selects which pass runs: the module-level pass skips function/class bodies,
+/// the nested pass records only imports found inside them (`in_scope`) and never overrides a
+/// name already bound.
+fn walk_imports(
+    src: &[u8],
+    node: Node<'_>,
+    facts: &mut FileFacts,
+    nested_pass: bool,
+    in_scope: bool,
+    bound: &mut std::collections::HashSet<String>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
         match child.kind() {
             "import_statement" => {
-                // `import foo, bar` or `import foo.bar`
-                let mut c = child.walk();
-                for item in child.children(&mut c) {
-                    match item.kind() {
-                        "dotted_name" => {
-                            // `import foo.bar` → only "foo" is bound (top-level module)
-                            if let Some(first) = first_identifier_in_dotted(src, item) {
-                                facts.imported_names.push(first.to_owned());
-                            }
-                        }
-                        "identifier" => {
-                            let text = node_text(src, item);
-                            if !text.is_empty() {
-                                facts.imported_names.push(text.to_owned());
-                            }
-                        }
-                        "aliased_import" => {
-                            // `import foo as f` → "f" in scope
-                            if let Some(alias) = item.child_by_field_name("alias") {
-                                let text = node_text(src, alias);
-                                if !text.is_empty() {
-                                    facts.imported_names.push(text.to_owned());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if in_scope == nested_pass {
+                    record_import(src, child, facts, nested_pass, bound);
                 }
             }
             "import_from_statement" => {
-                // `from foo import bar, baz as b` or `from foo import *`
-                // Tree-sitter structure: "from" <dotted_name/relative_import> "import" <names…>
-                let mut c = child.walk();
-                let mut module_path: Option<String> = None;
-                let mut past_import_kw = false;
-                for item in child.children(&mut c) {
-                    if item.kind() == "import" {
-                        past_import_kw = true;
-                        continue;
-                    }
-                    if !past_import_kw {
-                        // Before the "import" keyword: module path or relative import
-                        if item.kind() == "dotted_name" || item.kind() == "relative_import" {
-                            module_path = Some(node_text(src, item).to_owned());
-                        }
-                        continue;
-                    }
-                    match item.kind() {
-                        "dotted_name" => {
-                            // `from foo import Book` or `from foo import bar.Baz`
-                            // Take only the last segment (rightmost identifier).
-                            if let Some(last) = last_identifier_in_dotted(src, item) {
-                                facts.imported_names.push(last.to_owned());
-                                if let Some(ref mp) = module_path {
-                                    facts.imported_from.insert(last.to_owned(), mp.clone());
-                                }
-                            }
-                        }
-                        "aliased_import" => {
-                            // `from foo import Book as B` → alias is "B", original is "Book"
-                            if let Some(alias) = item.child_by_field_name("alias") {
-                                let alias_text = node_text(src, alias);
-                                if !alias_text.is_empty() {
-                                    facts.imported_names.push(alias_text.to_owned());
-                                    if let Some(ref mp) = module_path {
-                                        facts
-                                            .imported_from
-                                            .insert(alias_text.to_owned(), mp.clone());
-                                    }
-                                    if let Some(name_node) = item.child_by_field_name("name") {
-                                        let original = node_text(src, name_node);
-                                        if !original.is_empty() && original != alias_text {
-                                            facts
-                                                .import_alias_originals
-                                                .insert(alias_text.to_owned(), original.to_owned());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "wildcard_import" => {
-                            facts.imported_names.push("*".to_owned());
-                        }
-                        _ => {}
+                if in_scope == nested_pass {
+                    record_from_import(src, child, facts, nested_pass, bound);
+                }
+            }
+            "function_definition" | "class_definition" => {
+                if nested_pass {
+                    walk_imports(src, child, facts, nested_pass, true, bound);
+                }
+            }
+            _ => {
+                if child.child_count() > 0 {
+                    walk_imports(src, child, facts, nested_pass, in_scope, bound);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `name` may be recorded: always in the module pass, only when still unbound in
+/// the nested pass. Marks it bound.
+fn claim(name: &str, nested_pass: bool, bound: &mut std::collections::HashSet<String>) -> bool {
+    if nested_pass {
+        bound.insert(name.to_owned())
+    } else {
+        bound.insert(name.to_owned());
+        true
+    }
+}
+
+/// `import foo, a.b.c, a.b.c as z`.
+/// - `import a.b.c` binds `a`; the dotted path stays implicit (`a.b.c.router` is resolved
+///   from the written path alone, nothing is recorded in `imported_from`).
+/// - `import a.b.c as z` is a module alias: `z` → original `c` in package `a.b`, the same
+///   shape as `from a.b import c as z`, so `z.router` resolves to module `a.b.c`.
+fn record_import(
+    src: &[u8],
+    stmt: Node<'_>,
+    facts: &mut FileFacts,
+    nested_pass: bool,
+    bound: &mut std::collections::HashSet<String>,
+) {
+    let mut c = stmt.walk();
+    for item in stmt.children(&mut c) {
+        match item.kind() {
+            "dotted_name" => {
+                if let Some(first) = first_identifier_in_dotted(src, item)
+                    && claim(first, nested_pass, bound)
+                {
+                    facts.imported_names.push(first.to_owned());
+                }
+            }
+            "identifier" => {
+                let text = node_text(src, item);
+                if !text.is_empty() && claim(text, nested_pass, bound) {
+                    facts.imported_names.push(text.to_owned());
+                }
+            }
+            "aliased_import" => {
+                let Some(alias) = item.child_by_field_name("alias") else {
+                    continue;
+                };
+                let alias_text = node_text(src, alias);
+                if alias_text.is_empty() || !claim(alias_text, nested_pass, bound) {
+                    continue;
+                }
+                facts.imported_names.push(alias_text.to_owned());
+                let Some(name_node) = item.child_by_field_name("name") else {
+                    continue;
+                };
+                let full = node_text(src, name_node);
+                let (package, original) = match full.rsplit_once('.') {
+                    Some((p, o)) => (Some(p), o),
+                    None => (None, full),
+                };
+                if let Some(p) = package {
+                    facts
+                        .imported_from
+                        .insert(alias_text.to_owned(), p.to_owned());
+                }
+                if !original.is_empty() && original != alias_text {
+                    facts
+                        .import_alias_originals
+                        .insert(alias_text.to_owned(), original.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `from foo import bar, baz as b, (multi, line as l)` / `from . import x` / `from .. import *`.
+/// Tree-sitter structure: "from" <dotted_name/relative_import> "import" <names…>
+fn record_from_import(
+    src: &[u8],
+    stmt: Node<'_>,
+    facts: &mut FileFacts,
+    nested_pass: bool,
+    bound: &mut std::collections::HashSet<String>,
+) {
+    let mut c = stmt.walk();
+    let mut module_path: Option<String> = None;
+    let mut past_import_kw = false;
+    for item in stmt.children(&mut c) {
+        if item.kind() == "import" {
+            past_import_kw = true;
+            continue;
+        }
+        if !past_import_kw {
+            if item.kind() == "dotted_name" || item.kind() == "relative_import" {
+                module_path = Some(node_text(src, item).to_owned());
+            }
+            continue;
+        }
+        match item.kind() {
+            "dotted_name" => {
+                // `from foo import Book` or `from foo import bar.Baz`: rightmost identifier.
+                if let Some(last) = last_identifier_in_dotted(src, item)
+                    && claim(last, nested_pass, bound)
+                {
+                    facts.imported_names.push(last.to_owned());
+                    if let Some(mp) = &module_path {
+                        facts.imported_from.insert(last.to_owned(), mp.clone());
                     }
                 }
+            }
+            "aliased_import" => {
+                // `from foo import Book as B` → alias is "B", original is "Book"
+                let Some(alias) = item.child_by_field_name("alias") else {
+                    continue;
+                };
+                let alias_text = node_text(src, alias);
+                if alias_text.is_empty() || !claim(alias_text, nested_pass, bound) {
+                    continue;
+                }
+                facts.imported_names.push(alias_text.to_owned());
+                if let Some(mp) = &module_path {
+                    facts
+                        .imported_from
+                        .insert(alias_text.to_owned(), mp.clone());
+                }
+                if let Some(name_node) = item.child_by_field_name("name") {
+                    let original = node_text(src, name_node);
+                    if !original.is_empty() && original != alias_text {
+                        facts
+                            .import_alias_originals
+                            .insert(alias_text.to_owned(), original.to_owned());
+                    }
+                }
+            }
+            "wildcard_import" => {
+                facts.imported_names.push("*".to_owned());
             }
             _ => {}
         }
@@ -332,6 +421,85 @@ mod tests {
     fn ignores_non_pydantic_base() {
         let facts = extract_from("class MyView(View): pass\n");
         assert!(facts.models.is_empty());
+    }
+
+    fn from_of<'a>(facts: &'a FileFacts, name: &str) -> Option<&'a str> {
+        facts.imported_from.get(name).map(String::as_str)
+    }
+
+    #[test]
+    fn lazy_imports_in_function_and_class_bodies_are_recorded() {
+        let facts = extract_from(
+            "def create_app():\n    from pkg.api import router\n    import a.b as z\n\
+             class K:\n    def m(self):\n        from .sub import r2 as rr\n",
+        );
+        assert_eq!(from_of(&facts, "router"), Some("pkg.api"));
+        assert_eq!(from_of(&facts, "z"), Some("a"));
+        assert_eq!(
+            facts.import_alias_originals.get("z").map(String::as_str),
+            Some("b")
+        );
+        assert_eq!(from_of(&facts, "rr"), Some(".sub"));
+        assert_eq!(
+            facts.import_alias_originals.get("rr").map(String::as_str),
+            Some("r2")
+        );
+    }
+
+    #[test]
+    fn type_checking_and_try_except_imports_are_recorded() {
+        let facts = extract_from(
+            "if TYPE_CHECKING:\n    from x import a\ntry:\n    from y import b\nexcept ImportError:\n    from z import b\n",
+        );
+        assert_eq!(from_of(&facts, "a"), Some("x"));
+        assert!(from_of(&facts, "b").is_some());
+    }
+
+    #[test]
+    fn module_level_binding_beats_nested_one() {
+        let facts = extract_from("def f():\n    from lazy import router\nfrom top import router\n");
+        assert_eq!(from_of(&facts, "router"), Some("top"));
+    }
+
+    #[test]
+    fn dotted_import_alias_maps_to_module_alias_shape() {
+        let facts = extract_from("import a.b.c as z\nimport q as w\n");
+        assert_eq!(from_of(&facts, "z"), Some("a.b"));
+        assert_eq!(
+            facts.import_alias_originals.get("z").map(String::as_str),
+            Some("c")
+        );
+        assert_eq!(from_of(&facts, "w"), None);
+        assert_eq!(
+            facts.import_alias_originals.get("w").map(String::as_str),
+            Some("q")
+        );
+    }
+
+    #[test]
+    fn plain_dotted_import_binds_first_segment_only() {
+        let facts = extract_from("import a.b.c\n");
+        assert!(facts.imported_names.contains(&"a".to_owned()));
+        assert!(facts.imported_from.is_empty());
+    }
+
+    #[test]
+    fn relative_and_parenthesized_from_imports() {
+        let facts = extract_from(
+            "from .. import x as y\nfrom . import w\nfrom pkg import (\n    a as b,\n    c,\n)\n",
+        );
+        assert_eq!(from_of(&facts, "y"), Some(".."));
+        assert_eq!(
+            facts.import_alias_originals.get("y").map(String::as_str),
+            Some("x")
+        );
+        assert_eq!(from_of(&facts, "w"), Some("."));
+        assert_eq!(from_of(&facts, "b"), Some("pkg"));
+        assert_eq!(
+            facts.import_alias_originals.get("b").map(String::as_str),
+            Some("a")
+        );
+        assert_eq!(from_of(&facts, "c"), Some("pkg"));
     }
 
     #[test]

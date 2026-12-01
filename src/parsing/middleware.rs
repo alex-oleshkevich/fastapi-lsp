@@ -135,7 +135,40 @@ fn extract_mw_call(
         range: range_from_node(call, src, enc),
         kwargs_start,
         present_kwargs,
+        scope: enclosing_scope(src, call),
     });
+}
+
+/// Enclosing function of `node`, qualified with the classes directly around it
+/// (`Class.method`); `None` at module (or class-body) level. Matches `AppDecl::scope`.
+fn enclosing_scope(src: &[u8], node: Node<'_>) -> Option<String> {
+    let mut at = node.parent();
+    let func = loop {
+        let n = at?;
+        if matches!(
+            n.kind(),
+            "function_definition" | "async_function_definition"
+        ) {
+            break n;
+        }
+        at = n.parent();
+    };
+    let name_of = |n: Node<'_>| {
+        n.child_by_field_name("name")
+            .map(|id| node_text(src, id).to_owned())
+    };
+    let mut parts = vec![name_of(func)?];
+    let mut up = func.parent();
+    while let Some(n) = up {
+        match n.kind() {
+            "class_definition" => parts.push(name_of(n)?),
+            "block" | "decorated_definition" => {}
+            _ => break,
+        }
+        up = n.parent();
+    }
+    parts.reverse();
+    Some(parts.join("."))
 }
 
 // ── `@app.middleware("http")` decorator ──────────────────────────────────────
@@ -212,6 +245,7 @@ fn extract_mw_decorator(
             range: range_from_node(expr, src, enc),
             kwargs_start: None,
             present_kwargs: vec![],
+            scope: enclosing_scope(src, node),
         });
     }
 }
@@ -512,6 +546,7 @@ fn extract_from_app_constructor(
             range: range_from_node(item, src, enc),
             kwargs_start,
             present_kwargs,
+            scope: enclosing_scope(src, node),
         });
     }
 }

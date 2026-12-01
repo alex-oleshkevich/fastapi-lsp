@@ -15,6 +15,8 @@ pub async fn run(args: RoutesArgs) -> i32 {
     let root = crate::check::find_workspace_root(&args.path);
     let cfg = config::load(&root, None);
     let state = WorkspaceState::new(cfg);
+    // Facts are extracted in UTF-8 by `scan`; keep the analysis encoding consistent.
+    state.set_encoding(crate::offset::Encoding::Utf8);
 
     scan(&state, &root).await;
     linking::relink(&state).await;

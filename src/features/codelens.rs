@@ -211,12 +211,16 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
         }
 
         // ── 5. Response model route usage ─────────────────────────────────────
-        for model_fact in &facts.models {
-            if model_fact.is_settings {
-                continue; // BaseSettings subclasses are not response models
-            }
+        // The linked model index also holds transitive models (`UserPublic(UserBase)`),
+        // which `facts.models` (direct pydantic subclasses only) does not.
+        for record in linked
+            .model_index
+            .values()
+            .flatten()
+            .filter(|m| &m.location.uri == uri && !m.is_settings)
+        {
             let routes = model_route_locs
-                .get(&model_fact.name)
+                .get(&record.name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let n = routes.len();
@@ -225,7 +229,7 @@ pub fn code_lenses(state: &WorkspaceState, uri: &Uri) -> Vec<CodeLens> {
             }
             let suffix = if n == 1 { "" } else { "s" };
             lenses.push(CodeLens {
-                range: model_fact.range,
+                range: record.location.range,
                 command: Some(Command {
                     title: format!("used in {n} route{suffix}"),
                     command: MODEL_ROUTES.to_owned(),
@@ -399,6 +403,52 @@ mod tests {
             handler_params_known: false,
         };
         (rid, record)
+    }
+
+    /// Register a model the way the linker's model index does (range = class start).
+    fn index_model(linked: &mut Linked, name: &str, uri: &Uri, start: Position, is_settings: bool) {
+        linked
+            .model_index
+            .entry(name.to_owned())
+            .or_default()
+            .push(crate::state::ModelRecord {
+                name: name.to_owned(),
+                location: StateLocation {
+                    uri: uri.clone(),
+                    range: Range::new(start, start),
+                },
+                is_settings,
+            });
+    }
+
+    #[tokio::test]
+    async fn model_lens_covers_transitive_models() {
+        use crate::features::linked_editing::testing::{index_python, new_state, uri};
+        let state = new_state();
+        let schemas = uri("file:///app/schemas.py");
+        let main = uri("file:///app/main.py");
+        index_python(
+            &state,
+            &schemas,
+            "from pydantic import BaseModel\n\nclass UserBase(BaseModel):\n    id: int\n\nclass UserPublic(UserBase):\n    name: str\n",
+            crate::offset::Encoding::Utf16,
+        );
+        index_python(
+            &state,
+            &main,
+            "from fastapi import FastAPI\nfrom app.schemas import UserPublic\n\napp = FastAPI()\n\n@app.get(\"/b\", response_model=UserPublic)\ndef b(): ...\n",
+            crate::offset::Encoding::Utf16,
+        );
+        crate::linking::relink(&state).await;
+        let lenses = code_lenses(&state, &schemas);
+        let model_lenses: Vec<_> = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| (l.range.start.line, c)))
+            .filter(|(_, c)| c.command == "fastapi-lsp.modelRoutes")
+            .collect();
+        assert_eq!(model_lenses.len(), 1, "{model_lenses:?}");
+        assert_eq!(model_lenses[0].0, 5);
+        assert_eq!(model_lenses[0].1.title, "used in 1 route");
     }
 
     fn make_state() -> Arc<crate::state::WorkspaceState> {
@@ -633,6 +683,7 @@ mod tests {
             scope: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..Default::default()
         }
     }
 
@@ -897,6 +948,7 @@ mod tests {
         let (rid1, rec1) = make_route_record_with_model("r1:GET", &route_uri, "Item");
         let (rid2, rec2) = make_route_record_with_model("r2:GET", &route_uri, "Item");
         let mut linked = Linked::default();
+        index_model(&mut linked, "Item", &uri, Position::new(4, 0), false);
         linked.route_index.insert(rid1, vec![rec1]);
         linked.route_index.insert(rid2, vec![rec2]);
         state.linked.store(Arc::new(linked));
@@ -933,6 +985,7 @@ mod tests {
         rec.response_model = None;
         rec.return_annotation = Some("Widget".to_owned());
         let mut linked = Linked::default();
+        index_model(&mut linked, "Widget", &uri, Position::new(0, 0), false);
         linked.route_index.insert(rid, vec![rec]);
         state.linked.store(Arc::new(linked));
 
@@ -962,6 +1015,7 @@ mod tests {
 
         let (rid, rec) = make_route_record_with_model("r:GET", &uri, "AppSettings");
         let mut linked = Linked::default();
+        index_model(&mut linked, "AppSettings", &uri, Position::new(0, 0), true);
         linked.route_index.insert(rid, vec![rec]);
         state.linked.store(Arc::new(linked));
 
@@ -1247,6 +1301,7 @@ mod tests {
         state.file_facts.insert(caller.clone(), caller_facts);
 
         let mut linked = Linked::default();
+        index_model(&mut linked, "Item", &uri, Position::new(12, 0), false);
         linked
             .dep_cycle_map
             .insert(cyc_id.clone(), vec![cyc_id.clone()]);

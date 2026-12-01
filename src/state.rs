@@ -58,6 +58,19 @@ pub struct FileFacts {
     pub security_scheme_sites: Vec<SecuritySchemeSite>,
     /// Classes with bases that are not direct model subclasses; candidates for transitive models.
     pub derived_classes: Vec<DerivedClassFact>,
+    /// Module-level names assigned exactly once to a plain string literal.
+    pub module_consts: HashMap<String, String>,
+    /// Names listed in a module-level `__all__` list/tuple literal.
+    pub dunder_all: Vec<String>,
+    /// Route index (into `routes`) → path expression pieces naming imported constants or
+    /// settings attributes; the linker folds them across files.
+    pub route_path_parts: HashMap<usize, Vec<PrefixPart>>,
+    /// Module-level `name = Class(...)` bindings: name → class name. Together with
+    /// `class_str_attrs` these resolve `settings.X` where `settings = Settings()` lives in
+    /// another file.
+    pub module_instances: HashMap<String, String>,
+    /// Classes defined once in this file that have string-literal class attributes or bases.
+    pub class_str_attrs: HashMap<String, ClassStrAttrs>,
 }
 
 impl FileFacts {
@@ -91,8 +104,22 @@ impl FileFacts {
             plain_typed_params: vec![],
             security_scheme_sites: vec![],
             derived_classes: vec![],
+            module_consts: HashMap::new(),
+            dunder_all: vec![],
+            route_path_parts: HashMap::new(),
+            module_instances: HashMap::new(),
+            class_str_attrs: HashMap::new(),
         }
     }
+}
+
+/// Class-level string defaults of one class (`API_V1_STR: str = "/api/v1"`, or
+/// `Field("/api/v1")` / `Field(default="/api/v1")`) and its direct base class names.
+/// The value is the declared default; an environment override cannot be known statically.
+#[derive(Debug, Clone, Default)]
+pub struct ClassStrAttrs {
+    pub bases: Vec<String>,
+    pub attrs: HashMap<String, String>,
 }
 
 /// A recognized OAuth2 security scheme site — e.g. `OAuth2PasswordBearer(tokenUrl="token")`.
@@ -161,6 +188,8 @@ pub struct RouterDecl {
     pub dependencies: Vec<String>,
     /// Enclosing function name when declared inside a function; `None` at module level.
     pub scope: Option<String>,
+    /// Prefix expression naming imported constants / settings attributes; the linker folds it.
+    pub prefix_parts: Option<Vec<PrefixPart>>,
     pub range: Range,
 }
 
@@ -178,6 +207,9 @@ pub struct IncludeCall {
     pub mount_name: Option<String>,
     /// Enclosing function name when the call is inside a function; `None` at module level.
     pub scope: Option<String>,
+    /// Prefix expression the parser could not fold alone because it names imported constants
+    /// (`f"{API}/v1"`, `API + "/v1"`); the linker resolves the names across files.
+    pub prefix_parts: Option<Vec<PrefixPart>>,
     pub range: Range,
 }
 
@@ -186,6 +218,14 @@ pub enum PrefixValue {
     Literal(String),
     #[default]
     Unresolved,
+}
+
+/// One piece of a not-yet-folded prefix expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixPart {
+    Lit(String),
+    /// An imported name (`API_PREFIX`, `consts.API_PREFIX`) holding a string constant.
+    Name(String),
 }
 
 /// Edit that inserts a new handler parameter named by the caller: insert
@@ -239,6 +279,15 @@ pub struct RouteFact {
     pub block_range: Range,
     pub operation_id: Option<String>,
     pub operation_id_range: Option<Range>,
+    /// `summary=` string literal of the route decorator.
+    pub summary: Option<String>,
+    /// What FastAPI shows as the description: the decorator's `description=` literal, or
+    /// (when absent) the first paragraph of the handler docstring.
+    pub description: Option<String>,
+    /// `deprecated=True`.
+    pub deprecated: bool,
+    /// `include_in_schema=False`.
+    pub hidden_from_schema: bool,
     pub tags: Vec<String>,
     /// Handler params whose default is `Query()/Body()/Header()/Cookie()/...`.
     pub param_markers: Vec<ParamMarker>,
@@ -394,6 +443,8 @@ pub struct MiddlewareCall {
     pub kwargs_start: Option<Position>,
     /// Kwarg names already written in this call, for filtering.
     pub present_kwargs: Vec<String>,
+    /// Enclosing function (`Class.method` inside a class) when the call sits in a function.
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -720,9 +771,21 @@ pub struct Linked {
     /// (dynamic expression, loop variable, attribute chain with no known binding).
     /// Suppresses `route/router-not-included` workspace-wide (REQ-DIAG-08).
     pub has_unresolved_include: bool,
+    /// Last dotted segment of every include target that could not be bound (the name a
+    /// router must carry to be that target). Narrows the `route/router-not-included`
+    /// suppression: only same-named routers (and class/function-local ones) are silenced.
+    pub unresolved_include_names: std::collections::HashSet<String>,
     /// True when at least one `mount(...)` target is not a workspace-defined app/router
     /// (library app, imported ASGI app). Gates `url/unknown-name` (REQ-DIAG-06).
     pub unresolvable_mounts: bool,
+    /// True when at least one route record is `Unresolved` for an app-reachable or undeclared
+    /// receiver (not a test fixture/parameter receiver). Gates `oauth2/*` and `test/unknown-path`
+    /// (REQ-DIAG-21): an unlinked route may be the one a reference points at.
+    pub has_unresolved_routes: bool,
+    /// Include-binding index of this link (import chains, declarations by file). Lets
+    /// go-to-definition on an include target bind without rebuilding the context per request.
+    /// `None` for hand-built snapshots.
+    pub link_ctx: Option<Arc<crate::linking::LinkContext>>,
 }
 
 // ── WorkspaceState ────────────────────────────────────────────────────────────

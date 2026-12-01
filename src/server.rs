@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower_lsp_server::jsonrpc::{Error, Result};
 #[allow(unused_imports)]
 use tower_lsp_server::ls_types::*;
@@ -13,6 +14,7 @@ use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 use crate::config;
 use crate::offset::Encoding;
 use crate::state::{Linked, WorkspaceState};
+use crate::uri::{JsonSlot, is_uri_key};
 
 /// Commands advertised in `executeCommandProvider` and handled by `execute_command`.
 const COMMAND_OPEN_FILE_AT: &str = "fastapi-lsp.openFileAt";
@@ -25,8 +27,16 @@ const LOCATION_COMMANDS: &[&str] = &[
     "fastapi-lsp.depOverrides",
 ];
 
-/// Longest a request waits for the initial scan before answering from a partial index.
+/// Requests wait for the initial scan until this long after server start, then answer from a
+/// partial index. One deadline for the session, not per request (M2).
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Messages handled concurrently. Requests waiting for the scan hold a slot each; a small
+/// limit would stop the server from reading `shutdown`, `$/cancelRequest` or edits (M2).
+const MAX_CONCURRENCY: usize = 64;
+
+/// Files whose diagnostics are computed per blocking task in `publish_all`.
+const PUBLISH_BATCH: usize = 32;
 
 /// Maximum number of entries offered in a `window/showMessageRequest` location picker.
 const MAX_PICKER_ENTRIES: usize = 30;
@@ -49,8 +59,32 @@ struct Session {
     shutdown_requested: AtomicBool,
     /// Digest of the last linked snapshot that refreshes were sent for.
     linked_digest: AtomicU64,
-    /// True once the initial scan and its first relink finished (or there is nothing to scan).
+    /// True while no scan is running: the index is complete (or there is nothing to scan).
     ready: tokio::sync::watch::Sender<bool>,
+    /// Scans not finished yet. Starts at 1 for the initial scan, so requests that arrive
+    /// before `initialized` wait as well; readiness flips only when the count drops to 0 (M4).
+    pending_scans: AtomicUsize,
+    /// Requests stop waiting for readiness at this instant (M2).
+    ready_deadline: std::time::Instant,
+    /// Set by `shutdown` and `exit`: background work stops at its next check (M3).
+    cancel: tokio::sync::watch::Sender<bool>,
+    /// Asks the debouncer, the only publisher, for a full publish after a scan finished.
+    publish_request: tokio::sync::Notify,
+    /// Generation that the last full publish computed; equal generation → nothing to redo.
+    published_gen: AtomicU64,
+    /// Generation the current linked snapshot was built from (at least).
+    linked_gen: AtomicU64,
+    /// Client spelling of each file URI it sent in a form other than the canonical one
+    /// (canonical → client). Outgoing messages use the client's spelling (H4).
+    client_uris: DashMap<String, String>,
+    /// Spellings the client stopped using while they still showed diagnostics.
+    retired_spellings: std::sync::Mutex<Vec<String>>,
+    /// Open documents outside the workspace (libraries, ignored directories): their text is
+    /// tracked for edits but never indexed, linked or diagnosed (M8).
+    library_docs: DashMap<Uri, String>,
+    /// Held by config writers and by `willRenameFiles`, whose config read must not lose
+    /// against a queued writer (L6).
+    config_gate: tokio::sync::Mutex<()>,
 }
 
 impl Session {
@@ -63,27 +97,82 @@ impl Session {
             shutdown_requested: AtomicBool::new(false),
             linked_digest: AtomicU64::new(0),
             ready: tokio::sync::watch::channel(false).0,
+            pending_scans: AtomicUsize::new(1),
+            ready_deadline: std::time::Instant::now() + READY_TIMEOUT,
+            cancel: tokio::sync::watch::channel(false).0,
+            publish_request: tokio::sync::Notify::new(),
+            published_gen: AtomicU64::new(u64::MAX),
+            linked_gen: AtomicU64::new(u64::MAX),
+            client_uris: DashMap::new(),
+            retired_spellings: std::sync::Mutex::new(Vec::new()),
+            library_docs: DashMap::new(),
+            config_gate: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn mark_ready(&self) {
-        self.ready.send_replace(true);
+    /// A scan starts: the index is incomplete until every pending scan finished.
+    fn begin_scan(&self) {
+        self.pending_scans.fetch_add(1, Ordering::SeqCst);
+        self.ready.send_replace(false);
+    }
+
+    /// A scan finished; the last one marks the session ready and asks for a full publish.
+    fn end_scan(&self) {
+        let previous = self
+            .pending_scans
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if previous <= 1 {
+            self.ready.send_replace(true);
+            self.publish_request.notify_one();
+        }
     }
 
     fn is_ready(&self) -> bool {
         *self.ready.borrow()
     }
 
-    /// Wait until the initial scan is complete; false when `limit` elapsed first.
-    async fn wait_ready(&self, limit: std::time::Duration) -> bool {
-        let mut rx = self.ready.subscribe();
-        tokio::time::timeout(limit, rx.wait_for(|r| *r))
-            .await
-            .is_ok_and(|r| r.is_ok())
+    fn cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    async fn cancelled(&self) {
+        let mut rx = self.cancel.subscribe();
+        let _ = rx.wait_for(|c| *c).await;
+    }
+
+    /// Wait until no scan is running; false when the session deadline passed or the server
+    /// is shutting down first. Never holds any lock while waiting.
+    async fn wait_ready(&self) -> bool {
+        if self.is_ready() {
+            return true;
+        }
+        let mut ready = self.ready.subscribe();
+        let deadline = tokio::time::Instant::from_std(self.ready_deadline);
+        tokio::select! {
+            r = ready.wait_for(|r| *r) => r.is_ok(),
+            _ = tokio::time::sleep_until(deadline) => false,
+            _ = self.cancelled() => false,
+        }
     }
 
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True when `path` lies below one of the current workspace roots.
+    fn covers(&self, path: &Path) -> bool {
+        self.roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| path.starts_with(r))
     }
 
     fn overlay(&self) -> serde_json::Value {
@@ -96,6 +185,101 @@ impl Session {
     fn merge_overlay(&self, patch: serde_json::Value) {
         let mut overlay = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         config::deep_merge(&mut overlay, patch);
+    }
+
+    /// Client → server message body: every file URI becomes the canonical spelling the index
+    /// is keyed by, remembering the client's own spelling; `exit` cancels background work.
+    /// `None` when the body needs no change.
+    fn canonicalize_incoming(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let mut exit = false;
+        let out = crate::uri::rewrite_json_strings(
+            body,
+            |slot| matches!(slot, JsonSlot::ValueOf(k) if is_uri_key(k) || *k == "method"),
+            |slot, s| {
+                if let JsonSlot::ValueOf("method") = slot {
+                    exit |= s == "exit";
+                    return None;
+                }
+                let canonical = crate::uri::canonical_file_uri(s)?;
+                if canonical == s {
+                    if !self.client_uris.is_empty()
+                        && let Some((_, old)) = self.client_uris.remove(s)
+                    {
+                        self.retire_spelling(&canonical, old);
+                    }
+                    return None;
+                }
+                let old = self.client_uris.insert(canonical.clone(), s.to_owned());
+                if old.as_deref() != Some(s) {
+                    let old = old.unwrap_or_else(|| canonical.clone());
+                    self.retire_spelling(&canonical, old);
+                }
+                Some(canonical)
+            },
+        );
+        if exit {
+            self.cancel();
+        }
+        out
+    }
+
+    /// The client switched to another spelling of `canonical`. If diagnostics were shown
+    /// under the old one, a client that does not normalize URIs keeps them as a second,
+    /// stale entry: queue an empty publish for the old spelling.
+    fn retire_spelling(&self, canonical: &str, old: String) {
+        let shown = canonical
+            .parse::<Uri>()
+            .ok()
+            .and_then(|uri| self.published.get(&uri).map(|hash| *hash))
+            .is_some_and(|hash| hash != diag_hash(&[]));
+        if shown {
+            self.retired_spellings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(old);
+        }
+    }
+
+    /// Empty `publishDiagnostics` bodies for retired spellings, to send before the next frame.
+    fn take_retired_clears(&self) -> Vec<Vec<u8>> {
+        let retired = std::mem::take(
+            &mut *self
+                .retired_spellings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        retired
+            .into_iter()
+            .map(|uri| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": []},
+                })
+                .to_string()
+                .into_bytes()
+            })
+            .collect()
+    }
+
+    /// Server → client message body: canonical file URIs go back out in the spelling the
+    /// client used for them (publishDiagnostics, locations, workspace edits, showDocument).
+    fn restore_outgoing(&self, body: &[u8]) -> Option<Vec<u8>> {
+        if self.client_uris.is_empty() {
+            return None;
+        }
+        crate::uri::rewrite_json_strings(
+            body,
+            |slot| match slot {
+                JsonSlot::Key => true,
+                JsonSlot::ValueOf(k) => is_uri_key(k),
+            },
+            |_, s| {
+                s.starts_with("file:")
+                    .then(|| self.client_uris.get(s).map(|c| c.clone()))
+                    .flatten()
+            },
+        )
     }
 }
 
@@ -143,8 +327,24 @@ async fn is_excluded_uri(state: &WorkspaceState, session: &Session, uri: &Uri) -
     let Some(path) = crate::uri::uri_to_path(uri) else {
         return true;
     };
-    let scan_ignore = state.config.read().await.scan_ignore.clone();
-    is_excluded(&path, &session.roots(), &scan_ignore)
+    let cfg = state.config.read().await;
+    is_excluded(&path, &session.roots(), &cfg.scan_ignore)
+}
+
+/// A file opened from outside the workspace or below an ignored directory (site-packages,
+/// `.venv`, …): read-only library text that is never indexed or diagnosed (M8). Without any
+/// workspace root every file is a workspace file (single-file mode), and non-file URIs are
+/// indexed as before.
+async fn is_library(state: &WorkspaceState, session: &Session, uri: &Uri) -> bool {
+    let Some(path) = crate::uri::uri_to_path(uri) else {
+        return false;
+    };
+    let roots = session.roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let cfg = state.config.read().await;
+    is_excluded(&path, &roots, &cfg.scan_ignore)
 }
 
 /// Config values that change what pass-1 extraction produces (need a rescan when they change).
@@ -159,6 +359,7 @@ fn parse_affecting(cfg: &config::ResolvedConfig) -> (Vec<String>, Vec<String>, V
 /// Reload config from disk plus the session overlay. Returns true when a parse-affecting key
 /// changed and the workspace must be rescanned.
 async fn reload_config(state: &WorkspaceState, session: &Session) -> bool {
+    let _writer = session.config_gate.lock().await;
     let (root, old_key) = {
         let cfg = state.config.read().await;
         (cfg.workspace_root.clone(), parse_affecting(&cfg))
@@ -179,6 +380,7 @@ async fn reload_config(state: &WorkspaceState, session: &Session) -> bool {
 }
 
 fn spawn_rescan(state: &Arc<WorkspaceState>, client: &Client, session: &Arc<Session>) {
+    session.begin_scan();
     let (state, client, session) = (state.clone(), client.clone(), session.clone());
     tokio::spawn(async move {
         let roots = session.roots();
@@ -186,10 +388,35 @@ fn spawn_rescan(state: &Arc<WorkspaceState>, client: &Client, session: &Arc<Sess
     });
 }
 
+/// Apply one didChange batch to `text` in order (REQ-ARCH-03).
+fn apply_content_changes(
+    mut text: String,
+    changes: Vec<TextDocumentContentChangeEvent>,
+    enc: Encoding,
+) -> String {
+    for change in changes {
+        let Some(range) = change.range else {
+            text = change.text;
+            continue;
+        };
+        let src = text.as_bytes();
+        let start = crate::offset::position_to_offset(src, range.start, enc);
+        let end = crate::offset::position_to_offset(src, range.end, enc);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            tracing::warn!("did_change: client sent inverted range, swapping to avoid panic");
+            (end, start)
+        };
+        text.replace_range(start..end, &change.text);
+    }
+    text
+}
+
 impl FastApiLsp {
     /// Await any in-flight notification for `uri` (P5), then report whether the feature is on.
     async fn gate(&self, uri: Option<&Uri>, on: fn(&config::FeatureToggles) -> bool) -> bool {
-        self.session.wait_ready(READY_TIMEOUT).await;
+        self.session.wait_ready().await;
         if let Some(uri) = uri {
             let lock = self.state.doc_locks.get(uri).map(|e| e.clone());
             if let Some(lock) = lock {
@@ -221,23 +448,34 @@ impl FastApiLsp {
         }
         let show_doc = self.state.show_document_supported.load(Ordering::Relaxed);
         if !show_doc {
-            let list: Vec<String> = locations
-                .iter()
-                .enumerate()
-                .map(|(i, l)| location_title(i, l))
-                .collect();
-            self.client
-                .log_message(
-                    MessageType::INFO,
-                    format!("fastapi-lsp: locations:\n{}", list.join("\n")),
-                )
-                .await;
+            self.show_locations_message(&locations).await;
             return;
         }
         if locations.len() == 1 {
-            self.show_location(&locations[0]).await;
+            if !self.show_location(&locations[0]).await {
+                self.show_locations_message(&locations).await;
+            }
             return;
         }
+        self.show_locations_picker(locations).await;
+    }
+
+    /// Fallback for clients without `window/showDocument`: list the locations in a message.
+    async fn show_locations_message(&self, locations: &[Location]) {
+        let list: Vec<String> = locations
+            .iter()
+            .take(MAX_PICKER_ENTRIES)
+            .map(|l| format!("{}:{}", l.uri.as_str(), l.range.start.line + 1))
+            .collect();
+        let more = locations.len().saturating_sub(list.len());
+        let mut text = format!("fastapi-lsp: locations:\n{}", list.join("\n"));
+        if more > 0 {
+            text.push_str(&format!("\n… and {more} more"));
+        }
+        self.client.show_message(MessageType::INFO, text).await;
+    }
+
+    async fn show_locations_picker(&self, locations: Vec<Location>) {
         let actions: Vec<MessageActionItem> = locations
             .iter()
             .take(MAX_PICKER_ENTRIES)
@@ -287,18 +525,64 @@ fn location_title(index: usize, loc: &Location) -> String {
     format!("{}. {}:{}", index + 1, file, loc.range.start.line + 1)
 }
 
-/// Locations from command arguments: `[ [loc...] ]` or `[uri, position, [loc...]]`.
-fn parse_locations(args: &[serde_json::Value]) -> Vec<Location> {
+/// Locations from command arguments, as emitted by the code lenses: `[ [Location...] ]`
+/// (also accepted: `[uri, position, [Location...]]`). Every element must be a valid
+/// `Location`; anything else is a descriptive error rather than a silent no-op.
+fn parse_locations(
+    command: &str,
+    args: &[serde_json::Value],
+) -> std::result::Result<Vec<Location>, String> {
     let list = match args {
+        [] => {
+            return Err(format!(
+                "{command}: missing arguments, expected [[Location, ...]]"
+            ));
+        }
         [first, ..] if first.is_array() => first,
         [_, _, third, ..] if third.is_array() => third,
-        _ => return vec![],
+        _ => {
+            return Err(format!(
+                "{command}: malformed arguments, expected an array of Location objects as the first argument"
+            ));
+        }
     };
     list.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .enumerate()
+        .map(|(i, v)| {
+            serde_json::from_value::<Location>(v.clone()).map_err(|e| {
+                format!("{command}: argument element {i} is not a valid Location: {e}")
+            })
+        })
         .collect()
+}
+
+/// `[uri, line]` arguments of `fastapi-lsp.openFileAt`.
+fn parse_open_file_at(args: &[serde_json::Value]) -> std::result::Result<Location, String> {
+    let cmd = COMMAND_OPEN_FILE_AT;
+    let uri_str = args
+        .first()
+        .ok_or_else(|| format!("{cmd}: missing arguments, expected [uri, line]"))?
+        .as_str()
+        .ok_or_else(|| format!("{cmd}: first argument must be a URI string"))?;
+    let canonical = crate::uri::canonical_file_uri(uri_str);
+    let uri = canonical
+        .as_deref()
+        .unwrap_or(uri_str)
+        .parse::<Uri>()
+        .map_err(|e| format!("{cmd}: invalid URI {uri_str:?}: {e}"))?;
+    let line = args
+        .get(1)
+        .ok_or_else(|| format!("{cmd}: missing line argument, expected [uri, line]"))?
+        .as_u64()
+        .and_then(|l| u32::try_from(l).ok())
+        .ok_or_else(|| format!("{cmd}: line must be a non-negative integer"))?;
+    let at = Position::new(line, 0);
+    Ok(Location {
+        uri,
+        range: Range { start: at, end: at },
+    })
 }
 
 impl LanguageServer for FastApiLsp {
@@ -324,6 +608,7 @@ impl LanguageServer for FastApiLsp {
             .unwrap_or_else(|e| e.into_inner()) = overlay.clone();
 
         if let Some(root) = roots.first().cloned() {
+            let _writer = self.session.config_gate.lock().await;
             match tokio::task::spawn_blocking(move || config::load(&root, Some(overlay))).await {
                 Ok(cfg) => *self.state.config.write().await = cfg,
                 Err(e) => tracing::error!("initialize: config::load panicked: {e}"),
@@ -483,15 +768,16 @@ impl LanguageServer for FastApiLsp {
             start_native_watcher(state.clone(), client.clone(), session.clone());
         }
 
-        // Start the debounce linker task (REQ-ARCH-04)
-        let debounce_state = state.clone();
-        let debounce_client = client.clone();
-        let debounce_session = session.clone();
-        tokio::spawn(async move {
-            debounce_linker(debounce_state, debounce_client, debounce_session).await;
-        });
+        // Start the debounce linker task (REQ-ARCH-04); it is the only diagnostics publisher.
+        {
+            let (state, client, session) = (state.clone(), client.clone(), session.clone());
+            spawn_supervised("debounce linker", session.clone(), move || {
+                debounce_linker(state.clone(), client.clone(), session.clone())
+            });
+        }
 
-        // Background workspace scan (REQ-ARCH-11: returns before scan finishes)
+        // Background workspace scan (REQ-ARCH-11: returns before scan finishes). It is the
+        // scan that `Session::new` already counts as pending.
         tokio::spawn(async move {
             let roots = session.roots();
             scan_workspace(&state, &client, &session, roots, false).await;
@@ -502,6 +788,7 @@ impl LanguageServer for FastApiLsp {
         self.session
             .shutdown_requested
             .store(true, Ordering::SeqCst);
+        self.session.cancel();
         Ok(())
     }
 
@@ -511,30 +798,34 @@ impl LanguageServer for FastApiLsp {
         let lock = self.state.doc_lock(&uri);
         let _guard = lock.lock().await;
 
-        // Indexing mid-scan would bump the generation and discard the scan's first link, and
-        // diagnostics before the scan finished would be false positives; the scan publishes
-        // open documents itself when it completes.
-        self.session.wait_ready(READY_TIMEOUT).await;
         self.state
             .doc_versions
             .insert(uri.clone(), params.text_document.version as i64);
+        if is_library(&self.state, &self.session, &uri).await {
+            self.session.library_docs.insert(uri, text);
+            return;
+        }
+        // Applied right away, even mid-scan (M2); only the publish waits for the index: the
+        // debouncer publishes every open document when the scan completes.
         self.state.open_docs.insert(uri.clone());
         self.state.file_sources.insert(uri.clone(), text.clone());
         index_text_document(&self.state, &uri, text).await;
-        let (env_ignore, enabled) = {
-            let cfg = self.state.config.read().await;
-            (cfg.env_ignore.clone(), cfg.features.diagnostics)
-        };
-        publish_uri(
-            &self.client,
-            &self.state,
-            &self.session,
-            &uri,
-            &env_ignore,
-            enabled,
-            true,
-        )
-        .await;
+        if self.session.is_ready() {
+            let (env_ignore, enabled) = {
+                let cfg = self.state.config.read().await;
+                (cfg.env_ignore.clone(), cfg.features.diagnostics)
+            };
+            publish_uri(
+                &self.client,
+                &self.state,
+                &self.session,
+                &uri,
+                env_ignore,
+                enabled,
+                true,
+            )
+            .await;
+        }
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -542,7 +833,6 @@ impl LanguageServer for FastApiLsp {
         let version = params.text_document.version as i64;
         let lock = self.state.doc_lock(&uri);
         let _guard = lock.lock().await;
-        self.session.wait_ready(READY_TIMEOUT).await;
 
         if let Some(stored) = self.state.doc_versions.get(&uri)
             && version <= *stored
@@ -557,44 +847,18 @@ impl LanguageServer for FastApiLsp {
         }
         self.state.doc_versions.insert(uri.clone(), version);
 
-        // Apply incremental edits in order to the stored source (REQ-ARCH-03)
         let enc = self.state.get_encoding();
-        for change in params.content_changes {
-            let new_text = if let Some(range) = change.range {
-                // Incremental: replace [range.start, range.end) with change.text
-                let current = self
-                    .state
-                    .file_sources
-                    .get(&uri)
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-                let src = current.as_bytes();
-                let start = crate::offset::position_to_offset(src, range.start, enc);
-                let end = crate::offset::position_to_offset(src, range.end, enc);
-                let (start, end) = if start <= end {
-                    (start, end)
-                } else {
-                    tracing::warn!(
-                        "did_change: client sent inverted range, swapping to avoid panic"
-                    );
-                    (end, start)
-                };
-                let mut next = current.clone();
-                next.replace_range(start..end, &change.text);
-                next
-            } else {
-                // Full-text replacement
-                change.text
-            };
-            self.state.file_sources.insert(uri.clone(), new_text);
+        if let Some(mut library) = self.session.library_docs.get_mut(&uri) {
+            let text = std::mem::take(&mut *library);
+            *library = apply_content_changes(text, params.content_changes, enc);
+            return;
         }
-
-        let text = self
-            .state
-            .file_sources
-            .get(&uri)
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let text = {
+            let mut entry = self.state.file_sources.entry(uri.clone()).or_default();
+            let current = std::mem::take(&mut *entry);
+            *entry = apply_content_changes(current, params.content_changes, enc);
+            entry.clone()
+        };
         index_text_document(&self.state, &uri, text).await;
         // Debounce task will relink and publish after 300ms (REQ-ARCH-04)
     }
@@ -603,6 +867,9 @@ impl LanguageServer for FastApiLsp {
         let uri = params.text_document.uri;
         let lock = self.state.doc_lock(&uri);
         let _guard = lock.lock().await;
+        if self.session.library_docs.contains_key(&uri) {
+            return;
+        }
 
         // Save notifications carry no text (includeText is off): refresh from disk.
         if let Some(path) = crate::uri::uri_to_path(&uri) {
@@ -615,21 +882,28 @@ impl LanguageServer for FastApiLsp {
         let lock = self.state.doc_lock(&uri);
         let guard = lock.lock().await;
 
-        self.state.open_docs.remove(&uri);
-        self.state.parse_trees.remove(&uri);
         self.state.doc_versions.remove(&uri);
+        if self.session.library_docs.remove(&uri).is_none() {
+            self.state.open_docs.remove(&uri);
+            self.state.parse_trees.remove(&uri);
 
-        // Library / ignored files opened via goto must not leak into the workspace index (P7).
-        // Everything else is reloaded from disk so unsaved buffer facts do not linger and
-        // `# noqa` keeps its source text (P11).
-        match crate::uri::uri_to_path(&uri) {
-            Some(path) if !is_excluded_uri(&self.state, &self.session, &uri).await => {
-                reload_from_disk(&self.state, &uri, &path).await;
+            // Files outside the index (no path, or excluded) must not leak into it (P7).
+            // Everything else is reloaded from disk so unsaved buffer facts do not linger and
+            // `# noqa` keeps its source text (P11).
+            match crate::uri::uri_to_path(&uri) {
+                Some(path) if !is_excluded_uri(&self.state, &self.session, &uri).await => {
+                    reload_from_disk(&self.state, &uri, &path).await;
+                }
+                _ => evict_file(&self.state, &uri),
             }
-            _ => evict_file(&self.state, &uri),
         }
         drop(guard);
-        self.state.doc_locks.remove(&uri);
+        drop(lock);
+        // A didOpen/didChange queued behind this close still holds the lock's Arc: keep the
+        // entry then, or the next notification would create a second, unrelated lock (L2).
+        self.state
+            .doc_locks
+            .remove_if(&uri, |_, lock| Arc::strong_count(lock) == 1);
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -670,9 +944,13 @@ impl LanguageServer for FastApiLsp {
             }
         }
         if !removed.is_empty() {
-            evict_under(&self.state, &removed);
+            // Running scans skip the removed folders from here on and reconcile again when
+            // they finish; the relink this triggers publishes empty sets for evicted files.
+            evict_under(&self.state, &self.session, &removed);
+            reconcile_scope(&self.state, &self.session).await;
         }
         if !added.is_empty() {
+            self.session.begin_scan();
             let (state, client, session) = (
                 self.state.clone(),
                 self.client.clone(),
@@ -959,10 +1237,22 @@ impl LanguageServer for FastApiLsp {
             .iter()
             .filter_map(|f| Some((f.old_uri.parse().ok()?, f.new_uri.parse().ok()?)))
             .collect();
-        Ok(crate::features::will_rename::will_rename_files(
-            &self.state,
-            &renames,
-        ))
+        // No config writer can hold or queue on the config lock while the gate is held, so
+        // the feature's non-blocking config read succeeds; the template-root walk and file
+        // reads run on the blocking pool (L6).
+        let _no_writer = self.session.config_gate.lock().await;
+        let state = self.state.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::features::will_rename::will_rename_files(&state, &renames)
+        })
+        .await
+        {
+            Ok(edit) => Ok(edit),
+            Err(e) => {
+                tracing::error!("willRenameFiles panicked: {}", panic_message(e));
+                Err(Error::internal_error())
+            }
+        }
     }
 
     async fn document_highlight(
@@ -1002,50 +1292,21 @@ impl LanguageServer for FastApiLsp {
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<LSPAny>> {
         let command = params.command.as_str();
         match command {
-            COMMAND_SHOW_TEST_REFS => {
-                // Argument is a JSON array of route_id strings
-                let route_ids: Vec<String> = params
-                    .arguments
-                    .first()
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let locations: Vec<Location> = {
-                    let linked = self.state.linked.load();
-                    route_ids
-                        .iter()
-                        .filter_map(|id| linked.test_refs.get(&crate::state::RouteId(id.clone())))
-                        .flatten()
-                        .map(|site| Location {
-                            uri: site.location.uri.clone(),
-                            range: site.location.range,
-                        })
-                        .collect()
-                };
+            COMMAND_OPEN_FILE_AT => {
+                let loc = parse_open_file_at(&params.arguments).map_err(Error::invalid_params)?;
+                self.show_locations(vec![loc]).await;
+                Ok(None)
+            }
+            COMMAND_SHOW_TEST_REFS | COMMAND_SHOW_LOCATIONS => {
+                let locations =
+                    parse_locations(command, &params.arguments).map_err(Error::invalid_params)?;
                 self.show_locations(locations).await;
                 Ok(None)
             }
-            COMMAND_OPEN_FILE_AT => {
-                let args = &params.arguments;
-                let uri_str = args.first().and_then(|v| v.as_str()).unwrap_or("");
-                let line = args.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                if let Ok(uri) = uri_str.parse::<Uri>() {
-                    let at = Position::new(line, 0);
-                    self.show_location(&Location {
-                        uri,
-                        range: Range { start: at, end: at },
-                    })
-                    .await;
-                }
-                Ok(None)
-            }
-            COMMAND_SHOW_LOCATIONS => {
-                self.show_locations(parse_locations(&params.arguments))
-                    .await;
-                Ok(None)
-            }
             c if LOCATION_COMMANDS.contains(&c) => {
-                self.show_locations(parse_locations(&params.arguments))
-                    .await;
+                let locations =
+                    parse_locations(c, &params.arguments).map_err(Error::invalid_params)?;
+                self.show_locations(locations).await;
                 Ok(None)
             }
             other => Err(Error::invalid_params(format!("unknown command: {other}"))),
@@ -1204,7 +1465,10 @@ pub(crate) fn is_test_file(uri: &Uri, root: &Path) -> bool {
 /// Lexically scan a template file for url_for/url_path_for sites (REQ-TPL-06).
 /// Runs synchronously (no tree-sitter) — template files use a narrow text scan.
 fn index_template_file(state: &WorkspaceState, uri: &Uri, src: &[u8]) {
-    let sites = crate::parsing::templates::scan_url_for_sites_enc(src, state.get_encoding());
+    let enc = state.get_encoding();
+    let sites = crate::offset::with_line_index(src, || {
+        crate::parsing::templates::scan_url_for_sites_enc(src, enc)
+    });
     state.template_facts.insert(uri.clone(), sites);
     state.bump_generation();
 }
@@ -1219,17 +1483,20 @@ pub(crate) fn extract_all_facts(
     client_fixtures: &[String],
     enc: crate::offset::Encoding,
 ) -> crate::state::FileFacts {
-    let mut facts = crate::parsing::routes::extract(src, tree, uri, enc);
-    crate::parsing::deps::extract(src, tree, &mut facts, enc);
-    crate::parsing::models::extract(src, tree, &mut facts, enc);
-    crate::parsing::templates::extract(src, tree, &mut facts, enc);
-    crate::parsing::middleware::extract(src, tree, &mut facts, enc);
-    crate::parsing::clients::extract(src, tree, &mut facts, is_test, client_fixtures, enc);
-    crate::parsing::url_for::extract(src, tree, &mut facts, enc);
-    crate::parsing::env::extract(src, tree, &mut facts, enc);
-    crate::parsing::annotated::extract(src, tree, &mut facts, enc);
-    crate::parsing::security::extract(src, tree, &mut facts, enc);
-    facts
+    // Every extractor converts node offsets of this one buffer: index its lines once.
+    crate::offset::with_line_index(src, || {
+        let mut facts = crate::parsing::routes::extract(src, tree, uri, enc);
+        crate::parsing::deps::extract(src, tree, &mut facts, enc);
+        crate::parsing::models::extract(src, tree, &mut facts, enc);
+        crate::parsing::templates::extract(src, tree, &mut facts, enc);
+        crate::parsing::middleware::extract(src, tree, &mut facts, enc);
+        crate::parsing::clients::extract(src, tree, &mut facts, is_test, client_fixtures, enc);
+        crate::parsing::url_for::extract(src, tree, &mut facts, enc);
+        crate::parsing::env::extract(src, tree, &mut facts, enc);
+        crate::parsing::annotated::extract(src, tree, &mut facts, enc);
+        crate::parsing::security::extract(src, tree, &mut facts, enc);
+        facts
+    })
 }
 
 /// Route an open/changed document's text to the correct index by filename.
@@ -1257,23 +1524,80 @@ fn evict_file(state: &WorkspaceState, uri: &Uri) {
     state.bump_generation();
 }
 
-/// Evict every closed file that lives below one of `roots` (removed workspace folders).
-fn evict_under(state: &WorkspaceState, roots: &[PathBuf]) {
-    let uris: HashSet<Uri> = state
+/// Evict every closed file below one of `removed` (workspace folders that went away) that no
+/// remaining root still covers.
+fn evict_under(state: &WorkspaceState, session: &Session, removed: &[PathBuf]) {
+    for uri in indexed_uris(state) {
+        if state.open_docs.contains(&uri) {
+            continue;
+        }
+        if crate::uri::uri_to_path(&uri)
+            .is_some_and(|p| removed.iter().any(|r| p.starts_with(r)) && !session.covers(&p))
+        {
+            evict_file(state, &uri);
+        }
+    }
+}
+
+/// Every URI with an entry in a per-file store.
+fn indexed_uris(state: &WorkspaceState) -> HashSet<Uri> {
+    state
         .file_facts
         .iter()
         .map(|e| e.key().clone())
         .chain(state.template_facts.iter().map(|e| e.key().clone()))
         .chain(state.env_file_entries.iter().map(|e| e.key().clone()))
         .chain(state.file_sources.iter().map(|e| e.key().clone()))
-        .collect();
-    for uri in uris {
-        if state.open_docs.contains(&uri) {
+        .collect()
+}
+
+/// Bring the index in line with the current roots and `scan.ignore` (M4, M8): indexed files
+/// that are now out of scope are evicted (open ones continue as library documents), and
+/// library documents that are now in scope are indexed as workspace documents.
+async fn reconcile_scope(state: &WorkspaceState, session: &Session) {
+    let roots = session.roots();
+    if roots.is_empty() {
+        return; // single-file mode: nothing is a library file
+    }
+    let scan_ignore = state.config.read().await.scan_ignore.clone();
+    let out_of_scope = |uri: &Uri| {
+        crate::uri::uri_to_path(uri).is_some_and(|p| is_excluded(&p, &roots, &scan_ignore))
+    };
+
+    for uri in indexed_uris(state) {
+        if !out_of_scope(&uri) {
             continue;
         }
-        if crate::uri::uri_to_path(&uri).is_some_and(|p| roots.iter().any(|r| p.starts_with(r))) {
-            evict_file(state, &uri);
+        if state.open_docs.contains(&uri) {
+            let lock = state.doc_lock(&uri);
+            let _guard = lock.lock().await;
+            if state.open_docs.remove(&uri).is_some() {
+                let text = state
+                    .file_sources
+                    .get(&uri)
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                session.library_docs.insert(uri.clone(), text);
+            }
         }
+        evict_file(state, &uri);
+    }
+
+    let promote: Vec<Uri> = session
+        .library_docs
+        .iter()
+        .filter(|e| !out_of_scope(e.key()))
+        .map(|e| e.key().clone())
+        .collect();
+    for uri in promote {
+        let lock = state.doc_lock(&uri);
+        let _guard = lock.lock().await;
+        let Some((uri, text)) = session.library_docs.remove(&uri) else {
+            continue;
+        };
+        state.open_docs.insert(uri.clone());
+        state.file_sources.insert(uri.clone(), text.clone());
+        index_text_document(state, &uri, text).await;
     }
 }
 
@@ -1377,47 +1701,136 @@ fn record_published(cache: &DashMap<Uri, u64>, uri: &Uri, diags: &[Diagnostic]) 
     old != new
 }
 
+/// Diagnostics of one file with `# noqa` applied. `None` when a check panicked: the file keeps
+/// its previous set and the publisher carries on (L5).
+fn compute_diagnostics(
+    state: &WorkspaceState,
+    uri: &Uri,
+    env_ignore: &[String],
+) -> Option<Vec<Diagnostic>> {
+    let run = || {
+        let diags = crate::features::diagnostics::compute(state, uri, env_ignore);
+        match state.file_sources.get(uri) {
+            Some(source) => crate::features::diagnostics::apply_noqa(diags, &source),
+            None => diags,
+        }
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .map_err(|p| {
+            tracing::error!(
+                "diagnostics for {} panicked: {}",
+                uri.as_str(),
+                payload_message(p.as_ref())
+            );
+        })
+        .ok()
+}
+
+/// Diagnostics for `uris`, computed on the blocking pool (REQ-ARCH-08); stops at the first
+/// file after cancellation.
+async fn compute_batch(
+    state: &Arc<WorkspaceState>,
+    session: &Arc<Session>,
+    uris: Vec<Uri>,
+    env_ignore: Arc<[String]>,
+    enabled: bool,
+) -> Vec<(Uri, Vec<Diagnostic>)> {
+    if !enabled {
+        return uris.into_iter().map(|u| (u, Vec::new())).collect();
+    }
+    let (state, session) = (state.clone(), session.clone());
+    tokio::task::spawn_blocking(move || {
+        uris.into_iter()
+            .take_while(|_| !session.is_cancelled())
+            .filter_map(|uri| compute_diagnostics(&state, &uri, &env_ignore).map(|d| (uri, d)))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("diagnostics batch failed: {}", panic_message(e));
+        Vec::new()
+    })
+}
+
 /// Publish the diagnostics of one file; unchanged sets are skipped unless `force` (P13).
 async fn publish_uri(
     client: &Client,
-    state: &WorkspaceState,
-    session: &Session,
+    state: &Arc<WorkspaceState>,
+    session: &Arc<Session>,
     uri: &Uri,
-    env_ignore: &[String],
+    env_ignore: Vec<String>,
     enabled: bool,
     force: bool,
 ) {
-    let diags = if enabled {
-        let mut diags = crate::features::diagnostics::compute(state, uri, env_ignore);
-        if let Some(source) = state.file_sources.get(uri) {
-            diags = crate::features::diagnostics::apply_noqa(diags, &source);
+    let batch = compute_batch(
+        state,
+        session,
+        vec![uri.clone()],
+        env_ignore.into(),
+        enabled,
+    );
+    for (uri, diags) in batch.await {
+        if record_published(&session.published, &uri, &diags) || force {
+            client.publish_diagnostics(uri, diags, None).await;
         }
-        diags
-    } else {
-        Vec::new()
-    };
-    if record_published(&session.published, uri, &diags) || force {
-        client.publish_diagnostics(uri.clone(), diags, None).await;
     }
 }
 
 /// Publish every workspace file whose set changed, and an explicit empty set for files that
-/// were published before but have lost their facts (M10).
-async fn publish_all(client: &Client, state: &WorkspaceState, session: &Session) {
-    // Collect URIs first so no map iterator guard is held while compute() re-locks the same
-    // shard or across the publish await (REQ-ARCH-08 deadlock).
+/// were published before but have lost their facts (M10). Skipped when the last full publish
+/// already computed against the current linked snapshot. `force_open` publishes every open
+/// document even when unchanged (after a scan: clients wait for a first publish per file).
+async fn publish_all(
+    client: &Client,
+    state: &Arc<WorkspaceState>,
+    session: &Arc<Session>,
+    force_open: bool,
+) {
+    // Keyed on the snapshot the diagnostics are computed from, not on the newest pass-1
+    // generation: a publish against an older snapshot must not suppress the one that
+    // follows the next relink.
+    let generation = session.linked_gen.load(Ordering::SeqCst);
+    let full = session.published_gen.load(Ordering::SeqCst) != generation;
     let (env_ignore, enabled) = {
         let cfg = state.config.read().await;
-        (cfg.env_ignore.clone(), cfg.features.diagnostics)
+        let env_ignore: Arc<[String]> = cfg.env_ignore.clone().into();
+        (env_ignore, cfg.features.diagnostics)
     };
-    let uris: Vec<Uri> = state.file_facts.iter().map(|e| e.key().clone()).collect();
-    for uri in uris {
-        publish_uri(client, state, session, &uri, &env_ignore, enabled, false).await;
+    // Collect URIs first so no map iterator guard is held while compute() re-locks the same
+    // shard or across the publish await (REQ-ARCH-08 deadlock).
+    let open: HashSet<Uri> = if force_open {
+        state.open_docs.iter().map(|u| u.clone()).collect()
+    } else {
+        HashSet::new()
+    };
+    let mut uris: Vec<Uri> = if full {
+        state.file_facts.iter().map(|e| e.key().clone()).collect()
+    } else {
+        Vec::new()
+    };
+    uris.extend(
+        open.iter()
+            .filter(|u| !full || !state.file_facts.contains_key(*u))
+            .cloned(),
+    );
+    for chunk in uris.chunks(PUBLISH_BATCH) {
+        if session.is_cancelled() {
+            return;
+        }
+        let batch = compute_batch(state, session, chunk.to_vec(), env_ignore.clone(), enabled);
+        for (uri, diags) in batch.await {
+            if record_published(&session.published, &uri, &diags) || open.contains(&uri) {
+                client.publish_diagnostics(uri, diags, None).await;
+            }
+        }
+    }
+    if !full {
+        return;
     }
     let stale: Vec<Uri> = session
         .published
         .iter()
-        .filter(|e| !state.file_facts.contains_key(e.key()))
+        .filter(|e| !state.file_facts.contains_key(e.key()) && !open.contains(e.key()))
         .map(|e| e.key().clone())
         .collect();
     for uri in stale {
@@ -1428,6 +1841,7 @@ async fn publish_all(client: &Client, state: &WorkspaceState, session: &Session)
         }
         session.published.remove(&uri);
     }
+    session.published_gen.store(generation, Ordering::SeqCst);
 }
 
 fn unordered_digest<K: Hash>(items: impl Iterator<Item = (K, usize)>) -> u64 {
@@ -1456,9 +1870,26 @@ fn linked_digest(l: &Linked) -> u64 {
     h.finish()
 }
 
+/// Digest of everything lens and hint positions depend on: the linked data, plus the version
+/// of every open document, because an edit moves the lenses and hints of its own file even
+/// when no key or count changed (M5).
+fn derived_digest(state: &WorkspaceState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    linked_digest(&state.linked.load()).hash(&mut h);
+    unordered_digest(
+        state
+            .doc_versions
+            .iter()
+            .filter(|e| state.open_docs.contains(e.key()))
+            .map(|e| (e.key().clone(), *e.value() as usize)),
+    )
+    .hash(&mut h);
+    h.finish()
+}
+
 /// Ask the client to refresh derived views when the linked data changed (P14).
 fn refresh_derived(state: &WorkspaceState, client: &Client, session: &Session) {
-    let digest = linked_digest(&state.linked.load());
+    let digest = derived_digest(state);
     if session.linked_digest.swap(digest, Ordering::Relaxed) == digest {
         return;
     }
@@ -1476,69 +1907,118 @@ fn refresh_derived(state: &WorkspaceState, client: &Client, session: &Session) {
     }
 }
 
-/// Run the pass-2 linker off the async workers (REQ-ARCH-08).
-async fn relink_blocking(state: &Arc<WorkspaceState>) {
+/// Run the pass-2 linker off the async workers (REQ-ARCH-08) and record the generation the
+/// new snapshot reflects at least.
+async fn relink_blocking(state: &Arc<WorkspaceState>, session: &Session) {
+    let generation = state.current_generation();
     let state = state.clone();
     let handle = tokio::runtime::Handle::current();
-    if let Err(e) =
-        tokio::task::spawn_blocking(move || handle.block_on(crate::linking::relink(&state))).await
+    match tokio::task::spawn_blocking(move || handle.block_on(crate::linking::relink(&state))).await
     {
-        tracing::error!("relink panicked: {e}");
+        Ok(()) => session.linked_gen.store(generation, Ordering::SeqCst),
+        Err(e) => tracing::error!("relink panicked: {}", panic_message(e)),
     }
 }
 
-/// Debounced pass-2 linker: wakes when generation changes, waits 300 ms,
-/// then links if generation hasn't moved again (REQ-ARCH-04).
+/// Debounced pass-2 linker and the only diagnostics publisher: wakes when the generation
+/// changes, waits 300 ms, then links and publishes if the generation has not moved again
+/// (REQ-ARCH-04); publishes everything when a scan finished.
 async fn debounce_linker(state: Arc<WorkspaceState>, client: Client, session: Arc<Session>) {
     let mut rx = state.link_rx.clone();
     let debounce = tokio::time::Duration::from_millis(300);
 
     loop {
-        // Wait for a generation bump
-        if rx.changed().await.is_err() {
-            break;
-        }
-        let seen_gen = *rx.borrow();
-
-        tokio::time::sleep(debounce).await;
-
-        // Still the same generation? Run the link.
-        if state.current_generation() == seen_gen {
-            relink_blocking(&state).await;
-
-            // Skip publish if a new bump arrived during the relink — the next
-            // iteration will relink again and publish a fresh set.
-            if state.current_generation() != seen_gen {
-                continue;
+        tokio::select! {
+            biased;
+            _ = session.cancelled() => break,
+            _ = session.publish_request.notified() => {
+                // The scan relinked before it finished.
+                publish_all(&client, &state, &session, true).await;
+                refresh_derived(&state, &client, &session);
             }
-
-            // The initial scan publishes everything once it completes.
-            if !session.is_ready() {
-                continue;
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let seen_gen = *rx.borrow_and_update();
+                tokio::select! {
+                    _ = tokio::time::sleep(debounce) => {}
+                    _ = session.cancelled() => break,
+                }
+                if state.current_generation() != seen_gen {
+                    continue; // another bump is already queued
+                }
+                if session.linked_gen.load(Ordering::SeqCst) != seen_gen {
+                    relink_blocking(&state, &session).await;
+                }
+                // A newer bump during the relink: the next iteration relinks and publishes.
+                // While a scan runs, its completion publishes instead.
+                if state.current_generation() != seen_gen || !session.is_ready() {
+                    continue;
+                }
+                publish_all(&client, &state, &session, false).await;
+                refresh_derived(&state, &client, &session);
             }
-
-            publish_all(&client, &state, &session).await;
-            refresh_derived(&state, &client, &session);
         }
-        // Generation moved → another bump already queued, loop back
     }
+}
+
+/// Run the task `make` builds; when it panics, log the panic and start it again, so one bad
+/// file cannot silently stop relinking, publishing or file watching for the session (L5).
+fn spawn_supervised<F, Fut>(name: &'static str, session: Arc<Session>, mut make: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match tokio::spawn(make()).await {
+                Err(e) if e.is_panic() && !session.is_cancelled() => {
+                    tracing::error!("{name} panicked, restarting: {}", panic_message(e));
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                _ => break,
+            }
+        }
+    });
+}
+
+fn panic_message(e: tokio::task::JoinError) -> String {
+    match e.try_into_panic() {
+        Ok(payload) => payload_message(payload.as_ref()),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
 /// Fallback file watching for clients without dynamic registration (P6).
 fn start_native_watcher(state: Arc<WorkspaceState>, client: Client, session: Arc<Session>) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     crate::watcher::start(state.clone(), tx);
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let Some(uri) = crate::uri::path_to_uri(&event.path) else {
-                continue;
-            };
-            let change = FileEvent {
-                uri,
-                typ: event.typ,
-            };
-            if handle_watched_file_change(&state, &session, change).await {
-                spawn_rescan(&state, &client, &session);
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    spawn_supervised("file watcher", session.clone(), move || {
+        let (state, client, session, rx) =
+            (state.clone(), client.clone(), session.clone(), rx.clone());
+        async move {
+            let mut rx = rx.lock().await;
+            while let Some(event) = rx.recv().await {
+                let Some(uri) = crate::uri::path_to_uri(&event.path) else {
+                    continue;
+                };
+                let change = FileEvent {
+                    uri,
+                    typ: event.typ,
+                };
+                if handle_watched_file_change(&state, &session, change).await {
+                    spawn_rescan(&state, &client, &session);
+                }
             }
         }
     });
@@ -1556,7 +2036,12 @@ fn start_progress(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let client = client.clone();
     tokio::spawn(async move {
-        let token = NumberOrString::String("fastapi-lsp/scan".to_owned());
+        // Scans can overlap (folder added mid-scan): each report needs its own token.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let token = NumberOrString::String(format!(
+            "fastapi-lsp/scan/{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         if client
             .send_request::<tower_lsp_server::ls_types::request::WorkDoneProgressCreate>(
                 WorkDoneProgressCreateParams {
@@ -1606,6 +2091,7 @@ enum ScanKind {
 }
 
 struct ScanItem {
+    path: PathBuf,
     uri: Uri,
     kind: ScanKind,
     bytes: Vec<u8>,
@@ -1643,15 +2129,22 @@ fn collect_scan_items(roots: &[PathBuf], scan_ignore: &[String]) -> Vec<ScanItem
                 continue;
             };
             if let Ok(bytes) = std::fs::read(path) {
-                items.push(ScanItem { uri, kind, bytes });
+                items.push(ScanItem {
+                    path: path.to_path_buf(),
+                    uri,
+                    kind,
+                    bytes,
+                });
             }
         }
     }
     items
 }
 
-/// Index every file under `roots`. No roots → no scan (P3). With `evict_unseen` (config
-/// rescans) closed files that the walk no longer reaches are dropped from the index.
+/// Index every file under `roots`, then let the session know this scan finished (the last
+/// running scan marks it ready and triggers the publish). No roots → no scan (P3). With
+/// `evict_unseen` (config rescans) closed files that the walk no longer reaches are dropped.
+/// Callers count the scan with `Session::begin_scan`, except the initial one.
 async fn scan_workspace(
     state: &Arc<WorkspaceState>,
     client: &Client,
@@ -1659,26 +2152,47 @@ async fn scan_workspace(
     roots: Vec<PathBuf>,
     evict_unseen: bool,
 ) {
-    if roots.is_empty() {
-        session.mark_ready();
-        return;
+    if !roots.is_empty() && !session.is_cancelled() {
+        scan_roots(state, client, session, roots, evict_unseen).await;
     }
+    session.end_scan();
+}
+
+async fn scan_roots(
+    state: &Arc<WorkspaceState>,
+    client: &Client,
+    session: &Arc<Session>,
+    roots: Vec<PathBuf>,
+    evict_unseen: bool,
+) {
     let scan_ignore = state.config.read().await.scan_ignore.clone();
+    // Dropping the sender (early return) ends the progress report as well.
     let progress = start_progress(state, client);
 
     let items =
         match tokio::task::spawn_blocking(move || collect_scan_items(&roots, &scan_ignore)).await {
             Ok(items) => items,
             Err(e) => {
-                tracing::error!("scan_workspace: walk panicked: {e}");
-                session.mark_ready();
+                tracing::error!("scan_workspace: walk failed: {}", panic_message(e));
                 return;
             }
         };
 
     let mut seen: HashSet<Uri> = HashSet::new();
     for item in items {
-        let ScanItem { uri, kind, bytes } = item;
+        if session.is_cancelled() {
+            return;
+        }
+        let ScanItem {
+            path,
+            uri,
+            kind,
+            bytes,
+        } = item;
+        // Its workspace folder was removed while the scan ran (M4).
+        if !session.covers(&path) {
+            continue;
+        }
         seen.insert(uri.clone());
         if state.open_docs.contains(&uri) {
             // Editor buffer is truth, but config changes (client_fixtures) still re-extract it.
@@ -1703,46 +2217,30 @@ async fn scan_workspace(
     }
 
     if evict_unseen {
-        let stale: HashSet<Uri> = state
-            .file_facts
-            .iter()
-            .map(|e| e.key().clone())
-            .chain(state.template_facts.iter().map(|e| e.key().clone()))
-            .chain(state.env_file_entries.iter().map(|e| e.key().clone()))
-            .chain(state.file_sources.iter().map(|e| e.key().clone()))
-            .filter(|u| !seen.contains(u) && !state.open_docs.contains(u))
-            .collect();
-        for uri in stale {
-            evict_file(state, &uri);
+        for uri in indexed_uris(state) {
+            if !seen.contains(&uri) && !state.open_docs.contains(&uri) {
+                evict_file(state, &uri);
+            }
         }
     }
+    // Folders removed or `scan.ignore` changed mid-scan: drop what is out of scope now.
+    reconcile_scope(state, session).await;
 
     // A concurrent bump (watched file, config change) makes relink discard its snapshot.
     for _ in 0..5 {
+        if session.is_cancelled() {
+            return;
+        }
         let before = state.current_generation();
-        relink_blocking(state).await;
+        relink_blocking(state, session).await;
         if state.current_generation() == before {
             break;
         }
     }
-    session.mark_ready();
 
     if let Some(done) = progress {
         let _ = done.send(());
     }
-
-    // The debouncer fires after the scan's own bumps; its publish is skipped by the
-    // per-URI cache when nothing changed (P13).
-    publish_all(client, state, session).await;
-    let (env_ignore, enabled) = {
-        let cfg = state.config.read().await;
-        (cfg.env_ignore.clone(), cfg.features.diagnostics)
-    };
-    let open: Vec<Uri> = state.open_docs.iter().map(|u| u.clone()).collect();
-    for uri in open {
-        publish_uri(client, state, session, &uri, &env_ignore, enabled, true).await;
-    }
-    refresh_derived(state, client, session);
 }
 
 pub fn is_env_filename(filename: &str) -> bool {
@@ -1792,17 +2290,113 @@ pub async fn run(tcp: Option<(std::net::IpAddr, u16)>) {
             }
         };
         let (read, write) = tokio::io::split(stream);
-        Server::new(read, write, socket).serve(service).await;
+        serve(read, write, service, socket, session.clone()).await;
     } else {
-        let stdin = tokio::io::stdin();
-        let stdout = tokio::io::stdout();
-        Server::new(stdin, stdout, socket).serve(service).await;
+        serve(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            service,
+            socket,
+            session.clone(),
+        )
+        .await;
     }
 
-    // LSP: `exit` without a prior `shutdown` terminates with code 1.
-    if !session.shutdown_requested.load(Ordering::SeqCst) {
-        std::process::exit(1);
-    }
+    // LSP: `exit` after `shutdown` terminates with code 0, without it with code 1. Terminate
+    // right away: a scan, relink or diagnostics batch still running on the blocking pool must
+    // not keep the process alive after `exit` (M3).
+    let code = if session.shutdown_requested.load(Ordering::SeqCst) {
+        0
+    } else {
+        1
+    };
+    std::process::exit(code);
+}
+
+/// Serve one connection. Messages pass through a framing proxy that canonicalizes file URIs
+/// on the way in and restores the client's spellings on the way out (H4); every handler and
+/// store therefore sees one URI per file.
+async fn serve<I, O>(
+    input: I,
+    output: O,
+    service: LspService<FastApiLsp>,
+    socket: tower_lsp_server::ClientSocket,
+    session: Arc<Session>,
+) where
+    I: AsyncRead + Unpin + Send + 'static,
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    let (server_in, mut feed) = tokio::io::duplex(1 << 16);
+    let (server_out, drain) = tokio::io::duplex(1 << 16);
+    let reader_session = session.clone();
+    tokio::spawn(async move {
+        let mut input = tokio::io::BufReader::new(input);
+        // EOF or a broken pipe ends the loop; dropping `feed` then ends the server's input.
+        while let Ok(Some(body)) = read_frame(&mut input).await {
+            let body = reader_session.canonicalize_incoming(&body).unwrap_or(body);
+            if write_frame(&mut feed, &body).await.is_err() {
+                break;
+            }
+        }
+    });
+    let writer = tokio::spawn(async move {
+        let mut drain = tokio::io::BufReader::new(drain);
+        let mut output = output;
+        while let Ok(Some(body)) = read_frame(&mut drain).await {
+            for clear in session.take_retired_clears() {
+                if write_frame(&mut output, &clear).await.is_err() {
+                    return;
+                }
+            }
+            let body = session.restore_outgoing(&body).unwrap_or(body);
+            if write_frame(&mut output, &body).await.is_err() {
+                break;
+            }
+        }
+    });
+    Server::new(server_in, server_out, socket)
+        .concurrency_level(MAX_CONCURRENCY)
+        .serve(service)
+        .await;
+    // `serve` dropped its end of the output pipe: flush what is left to the client.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer).await;
+}
+
+/// Read one `Content-Length`-framed message body; `None` at end of input.
+async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content_length: Option<usize> = None;
+    let mut line = Vec::new();
+    let len = loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(None);
+        }
+        let header = String::from_utf8_lossy(&line);
+        let header = header.trim();
+        if header.is_empty() {
+            match content_length {
+                Some(len) => break len,
+                None => continue, // stray blank line or a header block without a length
+            }
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().ok();
+        }
+    };
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(body);
+    writer.write_all(&frame).await?;
+    writer.flush().await
 }
 
 #[cfg(test)]
@@ -2084,24 +2678,215 @@ mod tests {
         assert_eq!(state.config.read().await.env_ignore, vec!["FOO".to_owned()]);
     }
 
+    /// M2/M4: readiness waits for every pending scan, one session deadline bounds the wait
+    /// (no per-call restart), and shutdown releases waiters.
     #[tokio::test]
-    async fn ready_gate_waits_then_releases_and_times_out() {
-        let session = Arc::new(make_session("/tmp"));
-        let short = std::time::Duration::from_millis(30);
-        assert!(
-            !session.wait_ready(short).await,
-            "times out while not ready"
-        );
-
+    async fn ready_gate_counts_scans_and_uses_one_deadline() {
+        let ms = std::time::Duration::from_millis;
+        let mut s = make_session("/tmp");
+        s.ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let session = Arc::new(s);
+        session.begin_scan(); // a folder added while the initial scan runs
         let waiter = {
             let s = session.clone();
-            tokio::spawn(async move { s.wait_ready(std::time::Duration::from_secs(5)).await })
+            tokio::spawn(async move { s.wait_ready().await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!waiter.is_finished(), "must block until ready");
-        session.mark_ready();
+        tokio::time::sleep(ms(20)).await;
+        assert!(!waiter.is_finished(), "must block while scans run");
+        session.end_scan(); // the small folder finishes first
+        tokio::time::sleep(ms(20)).await;
+        assert!(
+            !session.is_ready() && !waiter.is_finished(),
+            "one scan still running"
+        );
+        session.end_scan();
         assert!(waiter.await.unwrap());
-        assert!(session.wait_ready(short).await);
+        assert!(session.is_ready());
+        tokio::time::timeout(ms(100), session.publish_request.notified())
+            .await
+            .expect("the last scan asks for a publish");
+        // A later rescan gates again until it ends.
+        session.begin_scan();
+        assert!(!session.is_ready());
+        session.end_scan();
+        assert!(session.wait_ready().await);
+
+        let mut late = make_session("/tmp");
+        late.ready_deadline = std::time::Instant::now();
+        let started = std::time::Instant::now();
+        assert!(!late.wait_ready().await, "deadline passed: no wait");
+        assert!(started.elapsed() < ms(100));
+
+        let stopping = Arc::new(make_session("/tmp"));
+        let waiter = {
+            let s = stopping.clone();
+            tokio::spawn(async move { s.wait_ready().await })
+        };
+        tokio::time::sleep(ms(20)).await;
+        stopping.cancel();
+        let released = tokio::time::timeout(ms(500), waiter).await;
+        assert!(
+            matches!(released, Ok(Ok(false))),
+            "shutdown releases waiters"
+        );
+    }
+
+    /// H4: incoming spellings collapse to the canonical URI, outgoing messages use the client's
+    /// spelling again, and `exit` cancels background work.
+    #[test]
+    fn session_transport_canonicalizes_and_restores_uris() {
+        let s = make_session("/tmp");
+        let client_form = "file:///tmp/w%20%28copy%29%40x/main.py";
+        let canonical = crate::uri::path_to_uri(Path::new("/tmp/w (copy)@x/main.py")).unwrap();
+        // The scan already showed a finding under the server's own spelling.
+        record_published(&s.published, &canonical, &[diag("x")]);
+        let open = serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": client_form, "languageId": "python",
+            "version": 1, "text": client_form}}});
+        let inc = s
+            .canonicalize_incoming(open.to_string().as_bytes())
+            .unwrap();
+        let clears = s.take_retired_clears();
+        assert_eq!(
+            clears.len(),
+            1,
+            "the old spelling's finding is cleared once"
+        );
+        let clear: serde_json::Value = serde_json::from_slice(&clears[0]).unwrap();
+        assert_eq!(clear["params"]["uri"], canonical.as_str());
+        assert_eq!(clear["params"]["diagnostics"], serde_json::json!([]));
+        assert!(s.take_retired_clears().is_empty());
+        s.canonicalize_incoming(open.to_string().as_bytes());
+        assert!(
+            s.take_retired_clears().is_empty(),
+            "same spelling again: nothing to clear"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&inc).unwrap();
+        assert_eq!(v["params"]["textDocument"]["uri"], canonical.as_str());
+        assert_eq!(v["params"]["textDocument"]["text"], client_form);
+        serde_json::from_value::<DidOpenTextDocumentParams>(v["params"].clone()).unwrap();
+
+        let publish = serde_json::json!({"jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics", "params": {"uri": canonical.as_str(),
+            "diagnostics": [{"message": "m", "range": {"start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 1}}, "relatedInformation": [{"message": "r",
+            "location": {"uri": canonical.as_str(), "range": {"start": {"line": 0,
+            "character": 0}, "end": {"line": 0, "character": 1}}}}]}]}});
+        let out = s.restore_outgoing(publish.to_string().as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["params"]["uri"], client_form);
+        assert_eq!(
+            v["params"]["diagnostics"][0]["relatedInformation"][0]["location"]["uri"],
+            client_form
+        );
+        let edit = serde_json::json!({"id": 1, "result": {"changes": {canonical.as_str(): []}}});
+        let out = s.restore_outgoing(edit.to_string().as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(v["result"]["changes"].get(client_form).is_some(), "{v}");
+
+        // Helix/Zed leave `[ ] ^ |` raw: not even a valid `Uri` before canonicalization.
+        let raw = r#"{"params":{"textDocument":{"uri":"file:///tmp/a[1]^|b/m.py"}}}"#;
+        assert!("file:///tmp/a[1]^|b/m.py".parse::<Uri>().is_err());
+        let v: serde_json::Value =
+            serde_json::from_slice(&s.canonicalize_incoming(raw.as_bytes()).unwrap()).unwrap();
+        let uri: Uri = v["params"]["textDocument"]["uri"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            crate::uri::uri_to_path(&uri),
+            Some(PathBuf::from("/tmp/a[1]^|b/m.py"))
+        );
+
+        assert!(!s.is_cancelled());
+        assert!(
+            s.canonicalize_incoming(br#"{"jsonrpc":"2.0","method":"exit"}"#)
+                .is_none()
+        );
+        assert!(s.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn frames_round_trip_through_the_proxy_codec() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, br#"{"a":1}"#).await.unwrap();
+        write_frame(&mut wire, "{\"é\":2}".as_bytes())
+            .await
+            .unwrap();
+        wire.extend_from_slice(b"content-length: 2\r\nContent-Type: x\r\n\r\n[]");
+        let mut reader = tokio::io::BufReader::new(&wire[..]);
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap().unwrap(),
+            br#"{"a":1}"#
+        );
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap().unwrap(),
+            "{\"é\":2}".as_bytes()
+        );
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"[]");
+        assert!(read_frame(&mut reader).await.unwrap().is_none());
+    }
+
+    /// M8/M4: open files that fall out of scope become library documents without facts;
+    /// library documents that come into scope are indexed.
+    #[tokio::test]
+    async fn reconcile_scope_demotes_and_promotes_open_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let state = WorkspaceState::new(ResolvedConfig::default_for_root(root.clone()));
+        let session = Session::new(
+            vec![root.clone()],
+            serde_json::Value::Object(Default::default()),
+        );
+        let lib = root.join(".venv/lib/pkg/routing.py");
+        let uri = crate::uri::path_to_uri(&lib).unwrap();
+        let src = "from fastapi import APIRouter\nr = APIRouter()\n@r.get('/x')\ndef x(): pass\n";
+        state.open_docs.insert(uri.clone());
+        state.file_sources.insert(uri.clone(), src.to_owned());
+        index_file_forced(&state, &uri, src.as_bytes().to_vec()).await;
+        assert!(is_library(&state, &session, &uri).await);
+
+        reconcile_scope(&state, &session).await;
+        assert!(!state.file_facts.contains_key(&uri));
+        assert!(!state.open_docs.contains(&uri));
+        assert_eq!(
+            session.library_docs.get(&uri).map(|t| t.clone()).as_deref(),
+            Some(src)
+        );
+
+        *session.roots.write().unwrap() = vec![root.join(".venv/lib")];
+        assert!(!is_library(&state, &session, &uri).await);
+        reconcile_scope(&state, &session).await;
+        assert!(state.file_facts.contains_key(&uri));
+        assert!(state.open_docs.contains(&uri));
+        assert!(!session.library_docs.contains_key(&uri));
+
+        // Without any root nothing is a library file (single-file mode).
+        session.roots.write().unwrap().clear();
+        assert!(!is_library(&state, &session, &uri).await);
+    }
+
+    /// M5: an edit of an open document changes the digest (lens/hint positions move) even when
+    /// the linked keys and counts stay the same.
+    #[test]
+    fn derived_digest_follows_open_document_versions() {
+        let state = make_state();
+        let open = make_uri("/tmp/a.py");
+        let closed = make_uri("/tmp/b.py");
+        state.open_docs.insert(open.clone());
+        state.doc_versions.insert(open.clone(), 1);
+        let d1 = derived_digest(&state);
+        assert_eq!(d1, derived_digest(&state));
+        state.doc_versions.insert(open.clone(), 2);
+        let d2 = derived_digest(&state);
+        assert_ne!(d1, d2);
+        state.doc_versions.insert(closed, 7);
+        assert_eq!(
+            d2,
+            derived_digest(&state),
+            "closed documents have no lenses"
+        );
     }
 
     #[test]
@@ -2144,17 +2929,76 @@ mod tests {
             "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}
         });
         let only = vec![serde_json::json!([loc.clone(), loc.clone()])];
-        assert_eq!(parse_locations(&only).len(), 2);
+        assert_eq!(parse_locations("c", &only).unwrap().len(), 2);
         let triple = vec![
             serde_json::json!("file:///a.py"),
             serde_json::json!({"line": 1, "character": 2}),
             serde_json::json!([loc]),
         ];
-        let locs = parse_locations(&triple);
+        let locs = parse_locations("c", &triple).unwrap();
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].range.start.line, 1);
-        assert!(parse_locations(&[]).is_empty());
-        assert!(parse_locations(&[serde_json::json!("x")]).is_empty());
+        assert_eq!(locs[0].range.end.character, 5);
+    }
+
+    #[test]
+    fn location_commands_reject_missing_and_malformed_args() {
+        let good = serde_json::json!({
+            "uri": "file:///a.py",
+            "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}
+        });
+        let cmds = LOCATION_COMMANDS
+            .iter()
+            .copied()
+            .chain([COMMAND_SHOW_LOCATIONS, COMMAND_SHOW_TEST_REFS]);
+        for cmd in cmds {
+            assert_eq!(
+                parse_locations(cmd, &[serde_json::json!([good.clone()])])
+                    .unwrap()
+                    .len(),
+                1,
+                "{cmd}"
+            );
+            let missing = parse_locations(cmd, &[]).unwrap_err();
+            assert!(
+                missing.contains(cmd) && missing.contains("missing"),
+                "{missing}"
+            );
+            // wrong type for the whole argument
+            assert!(parse_locations(cmd, &[serde_json::json!("x")]).is_err());
+            assert!(parse_locations(cmd, &[serde_json::json!(42)]).is_err());
+            assert!(parse_locations(cmd, &[serde_json::json!({"uri": "file:///a.py"})]).is_err());
+            // wrong-typed element
+            let bad_elem =
+                parse_locations(cmd, &[serde_json::json!([good.clone(), "nope"])]).unwrap_err();
+            assert!(bad_elem.contains("element 1"), "{bad_elem}");
+            // element missing range
+            assert!(parse_locations(cmd, &[serde_json::json!([{"uri": "file:///a.py"}])]).is_err());
+        }
+    }
+
+    #[test]
+    fn open_file_at_args_are_validated() {
+        let loc = parse_open_file_at(&[serde_json::json!("file:///a/.env"), serde_json::json!(7)])
+            .unwrap();
+        assert_eq!(loc.uri.as_str(), "file:///a/.env");
+        assert_eq!(loc.range.start, Position::new(7, 0));
+        assert!(parse_open_file_at(&[]).is_err());
+        assert!(parse_open_file_at(&[serde_json::json!(1), serde_json::json!(2)]).is_err());
+        assert!(parse_open_file_at(&[serde_json::json!("file:///a")]).is_err());
+        assert!(
+            parse_open_file_at(&[serde_json::json!("file:///a"), serde_json::json!("3")]).is_err()
+        );
+        assert!(
+            parse_open_file_at(&[serde_json::json!("file:///a"), serde_json::json!(-1)]).is_err()
+        );
+        assert!(
+            parse_open_file_at(&[
+                serde_json::json!("file:///a"),
+                serde_json::json!(1u64 << 40)
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]

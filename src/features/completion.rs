@@ -98,6 +98,76 @@ fn snippet_escape(s: &str) -> String {
     out
 }
 
+/// True when the file has an `import`/`from … import` of `fastapi` or `starlette` (or one of
+/// their submodules) anywhere in its syntax tree.
+fn imports_fastapi_or_starlette(node: tree_sitter::Node<'_>, src: &[u8]) -> bool {
+    let is_framework = |module: tree_sitter::Node<'_>| {
+        module.utf8_text(src).is_ok_and(|m| {
+            ["fastapi", "starlette"]
+                .iter()
+                .any(|root| m == *root || m.strip_prefix(root).is_some_and(|r| r.starts_with('.')))
+        })
+    };
+    match node.kind() {
+        "import_from_statement" => {
+            return node
+                .child_by_field_name("module_name")
+                .is_some_and(is_framework);
+        }
+        "import_statement" => {
+            let mut cur = node.walk();
+            return node.children_by_field_name("name", &mut cur).any(|n| {
+                if n.kind() == "aliased_import" {
+                    n.child_by_field_name("name").is_some_and(is_framework)
+                } else {
+                    is_framework(n)
+                }
+            });
+        }
+        // Statements that cannot contain imports.
+        "expression_statement" | "return_statement" | "assignment" | "decorator" => return false,
+        _ => {}
+    }
+    let mut cur = node.walk();
+    node.named_children(&mut cur)
+        .any(|c| imports_fastapi_or_starlette(c, src))
+}
+
+/// True when `offset` lies inside a comment or a string literal's text (not in an f-string
+/// replacement field). Falls back to a line scan for unterminated quotes when the tree has
+/// syntax errors.
+fn in_comment_or_string(root: tree_sitter::Node<'_>, before: &str, offset: usize) -> bool {
+    let probe = offset.saturating_sub(1);
+    let mut node = root.descendant_for_byte_range(probe, offset);
+    while let Some(n) = node {
+        match n.kind() {
+            "comment" if n.start_byte() < offset && offset <= n.end_byte() => return true,
+            "interpolation" => return false,
+            "string" if n.start_byte() < offset && offset < n.end_byte() => return true,
+            _ => {}
+        }
+        node = n.parent();
+    }
+    if !root.has_error() {
+        return false;
+    }
+    let line = before.rsplit('\n').next().unwrap_or(before);
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '#') => return true,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 /// Snippets matching the identifier typed before the cursor (`rou…`, `Dep…`, `url_f…`); an empty
 /// prefix (blank line, manual trigger) offers the route stub and `Depends`.
 /// Only called when the client supports snippets.
@@ -112,6 +182,14 @@ fn snippet_completions(
     let bytes = src.as_bytes();
     let offset = crate::offset::position_to_offset(bytes, pos, enc).min(bytes.len());
     let before = src.get(..offset)?;
+    {
+        let tree = state.parse_trees.get(uri)?;
+        if !imports_fastapi_or_starlette(tree.root_node(), bytes)
+            || in_comment_or_string(tree.root_node(), before, offset)
+        {
+            return None;
+        }
+    }
     let word_start = before
         .char_indices()
         .rev()
@@ -941,6 +1019,9 @@ mod tests {
         ));
         state.file_facts.insert(uri.clone(), facts);
         state.file_sources.insert(uri.clone(), src.to_owned());
+        state
+            .parse_trees
+            .insert(uri.clone(), crate::parsing::parse_file(src.as_bytes()));
         let mut linked = Linked::default();
         let (id, mut r) = make_route("get_item", "/items/{id}", Method::Get, "file:///app.py");
         r.path_params = vec![crate::state::PathParam {
@@ -967,10 +1048,12 @@ mod tests {
         }
     }
 
+    const IMPORT: &str = "from fastapi import APIRouter\n";
+
     #[test]
     fn route_stub_snippet_uses_declared_router() {
-        let (state, uri) = snippet_state("rou");
-        let items = snippet_items(&state, &uri, Position::new(0, 3));
+        let (state, uri) = snippet_state(&format!("{IMPORT}rou"));
+        let items = snippet_items(&state, &uri, Position::new(1, 3));
         let item = items
             .iter()
             .find(|i| i.label == "route")
@@ -982,22 +1065,22 @@ mod tests {
             e.new_text,
             "@api.get(\"/$1\")\nasync def ${2:handler}($3):\n    $0"
         );
-        assert_eq!(e.range.start, Position::new(0, 0));
+        assert_eq!(e.range.start, Position::new(1, 0));
         assert_eq!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
         // Blank position (manual trigger): stub offered, url_for needs a prefix.
-        let blank = snippet_items(&state, &uri, Position::new(0, 0));
+        let blank = snippet_items(&state, &uri, Position::new(1, 0));
         assert!(blank.iter().any(|i| i.label == "route"));
         assert!(blank.iter().all(|i| !i.label.starts_with("url_for")));
-        assert!(completion(&state, &uri, Position::new(0, 3), false).is_none());
+        assert!(completion(&state, &uri, Position::new(1, 3), false).is_none());
     }
 
     #[test]
     fn depends_and_url_for_snippets() {
-        let (state, uri) = snippet_state("x = Dep\ny = url_f");
-        let dep = snippet_items(&state, &uri, Position::new(0, 7));
+        let (state, uri) = snippet_state(&format!("{IMPORT}x = Dep\ny = url_f"));
+        let dep = snippet_items(&state, &uri, Position::new(1, 7));
         assert!(dep.iter().any(|i| matches!(&i.text_edit,
             Some(CompletionTextEdit::Edit(e)) if e.new_text == "Depends(${1:dep})")));
-        let url = snippet_items(&state, &uri, Position::new(1, 9));
+        let url = snippet_items(&state, &uri, Position::new(2, 9));
         let item = url
             .iter()
             .find(|i| i.label == "url_for(\"get_item\")")
@@ -1006,6 +1089,63 @@ mod tests {
             panic!("expected edit")
         };
         assert_eq!(e.new_text, "url_for(\"get_item\", id=${1:id})");
-        assert_eq!(e.range.start, Position::new(1, 4));
+        assert_eq!(e.range.start, Position::new(2, 4));
+    }
+
+    #[test]
+    fn no_snippets_inside_comments_or_strings() {
+        // (source, cursor line, cursor column)
+        let cases: &[(&str, u32, u32)] = &[
+            ("# rou", 1, 5),
+            ("x = 1  # Dep", 1, 12),
+            ("x = \"", 1, 5),
+            ("x = \"rou", 1, 8),
+            ("x = 'url_f", 1, 10),
+            ("x = \"rou\"", 1, 8),
+            ("x = \"\"\"\nrou\n\"\"\"", 2, 3),
+            ("x = f\"{a} rou\"", 1, 13),
+        ];
+        for (body, line, col) in cases {
+            let (state, uri) = snippet_state(&format!("{IMPORT}{body}"));
+            let items = snippet_items(&state, &uri, Position::new(*line, *col));
+            assert!(items.is_empty(), "{body:?} offered {} items", items.len());
+        }
+        // Plain code after strings and comments still completes.
+        let (state, uri) = snippet_state(&format!("{IMPORT}x = f\"{{a}}\"\ny = 1  # c\nz = Dep"));
+        assert!(
+            snippet_items(&state, &uri, Position::new(3, 7))
+                .iter()
+                .any(|i| i.label == "Depends")
+        );
+    }
+
+    #[test]
+    fn no_snippets_without_fastapi_or_starlette_import() {
+        for src in [
+            "rou",
+            "import os\nfrom app.routers import api\nrou",
+            "from . import fastapi\nrou",
+            "from fastapi_utils import x\nrou",
+        ] {
+            let (state, uri) = snippet_state(src);
+            let last = src.lines().count() as u32 - 1;
+            assert!(
+                snippet_items(&state, &uri, Position::new(last, 3)).is_empty(),
+                "{src:?}"
+            );
+        }
+        for src in [
+            "import fastapi\nrou",
+            "import os, fastapi.routing as r\nrou",
+            "from starlette.routing import Route\nrou",
+            "def f():\n    from fastapi import Depends\nrou",
+        ] {
+            let (state, uri) = snippet_state(src);
+            let last = src.lines().count() as u32 - 1;
+            assert!(
+                !snippet_items(&state, &uri, Position::new(last, 3)).is_empty(),
+                "{src:?}"
+            );
+        }
     }
 }

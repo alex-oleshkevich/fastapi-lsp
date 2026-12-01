@@ -47,31 +47,22 @@ impl Starts {
         (line, self.starts.get(line).copied().unwrap_or(0))
     }
 
-    /// True when the line found for `offset` really starts after a newline (or at 0)
-    /// and contains no newline before `offset` — i.e. the index still matches `src`.
-    fn consistent(&self, src: &[u8], offset: usize) -> bool {
-        let off = offset.min(src.len());
-        let (_, ls) = self.line_of(off);
-        ls <= off
-            && self.starts.last().is_none_or(|&l| l <= src.len())
-            && (ls == 0 || src.get(ls - 1) == Some(&b'\n'))
-            && !src[ls..off].contains(&b'\n')
-            && (!self.ascii || src[ls..off].is_ascii())
-    }
-
     fn position(&self, src: &[u8], offset: usize, enc: Encoding) -> Position {
         let off = offset.min(src.len());
         let (line, ls) = self.line_of(off);
-        let after_newline = &src[ls..off];
-        let character = match enc {
-            Encoding::Utf8 => after_newline.len() as u32,
-            Encoding::Utf16 if self.ascii => after_newline.len() as u32,
-            Encoding::Utf16 => {
-                let s = std::str::from_utf8(after_newline).unwrap_or("");
-                s.encode_utf16().count() as u32
-            }
-        };
-        Position::new(line as u32, character)
+        Position::new(line as u32, character(&src[ls..off], enc, self.ascii))
+    }
+}
+
+/// Column of the end of `after_newline` (the bytes between a line start and the offset).
+fn character(after_newline: &[u8], enc: Encoding, ascii: bool) -> u32 {
+    match enc {
+        Encoding::Utf8 => after_newline.len() as u32,
+        Encoding::Utf16 if ascii => after_newline.len() as u32,
+        Encoding::Utf16 => {
+            let s = std::str::from_utf8(after_newline).unwrap_or("");
+            s.encode_utf16().count() as u32
+        }
     }
 }
 
@@ -96,61 +87,60 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-struct CacheEntry {
+/// Line index of a buffer that is borrowed for the whole lifetime of a `with_line_index`
+/// scope. Identified by address and length only, which is sound because the buffer cannot
+/// be mutated or freed while the scope borrows it: any slice with the same address and length
+/// views the very same unchanged bytes.
+struct ScopedIndex {
     ptr: usize,
     len: usize,
-    checksum: u64,
     starts: Starts,
 }
 
 thread_local! {
-    static CACHE: std::cell::RefCell<Option<CacheEntry>> = const { std::cell::RefCell::new(None) };
+    static SCOPED: std::cell::RefCell<Vec<ScopedIndex>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// FNV-1a over the first and last 64 bytes (whole buffer when short).
-fn checksum(src: &[u8]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+/// Run `f` with a line index of `src` installed for this thread, so every
+/// `offset_to_position(src, ..)` inside `f` is an O(log n) lookup. Scopes nest; the index is
+/// removed when `f` returns or unwinds. Use around bulk conversions of one buffer (fact
+/// extraction); outside a scope conversions scan the buffer.
+pub fn with_line_index<R>(src: &[u8], f: impl FnOnce() -> R) -> R {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            SCOPED.with(|s| {
+                s.borrow_mut().pop();
+            });
         }
-    };
-    if src.len() <= 128 {
-        feed(src);
-    } else {
-        feed(&src[..64]);
-        feed(&src[src.len() - 64..]);
     }
-    h
+    SCOPED.with(|s| {
+        s.borrow_mut().push(ScopedIndex {
+            ptr: src.as_ptr() as usize,
+            len: src.len(),
+            starts: Starts::new(src),
+        });
+    });
+    let _pop = Pop;
+    f()
 }
 
 /// Convert a byte offset in `src` to an LSP Position using the negotiated encoding.
-///
-/// Callers typically convert many offsets of the same buffer; the line index of the last
-/// buffer is cached per thread and revalidated on every call (pointer, length, edge
-/// checksum, and local line consistency), rebuilding whenever anything disagrees.
+/// O(log n) inside a `with_line_index(src, ..)` scope, otherwise a scan up to `offset`.
 pub fn offset_to_position(src: &[u8], offset: usize, enc: Encoding) -> Position {
-    CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let ptr = src.as_ptr() as usize;
-        let sum = checksum(src);
-        if let Some(e) = cache.as_ref()
-            && e.ptr == ptr
-            && e.len == src.len()
-            && e.checksum == sum
-            && e.starts.consistent(src, offset)
-        {
-            return e.starts.position(src, offset, enc);
-        }
-        let starts = Starts::new(src);
-        let pos = starts.position(src, offset, enc);
-        *cache = Some(CacheEntry {
-            ptr,
-            len: src.len(),
-            checksum: sum,
-            starts,
-        });
-        pos
+    let (ptr, len) = (src.as_ptr() as usize, src.len());
+    let scoped = SCOPED.with(|s| {
+        s.borrow()
+            .iter()
+            .rev()
+            .find(|e| e.ptr == ptr && e.len == len)
+            .map(|e| e.starts.position(src, offset, enc))
+    });
+    scoped.unwrap_or_else(|| {
+        let slice = &src[..offset.min(src.len())];
+        let ls = slice.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line = slice[..ls].iter().filter(|&&b| b == b'\n').count();
+        Position::new(line as u32, character(&slice[ls..], enc, false))
     })
 }
 
@@ -324,24 +314,71 @@ mod index_tests {
                     let want = reference(src, off, enc);
                     assert_eq!(idx.position(off, enc), want, "{s:?} @{off} {enc:?}");
                     assert_eq!(offset_to_position(src, off, enc), want, "{s:?} @{off}");
+                    let scoped = with_line_index(src, || offset_to_position(src, off, enc));
+                    assert_eq!(scoped, want, "scoped {s:?} @{off} {enc:?}");
                 }
             }
         }
     }
 
+    /// H2: a same-length in-place edit that joins two lines keeps the buffer address, length
+    /// and both 64-byte edges. A conversion after the edit must see the new line structure.
     #[test]
-    fn cached_conversion_survives_same_length_edit_in_place() {
-        let mut buf = b"ab\ncd\nef\n".to_vec();
+    fn same_length_line_join_in_place_is_not_served_stale() {
+        let head = "#".repeat(80);
+        let tail = "x".repeat(80);
+        let mut buf = format!("{head}\na = 1\nb = 2\nc = 3\n{tail}").into_bytes();
+        let probe = buf.len() - tail.len(); // start of the tail line
+        let fresh = |b: &[u8]| reference(b, probe, Encoding::Utf16);
+        // Warm every conversion path on the original buffer.
+        let before = with_line_index(&buf, || offset_to_position(&buf, probe, Encoding::Utf16));
+        assert_eq!(before, fresh(&buf));
+        assert_eq!(offset_to_position(&buf, probe, Encoding::Utf16), before);
+        let ptr = buf.as_ptr();
+
+        let nl = buf.iter().position(|&b| b == b'\n').unwrap() + 6; // newline after "a = 1"
+        assert_eq!(buf[nl], b'\n');
+        buf[nl] = b';'; // join "a = 1" and "b = 2" in place
+        assert_eq!(buf.as_ptr(), ptr, "edit must happen in place");
+
+        let joined = fresh(&buf);
+        assert_eq!(joined.line, before.line - 1);
+        assert_eq!(offset_to_position(&buf, probe, Encoding::Utf16), joined);
         assert_eq!(
-            offset_to_position(&buf, 7, Encoding::Utf8),
-            Position::new(2, 1)
+            with_line_index(&buf, || offset_to_position(&buf, probe, Encoding::Utf16)),
+            joined
         );
-        buf[2] = b'x'; // newline removed, same ptr and len
-        buf[3] = b'\n';
-        assert_eq!(
-            offset_to_position(&buf, 7, Encoding::Utf8),
-            reference(&buf, 7, Encoding::Utf8)
-        );
+    }
+
+    #[test]
+    fn scopes_nest_and_only_serve_their_own_buffer() {
+        let outer = b"a\nb\nc\n".to_vec();
+        let inner = b"x\ny\n".to_vec();
+        with_line_index(&outer, || {
+            with_line_index(&inner, || {
+                assert_eq!(
+                    offset_to_position(&outer, 4, Encoding::Utf8),
+                    Position::new(2, 0)
+                );
+                assert_eq!(
+                    offset_to_position(&inner, 2, Encoding::Utf8),
+                    Position::new(1, 0)
+                );
+                // A prefix shares the address but not the length: not served from the index.
+                assert_eq!(
+                    offset_to_position(&outer[..3], 3, Encoding::Utf8),
+                    Position::new(1, 1)
+                );
+            });
+            assert_eq!(
+                offset_to_position(&outer, 2, Encoding::Utf8),
+                Position::new(1, 0)
+            );
+        });
+        // The scope is gone after a panic inside it.
+        let r = std::panic::catch_unwind(|| with_line_index(&outer, || panic!("boom")));
+        assert!(r.is_err());
+        SCOPED.with(|s| assert!(s.borrow().is_empty()));
     }
 
     #[test]

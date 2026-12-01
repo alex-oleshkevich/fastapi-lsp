@@ -11,6 +11,7 @@ use crate::features::diagnostics::{
     is_env_key_ignored, is_param_segment, literal_route_shadowed_by, param_missing_arg_diag,
     param_segment_range, route_shadowed_diag, undefined_key_diag, unknown_response_model_diag,
 };
+use crate::parsing::env::env_key_eq;
 use crate::state::ResolvedPath;
 use crate::state::WorkspaceState;
 use crate::uri::{path_to_uri, uri_to_path};
@@ -27,7 +28,7 @@ const APPEND_LINE: u32 = u32::MAX / 2;
 pub fn code_actions(
     state: &WorkspaceState,
     params: &CodeActionParams,
-    workspace_root: &PathBuf,
+    workspace_root: &std::path::Path,
     env_ignore: &[String],
     show_document_supported: bool,
 ) -> Vec<CodeActionOrCommand> {
@@ -58,7 +59,7 @@ pub fn code_actions(
             .try_read()
             .map(|c| c.source_roots.clone())
             .unwrap_or_default();
-        r.push(workspace_root.clone());
+        r.push(workspace_root.to_path_buf());
         r
     };
     let file_ctx: Option<FileCtx> = source_text
@@ -129,8 +130,11 @@ pub fn code_actions(
         actions.push(CodeActionOrCommand::CodeAction(action));
     }
 
+    // env/undefined-key quick fixes follow the diagnostic's gate: with no env file indexed,
+    // absence cannot be proven, so nothing is offered (REQ-ENV-01).
+    let env_files_present = !state.env_file_entries.is_empty();
     for site in &facts.env_lookups {
-        if site.has_default {
+        if !env_files_present || site.has_default {
             continue;
         }
         // Only offer actions when the cursor overlaps the key range.
@@ -142,17 +146,33 @@ pub fn code_actions(
 
         let key = &site.key;
         let key_upper = key.to_uppercase();
-        let in_index =
-            linked.env_index.contains_key(&key_upper) || linked.env_index.contains_key(key);
-
-        if in_index {
+        if linked.env_index.keys().any(|k| env_key_eq(k, key, false)) {
             continue;
         }
         if is_env_key_ignored(key, env_ignore) {
             continue;
         }
 
-        if let Some(ref env_uri) = dot_env_uri {
+        if let Some(env_uri) = &dot_env_uri {
+            let env_exists = state.env_file_entries.contains_key(env_uri)
+                || uri_to_path(env_uri).is_some_and(|p| p.exists());
+            // A missing `.env` is created first; editors reject edits to absent files.
+            if !env_exists
+                && !state
+                    .can_create_files
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                continue;
+            }
+            let append_at = if env_exists {
+                Range {
+                    start: Position::new(APPEND_LINE, 0),
+                    end: Position::new(APPEND_LINE, 0),
+                }
+            } else {
+                line_start(0)
+            };
+
             // Action: Add KEY to .env
             {
                 let diag = undefined_key_diag(key, site.key_range);
@@ -168,24 +188,12 @@ pub fn code_actions(
                     title: format!("Add '{key}' to .env"),
                     kind: Some(CodeActionKind::QUICKFIX),
                     diagnostics: Some(vec![diag]),
-                    edit: Some(WorkspaceEdit {
-                        document_changes: Some(tower_lsp_server::ls_types::DocumentChanges::Edits(
-                            vec![TextDocumentEdit {
-                                text_document: OptionalVersionedTextDocumentIdentifier {
-                                    uri: env_uri.clone(),
-                                    version: None,
-                                },
-                                edits: vec![tower_lsp_server::ls_types::OneOf::Left(TextEdit {
-                                    range: Range {
-                                        start: Position::new(APPEND_LINE, 0),
-                                        end: Position::new(APPEND_LINE, 0),
-                                    },
-                                    new_text: format!("{key_upper}=\n"),
-                                })],
-                            }],
-                        )),
-                        ..Default::default()
-                    }),
+                    edit: Some(env_file_edit(
+                        env_uri,
+                        env_exists,
+                        append_at,
+                        format!("{key_upper}=\n"),
+                    )),
                     command: open_cmd,
                     is_preferred: Some(true),
                     ..Default::default()
@@ -206,28 +214,12 @@ pub fn code_actions(
                     let action = CodeAction {
                         title: format!("Copy '{key}' from .env.example to .env"),
                         kind: Some(CodeActionKind::QUICKFIX),
-                        edit: Some(WorkspaceEdit {
-                            document_changes: Some(
-                                tower_lsp_server::ls_types::DocumentChanges::Edits(vec![
-                                    TextDocumentEdit {
-                                        text_document: OptionalVersionedTextDocumentIdentifier {
-                                            uri: env_uri.clone(),
-                                            version: None,
-                                        },
-                                        edits: vec![tower_lsp_server::ls_types::OneOf::Left(
-                                            TextEdit {
-                                                range: Range {
-                                                    start: Position::new(APPEND_LINE, 0),
-                                                    end: Position::new(APPEND_LINE, 0),
-                                                },
-                                                new_text: format!("{}\n", raw_line.trim_end()),
-                                            },
-                                        )],
-                                    },
-                                ]),
-                            ),
-                            ..Default::default()
-                        }),
+                        edit: Some(env_file_edit(
+                            env_uri,
+                            env_exists,
+                            append_at,
+                            format!("{}\n", raw_line.trim_end()),
+                        )),
                         ..Default::default()
                     };
                     actions.push(CodeActionOrCommand::CodeAction(action));
@@ -247,6 +239,11 @@ pub fn code_actions(
             continue;
         };
         let bare_name = model_name.rsplit('.').next().unwrap_or(model_name.as_str());
+        // A qualified name (`schemas.Book`) needs its module imported, not the bare class:
+        // the import would end up unused.
+        if model_name.contains('.') {
+            continue;
+        }
 
         // Only offer when there is exactly one candidate in the workspace index
         let candidates = match linked.model_index.get(bare_name) {
@@ -265,6 +262,10 @@ pub fn code_actions(
         }
 
         let model_uri = &candidates[0].location.uri;
+        // The model lives in this very file: importing it would be a circular self-import.
+        if model_uri == uri {
+            continue;
+        }
         let Some(module_path) = python_module_path(model_uri, &roots) else {
             continue;
         };
@@ -335,7 +336,9 @@ pub fn code_actions(
             };
 
             // route/param-missing-arg: offer "Add parameter `X: str`"
-            if let Some(insert) = &record.param_insert {
+            if let Some(src) = source_text.as_deref()
+                && let Some(tree) = get_tree()
+            {
                 for path_param in &record.path_params {
                     if bound.contains(&path_param.name) || !is_python_identifier(&path_param.name) {
                         continue;
@@ -346,24 +349,17 @@ pub fn code_actions(
                     {
                         continue;
                     }
+                    let Some(insert_edit) =
+                        param_insert_edit(src, tree, record.handler.range, &path_param.name, enc)
+                    else {
+                        continue;
+                    };
                     let diag = param_missing_arg_diag(&path_param.name, seg_range);
                     let action = CodeAction {
                         title: format!("Add parameter `{}: str`", path_param.name),
                         kind: Some(CodeActionKind::QUICKFIX),
                         diagnostics: Some(vec![diag]),
-                        edit: Some(edits_workspace(vec![doc_edit(
-                            uri,
-                            vec![TextEdit {
-                                range: Range {
-                                    start: insert.position,
-                                    end: insert.position,
-                                },
-                                new_text: format!(
-                                    "{}{}: str{}",
-                                    insert.before, path_param.name, insert.after
-                                ),
-                            }],
-                        )])),
+                        edit: Some(edits_workspace(vec![doc_edit(uri, vec![insert_edit])])),
                         is_preferred: Some(true),
                         ..Default::default()
                     };
@@ -445,27 +441,42 @@ pub fn code_actions(
                     actions.push(CodeActionOrCommand::CodeAction(rename_action));
                 }
 
-                // Fix 2: add `/{handler_param}` segment to path (gate: literal path string)
-                if let Some(pr) = record.path_range
+                // Fix 2: add `/{handler_param}` segment to every literal path of this handler
+                // that declares the path parameter (stacked decorators share one fix).
+                if record.path_range.is_some()
                     && let Some(src) = source_text.as_deref()
                 {
-                    let end_off = position_to_offset(src.as_bytes(), pr.end, enc);
-                    if let Some(qlen) = closing_quote_len(src, end_off) {
-                        let insert_pos = offset_to_position(src.as_bytes(), end_off - qlen, enc);
+                    let mut paths: Vec<Range> = linked
+                        .route_index
+                        .values()
+                        .flatten()
+                        .filter(|r| {
+                            &r.handler.uri == uri
+                                && r.handler.range == record.handler.range
+                                && r.path_params.iter().any(|p| p.name == target_param)
+                        })
+                        .filter_map(|r| r.path_range)
+                        .collect();
+                    paths.sort_by_key(|r| (r.start.line, r.start.character));
+                    paths.dedup();
+                    let seg_edits: Option<Vec<TextEdit>> = paths
+                        .iter()
+                        .map(|pr| {
+                            let end_off = position_to_offset(src.as_bytes(), pr.end, enc);
+                            let qlen = closing_quote_len(src, end_off)?;
+                            let at = offset_to_position(src.as_bytes(), end_off - qlen, enc);
+                            Some(TextEdit {
+                                range: Range { start: at, end: at },
+                                new_text: format!("/{{{handler_param}}}"),
+                            })
+                        })
+                        .collect();
+                    if let Some(seg_edits) = seg_edits {
                         let seg_action = CodeAction {
                             title: format!("Add `/{{{}}}` segment to path", handler_param),
                             kind: Some(CodeActionKind::QUICKFIX),
                             diagnostics: Some(vec![diag]),
-                            edit: Some(edits_workspace(vec![doc_edit(
-                                uri,
-                                vec![TextEdit {
-                                    range: Range {
-                                        start: insert_pos,
-                                        end: insert_pos,
-                                    },
-                                    new_text: format!("/{{{handler_param}}}"),
-                                }],
-                            )])),
+                            edit: Some(edits_workspace(vec![doc_edit(uri, seg_edits)])),
                             ..Default::default()
                         };
                         actions.push(CodeActionOrCommand::CodeAction(seg_action));
@@ -477,8 +488,12 @@ pub fn code_actions(
     }
 
     // route/shadowed: "Move route above `{handler_name}`"
-    // Only offered when both handlers are in the same file and file source is available.
-    if let Some(source) = source_text.as_deref() {
+    // Only offered when both handlers are in the same file, registered on the same object, and
+    // every module-level name the moved block evaluates at definition time is already bound at
+    // the target position (otherwise the result would raise NameError at import).
+    if let Some(source) = source_text.as_deref()
+        && let Some(tree) = get_tree()
+    {
         let all_records: Vec<&crate::state::RouteRecord> =
             linked.route_index.values().flat_map(|v| v.iter()).collect();
         let file_records: Vec<&crate::state::RouteRecord> = all_records
@@ -489,6 +504,13 @@ pub fn code_actions(
             .collect();
         let block_start = |r: &crate::state::RouteRecord| {
             (r.block_range.start.line, r.block_range.start.character)
+        };
+        let object_of = |r: &crate::state::RouteRecord| {
+            facts
+                .routes
+                .iter()
+                .find(|f| f.handler_range == r.handler.range && f.path_range == r.path_range)
+                .map(|f| f.object_name.as_str())
         };
 
         for record in &file_records {
@@ -511,7 +533,12 @@ pub fn code_actions(
             ) {
                 continue;
             }
-            // The earliest shadowing route (same method, lower ordinal, same file, above in source).
+            let Some(object) = object_of(record) else {
+                continue;
+            };
+            // The earliest shadowing route (same method, same object, lower ordinal, same file,
+            // above in source). Order across different objects comes from `include_router`,
+            // which moving a block cannot change.
             let shadower = all_records
                 .iter()
                 .copied()
@@ -520,11 +547,21 @@ pub fn code_actions(
                         && other.method == record.method
                         && other.handler.uri == record.handler.uri
                         && block_start(other) < block_start(record)
+                        && object_of(other) == Some(object)
                         && matches!(&other.resolved_path, ResolvedPath::Resolved(p) if
                             literal_route_shadowed_by(rec_path, p.as_str()))
                 })
                 .min_by_key(|other| block_start(other));
             let Some(shadower) = shadower else { continue };
+            if !move_keeps_names_bound(
+                tree,
+                source,
+                record.block_range,
+                shadower.block_range.start,
+                enc,
+            ) {
+                continue;
+            }
             let Some(edits) =
                 move_block_edits(source, record.block_range, shadower.block_range.start, enc)
             else {
@@ -746,9 +783,10 @@ pub fn code_actions(
     // on the same object in the same file; all must be direct (chain.is_empty()) routes.
     // URL-preservation proof: for direct routes, resolved_path == decorator_path, so
     // stripping the prefix and emitting prefix + stripped_path == original is always valid.
-    if let Some(source) = state.file_sources.get(uri).map(|s| s.clone())
+    if let Some(source) = source_text.as_deref()
+        && let Some(tree) = get_tree()
         && let Some(action) =
-            extract_router_action(uri, range, &facts, &linked, state, workspace_root, &source)
+            extract_router_action(uri, range, &facts, &linked, state, source, tree)
     {
         actions.push(CodeActionOrCommand::CodeAction(action));
     }
@@ -881,6 +919,16 @@ pub fn code_actions(
         }
     }
 
+    // Stacked decorators produce one record per decorator, hence repeated identical fixes.
+    let mut seen = std::collections::HashSet::<(String, String)>::new();
+    actions.retain(|a| match a {
+        CodeActionOrCommand::CodeAction(ca) => seen.insert((
+            ca.title.clone(),
+            serde_json::to_string(&ca.edit).unwrap_or_default(),
+        )),
+        CodeActionOrCommand::Command(_) => true,
+    });
+
     actions
 }
 
@@ -990,6 +1038,160 @@ const PY_KEYWORDS: &[&str] = &[
 /// Builtin type names that resolve without an import.
 const PY_BUILTIN_TYPES: &[&str] = &[
     "int", "str", "float", "bool", "bytes", "dict", "list", "set", "tuple", "object",
+];
+
+/// Every name Python binds in the builtins module (`dir(builtins)`).
+const PY_BUILTINS: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "Ellipsis",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "False",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "None",
+    "NotADirectoryError",
+    "NotImplemented",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "True",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "ZeroDivisionError",
+    "abs",
+    "aiter",
+    "all",
+    "anext",
+    "any",
+    "ascii",
+    "bin",
+    "bool",
+    "breakpoint",
+    "bytearray",
+    "bytes",
+    "callable",
+    "chr",
+    "classmethod",
+    "compile",
+    "complex",
+    "copyright",
+    "credits",
+    "delattr",
+    "dict",
+    "dir",
+    "divmod",
+    "enumerate",
+    "eval",
+    "exec",
+    "exit",
+    "filter",
+    "float",
+    "format",
+    "frozenset",
+    "getattr",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "license",
+    "list",
+    "locals",
+    "map",
+    "max",
+    "memoryview",
+    "min",
+    "next",
+    "object",
+    "oct",
+    "open",
+    "ord",
+    "pow",
+    "print",
+    "property",
+    "quit",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "setattr",
+    "slice",
+    "sorted",
+    "staticmethod",
+    "str",
+    "sum",
+    "super",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
 ];
 
 /// Everything the file-editing actions need about the file under the cursor.
@@ -1470,6 +1672,15 @@ fn rename_walk(
             return true;
         }
         "function_definition" | "lambda" => {
+            // The nested function's own name is a binding in this scope.
+            if node.kind() == "function_definition"
+                && node
+                    .child_by_field_name("name")
+                    .and_then(|n| node_text(n, src))
+                    .is_some_and(|n| n == new || n == old)
+            {
+                return false;
+            }
             if let Some(params) = node.child_by_field_name("parameters") {
                 let mut cur = params.walk();
                 let shadows = params
@@ -1501,6 +1712,134 @@ fn rename_walk(
         .all(|c| rename_walk(c, src, old, new, out))
 }
 
+/// The `function_definition` whose decorated block or name starts at `handler_range.start`.
+fn find_handler_func<'t>(
+    src: &str,
+    tree: &'t tree_sitter::Tree,
+    handler_range: Range,
+    enc: Encoding,
+) -> Option<tree_sitter::Node<'t>> {
+    let start = position_to_offset(src.as_bytes(), handler_range.start, enc);
+    let mut node = tree.root_node().descendant_for_byte_range(start, start)?;
+    loop {
+        if node.kind() == "function_definition"
+            && (node.start_byte() == start
+                || node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.start_byte() == start))
+        {
+            return Some(node);
+        }
+        node = node.parent()?;
+    }
+}
+
+/// Whitespace before `off` on its line, when nothing else precedes it.
+fn leading_blank(src: &str, off: usize) -> Option<&str> {
+    let ls = src[..off].rfind('\n').map_or(0, |i| i + 1);
+    let pre = &src[ls..off];
+    pre.chars().all(|c| c == ' ' || c == '\t').then_some(pre)
+}
+
+/// Edit that adds the parameter `name: str` (no default) to the handler signature, keeping the
+/// result valid Python and matching the layout of the existing parameters. `None` when the
+/// signature has errors, the new name would capture a free name used in the body, or a
+/// default-less parameter cannot legally be added (defaults before `/`).
+fn param_insert_edit(
+    src: &str,
+    tree: &tree_sitter::Tree,
+    handler_range: Range,
+    name: &str,
+    enc: Encoding,
+) -> Option<TextEdit> {
+    let sb = src.as_bytes();
+    let func = find_handler_func(src, tree, handler_range, enc)?;
+    if func.has_error() || !is_python_identifier(name) {
+        return None;
+    }
+    let params = func.child_by_field_name("parameters")?;
+    let body = func.child_by_field_name("body")?;
+    if mentions_name(body, sb, name) {
+        return None;
+    }
+
+    let mut items: Vec<tree_sitter::Node<'_>> = vec![];
+    let mut close = None;
+    let mut trailing_comma = false;
+    let mut cur = params.walk();
+    for c in params.children(&mut cur) {
+        match c.kind() {
+            "(" | "comment" => {}
+            ")" => close = Some(c),
+            "," => trailing_comma = true,
+            _ => {
+                items.push(c);
+                trailing_comma = false;
+            }
+        }
+    }
+    let close = close?;
+
+    // A new parameter has no default: it goes before the first defaulted parameter, splat or
+    // bare `*`, and never before `/` (it would become positional-only).
+    let mut seen_default = false;
+    let mut anchor: Option<tree_sitter::Node<'_>> = None;
+    for it in &items {
+        let has_default = matches!(it.kind(), "default_parameter" | "typed_default_parameter");
+        if it.kind() == "positional_separator" && seen_default {
+            return None;
+        }
+        if (has_default || is_splat_param(*it)) && anchor.is_none() {
+            anchor = Some(*it);
+        }
+        seen_default |= has_default;
+    }
+
+    let pos = |off: usize| offset_to_position(sb, off, enc);
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let decl = format!("{name}: str");
+    let insert = |off: usize, text: String| TextEdit {
+        range: Range {
+            start: pos(off),
+            end: pos(off),
+        },
+        new_text: text,
+    };
+
+    if let Some(node) = anchor {
+        return Some(match leading_blank(src, node.start_byte()) {
+            Some(indent) => insert(
+                node.start_byte() - indent.len(),
+                format!("{indent}{decl},{eol}"),
+            ),
+            None => insert(node.start_byte(), format!("{decl}, ")),
+        });
+    }
+    let Some(last) = items.last() else {
+        return Some(insert(close.start_byte(), decl));
+    };
+    if let Some(close_indent) = leading_blank(src, close.start_byte())
+        && let Some(indent) = leading_blank(src, last.start_byte())
+    {
+        return Some(if trailing_comma {
+            insert(
+                close.start_byte() - close_indent.len(),
+                format!("{indent}{decl},{eol}"),
+            )
+        } else {
+            insert(last.end_byte(), format!(",{eol}{indent}{decl}"))
+        });
+    }
+    let lead = if !trailing_comma {
+        ", "
+    } else if src[..close.start_byte()].ends_with(char::is_whitespace) {
+        ""
+    } else {
+        " "
+    };
+    Some(insert(close.start_byte(), format!("{lead}{decl}")))
+}
+
 /// Edits that rename parameter `old` to `new` in the signature of the function starting at
 /// `handler_range` and in every reference inside its body, in descending offset order.
 /// `None` when the rename is not provably safe: the function is not found or has syntax
@@ -1517,19 +1856,7 @@ pub fn param_rename_edits(
         return None;
     }
     let sb = src.as_bytes();
-    let start = position_to_offset(sb, handler_range.start, enc);
-    let mut node = tree.root_node().descendant_for_byte_range(start, start)?;
-    let func = loop {
-        if node.kind() == "function_definition"
-            && (node.start_byte() == start
-                || node
-                    .child_by_field_name("name")
-                    .is_some_and(|n| n.start_byte() == start))
-        {
-            break node;
-        }
-        node = node.parent()?;
-    };
+    let func = find_handler_func(src, tree, handler_range, enc)?;
     if func.has_error() {
         return None;
     }
@@ -1699,13 +2026,31 @@ fn workspace_extract_action(
     let module = python_module_path(&target_uri, ctx.roots)?;
     let (callee, dep_fn) = split_depends(&ap.depends_text)?;
 
-    let mut imports = String::new();
-    for name in [
+    // What each head name denotes in the originating file; `None` when unknown, which limits
+    // the rewrite to this file.
+    let origin_bound = module_bound_names(ctx.tree.root_node(), ctx.source.as_bytes(), usize::MAX);
+    let heads = [
         dotted_head(&ap.type_text),
-        "Annotated",
         dotted_head(callee),
         dotted_head(dep_fn),
-    ] {
+    ];
+    let origin_res: Option<Vec<HeadRes>> = heads
+        .iter()
+        .map(|h| resolve_head(ctx.uri, facts, &origin_bound, h, ctx.roots))
+        .collect();
+
+    let mut imports = String::new();
+    for name in [heads[0], "Annotated", heads[1], heads[2]] {
+        if tbound.contains(name) && name != "Annotated" {
+            // The target already binds the name: it must denote what the annotation means.
+            let target_facts = ctx.state.file_facts.get(&target_uri)?;
+            let here = resolve_head(&target_uri, &target_facts, &tbound, name, ctx.roots)?;
+            let idx = heads.iter().position(|h| *h == name)?;
+            if origin_res.as_ref()?.get(idx) != Some(&here) {
+                return None;
+            }
+            continue;
+        }
         if head_available(name, &tbound) {
             continue;
         }
@@ -1742,9 +2087,6 @@ fn workspace_extract_action(
         let Some(file_src) = ctx.state.file_sources.get(file_uri).map(|s| s.clone()) else {
             continue;
         };
-        if !file_src.contains(canonical) {
-            continue;
-        }
         let Some(file_facts) = ctx.state.file_facts.get(file_uri) else {
             continue;
         };
@@ -1769,6 +2111,18 @@ fn workspace_extract_action(
         let bound = module_bound_names(tree.root_node(), file_src.as_bytes(), usize::MAX);
         if bound.contains(alias) || bound.contains("*") {
             continue;
+        }
+        // Same spelling is not enough: every name must resolve to the same definition.
+        if file_uri != ctx.uri {
+            let Some(origin) = &origin_res else {
+                continue;
+            };
+            let same = heads.iter().zip(origin).all(|(h, o)| {
+                resolve_head(file_uri, &file_facts, &bound, h, ctx.roots).as_ref() == Some(o)
+            });
+            if !same {
+                continue;
+            }
         }
         edits.sort_by(|a, b| {
             (b.range.start.line, b.range.start.character)
@@ -1804,6 +2158,69 @@ fn workspace_extract_action(
     })
 }
 
+/// What a head name of an annotation denotes in one file.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadRes {
+    Builtin,
+    /// Definition `name` in absolute module `module`.
+    Def {
+        module: String,
+        name: String,
+    },
+}
+
+/// Resolve `head` through the file's imports (relative ones made absolute), its own module
+/// level definitions, or the builtin types. `None` when it cannot be established.
+fn resolve_head(
+    uri: &Uri,
+    facts: &crate::state::FileFacts,
+    bound: &std::collections::HashSet<String>,
+    head: &str,
+    roots: &[PathBuf],
+) -> Option<HeadRes> {
+    if let Some(m) = facts.imported_from.get(head) {
+        let name = facts
+            .import_alias_originals
+            .get(head)
+            .map_or(head, String::as_str);
+        return Some(HeadRes::Def {
+            module: absolute_module(uri, m, roots)?,
+            name: name.to_owned(),
+        });
+    }
+    if bound.contains(head) {
+        return Some(HeadRes::Def {
+            module: python_module_path(uri, roots)?,
+            name: head.to_owned(),
+        });
+    }
+    PY_BUILTIN_TYPES.contains(&head).then_some(HeadRes::Builtin)
+}
+
+/// Make `module` (possibly relative, as written in `from .x import y`) absolute for `uri`.
+fn absolute_module(uri: &Uri, module: &str, roots: &[PathBuf]) -> Option<String> {
+    let dots = module.chars().take_while(|c| *c == '.').count();
+    if dots == 0 {
+        return Some(module.to_owned());
+    }
+    let own = python_module_path(uri, roots)?;
+    let mut parts: Vec<&str> = own.split('.').collect();
+    let is_init = uri_to_path(uri)?
+        .file_stem()
+        .is_some_and(|s| s == "__init__");
+    if !is_init {
+        parts.pop();
+    }
+    for _ in 1..dots {
+        parts.pop()?;
+    }
+    let rest = &module[dots..];
+    if !rest.is_empty() {
+        parts.extend(rest.split('.'));
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 /// Build the "Create dependency `{name}`" code action.
 /// Appends a stub to `deps.py` (with an import) when one exists next to the handler file,
 /// or inserts the stub above the module-level statement that references it. Offered only for a
@@ -1819,6 +2236,18 @@ fn build_create_dependency_action(
     let sb = ctx.source.as_bytes();
     let bound = module_bound_names(ctx.tree.root_node(), sb, usize::MAX);
     if bound.contains(dep_name) || bound.contains("*") {
+        return None;
+    }
+    // Builtins (`dict`) resolve already, and a name bound in an enclosing function (a factory
+    // parameter, a local) is not a module-level dependency.
+    if PY_BUILTINS.contains(&dep_name)
+        || binds_in_enclosing_function(
+            ctx.tree,
+            sb,
+            position_to_offset(sb, dep_start, ctx.enc),
+            dep_name,
+        )
+    {
         return None;
     }
     let stmt = top_level_statement(ctx.tree, position_to_offset(sb, dep_start, ctx.enc))?;
@@ -1864,6 +2293,151 @@ fn build_create_dependency_action(
         is_preferred: Some(true),
         ..Default::default()
     })
+}
+
+/// `name` is a parameter or a local binding of a function or lambda enclosing `byte`.
+fn binds_in_enclosing_function(
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+    byte: usize,
+    name: &str,
+) -> bool {
+    fn binds_locally(node: tree_sitter::Node<'_>, src: &[u8], name: &str) -> bool {
+        if node.kind() == "identifier"
+            && is_name_use(node)
+            && is_binding(node)
+            && node_text(node, src) == Some(name)
+        {
+            return true;
+        }
+        let mut cur = node.walk();
+        node.children(&mut cur).any(|c| binds_locally(c, src, name))
+    }
+    let mut node = tree.root_node().descendant_for_byte_range(byte, byte);
+    while let Some(n) = node {
+        if matches!(n.kind(), "function_definition" | "lambda") {
+            let is_param = n.child_by_field_name("parameters").is_some_and(|ps| {
+                let mut cur = ps.walk();
+                ps.named_children(&mut cur)
+                    .any(|p| param_name_node(p).and_then(|x| node_text(x, src)) == Some(name))
+            });
+            if is_param
+                || n.child_by_field_name("body")
+                    .is_some_and(|b| binds_locally(b, src, name))
+            {
+                return true;
+            }
+        }
+        node = n.parent();
+    }
+    false
+}
+
+/// Names a route block evaluates when it is defined: decorators, parameter defaults and
+/// annotations, and the return annotation (the body runs later).
+fn eager_uses(node: tree_sitter::Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    fn uses(node: tree_sitter::Node<'_>, src: &[u8], out: &mut Vec<String>) {
+        if node.kind() == "identifier"
+            && is_name_use(node)
+            && !is_binding(node)
+            && let Some(t) = node_text(node, src)
+        {
+            out.push(t.to_owned());
+        }
+        let mut cur = node.walk();
+        for c in node.children(&mut cur) {
+            uses(c, src, out);
+        }
+    }
+    match node.kind() {
+        "decorated_definition" => {
+            let mut cur = node.walk();
+            for c in node.named_children(&mut cur) {
+                if c.kind() == "decorator" {
+                    uses(c, src, out);
+                } else {
+                    eager_uses(c, src, out);
+                }
+            }
+        }
+        "function_definition" => {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                let mut cur = params.walk();
+                for p in params.named_children(&mut cur) {
+                    for field in ["type", "value"] {
+                        if let Some(c) = p.child_by_field_name(field) {
+                            uses(c, src, out);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = node.child_by_field_name("return_type") {
+                uses(r, src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Moving the module-level block `block` to `before` keeps every name it evaluates at
+/// definition time bound (a wildcard import proves nothing about a specific name).
+fn move_keeps_names_bound(
+    tree: &tree_sitter::Tree,
+    src: &str,
+    block: Range,
+    before: Position,
+    enc: Encoding,
+) -> bool {
+    let sb = src.as_bytes();
+    let start = position_to_offset(sb, block.start, enc);
+    let target = position_to_offset(sb, before, enc);
+    let root = tree.root_node();
+    let mut cur = root.walk();
+    let Some(moved) = root
+        .named_children(&mut cur)
+        .find(|n| n.start_byte() == start)
+    else {
+        return false;
+    };
+
+    let bound = module_bound_names(root, sb, target);
+    let mut used = vec![];
+    eager_uses(moved, sb, &mut used);
+    used.iter()
+        .all(|n| bound.contains(n) || PY_BUILTINS.contains(&n.as_str()))
+}
+
+/// Edit for the env file `env_uri`: a plain edit when it exists, else create it first.
+fn env_file_edit(env_uri: &Uri, exists: bool, at: Range, text: String) -> WorkspaceEdit {
+    use tower_lsp_server::ls_types::{
+        CreateFile, CreateFileOptions, DocumentChangeOperation, ResourceOp,
+    };
+    let doc = doc_edit(
+        env_uri,
+        vec![TextEdit {
+            range: at,
+            new_text: text,
+        }],
+    );
+    if exists {
+        return edits_workspace(vec![doc]);
+    }
+    WorkspaceEdit {
+        document_changes: Some(tower_lsp_server::ls_types::DocumentChanges::Operations(
+            vec![
+                DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
+                    uri: env_uri.clone(),
+                    options: Some(CreateFileOptions {
+                        overwrite: Some(false),
+                        ignore_if_exists: Some(true),
+                    }),
+                    annotation_id: None,
+                })),
+                DocumentChangeOperation::Edit(doc),
+            ],
+        )),
+        ..Default::default()
+    }
 }
 
 /// Convert a workspace file URI to a dotted Python module path relative to the deepest
@@ -2058,16 +2632,6 @@ fn longest_common_literal_path_prefix(paths: &[&str]) -> String {
     format!("/{}", common.join("/"))
 }
 
-/// Find the first decorator line (`@...`) before the handler def line, scanning backward.
-fn find_decorator_line(lines: &[&str], record: &crate::state::RouteRecord) -> Option<usize> {
-    let def_line = record.handler.range.start.line as usize;
-    (0..def_line).rev().find(|&i| {
-        lines
-            .get(i)
-            .is_some_and(|l| l.trim_start().starts_with('@'))
-    })
-}
-
 /// Find the decorator line that contains the path string at `path_range`.
 /// For single-line decorators the path line IS the decorator line; for multi-line, scan backward.
 fn find_decorator_line_for_path(lines: &[&str], path_range: Range) -> Option<usize> {
@@ -2105,24 +2669,58 @@ fn find_object_range_in_decorator(line: &str, object_name: &str, line_num: u32) 
     })
 }
 
+/// A router variable name derived from `prefix` that nothing in the module mentions.
+fn fresh_router_name(root: tree_sitter::Node<'_>, src: &[u8], prefix: &str) -> String {
+    let seg = prefix
+        .rsplit('/')
+        .find(|s| !s.is_empty() && !s.contains('{'))
+        .unwrap_or("sub");
+    let ident: String = seg
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut base = format!("{ident}_router");
+    if !is_python_identifier(&base) {
+        base = format!("_{base}");
+    }
+    if !is_python_identifier(&base) {
+        base = "sub_router".to_owned();
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while mentions_name(root, src, &name) {
+        name = format!("{base}{n}");
+        n += 1;
+    }
+    name
+}
+
 /// Build the "Extract router with prefix" code action, or None when the gate conditions are not met.
+///
+/// Every route of the object in this file must share the prefix, so the route set is unchanged:
+/// the routes move onto a fresh router that is included on the same object.
 fn extract_router_action(
     uri: &tower_lsp_server::ls_types::Uri,
     cursor_range: Range,
     facts: &crate::state::FileFacts,
     linked: &crate::state::Linked,
     state: &WorkspaceState,
-    _workspace_root: &PathBuf,
     source: &str,
+    tree: &tree_sitter::Tree,
 ) -> Option<CodeAction> {
     let lines: Vec<&str> = source.lines().collect();
-
-    // Build object_name lookup from RouteFact (not carried through to RouteRecord)
-    let object_name_map: std::collections::HashMap<&str, &str> = facts
-        .routes
-        .iter()
-        .map(|rf| (rf.handler_name.as_str(), rf.object_name.as_str()))
-        .collect();
+    let fact_of = |r: &crate::state::RouteRecord| {
+        facts
+            .routes
+            .iter()
+            .find(|f| f.handler_range == r.handler.range && f.path_range == r.path_range)
+    };
 
     // Collect all include_router targets across the workspace so we can gate out routes
     // that are already included (replacing the always-empty `chain` check from the old design)
@@ -2148,23 +2746,15 @@ fn extract_router_action(
         .collect();
 
     // Candidate routes: same file, NOT already included elsewhere, resolved, with a path_range
-    let candidates: Vec<&crate::state::RouteRecord> = linked
+    let candidates: Vec<(&crate::state::RouteRecord, &crate::state::RouteFact)> = linked
         .route_index
         .values()
         .flat_map(|v| v.iter())
         .filter(|r| &r.handler.uri == uri)
-        .filter(|r| {
-            // RouteId format: "{uri}:{handler_name}:{method}" — uri may contain colons,
-            // so split from the right to get handler_name
-            let handler_name = r.id.0.rsplit(':').nth(1).unwrap_or("");
-            let obj_name = object_name_map
-                .get(handler_name)
-                .copied()
-                .unwrap_or(handler_name);
-            !included_targets.contains(obj_name)
-        })
         .filter(|r| matches!(r.resolved_path, ResolvedPath::Resolved(_)))
         .filter(|r| r.path_range.is_some())
+        .filter_map(|r| fact_of(r).map(|f| (r, f)))
+        .filter(|(_, f)| !included_targets.contains(f.object_name.as_str()))
         .collect();
 
     if candidates.len() < 2 {
@@ -2172,31 +2762,41 @@ fn extract_router_action(
     }
 
     // Find the handler the cursor is on
-    let cursor_record = candidates.iter().copied().find(|r| {
+    let (_, cursor_fact) = candidates.iter().copied().find(|(r, _)| {
         position_in_range(
             cursor_range.start,
             r.handler.range.start,
             r.handler.range.end,
         ) || position_in_range(cursor_range.end, r.handler.range.start, r.handler.range.end)
     })?;
-
-    let cursor_obj = *object_name_map.get(cursor_record.name.as_str())?;
+    let cursor_obj = cursor_fact.object_name.as_str();
 
     // Restrict to routes on the same object
-    let same_obj: Vec<&crate::state::RouteRecord> = candidates
+    let same_obj: Vec<(&crate::state::RouteRecord, &crate::state::RouteFact)> = candidates
         .iter()
         .copied()
-        .filter(|r| object_name_map.get(r.name.as_str()) == Some(&cursor_obj))
+        .filter(|(_, f)| f.object_name == cursor_obj)
         .collect();
 
-    if same_obj.len() < 2 {
+    // Every route registered on the object must be part of the rewrite (a route with an
+    // unresolved path or in another scope would silently stay behind).
+    let route_key = |f: &crate::state::RouteFact| (f.handler_range, f.path_range);
+    let object_routes: std::collections::HashSet<_> = facts
+        .routes
+        .iter()
+        .filter(|f| f.object_name == cursor_obj)
+        .map(route_key)
+        .collect();
+    let same_obj_routes: std::collections::HashSet<_> =
+        same_obj.iter().map(|(_, f)| route_key(f)).collect();
+    if same_obj_routes.len() < 2 || same_obj_routes != object_routes {
         return None;
     }
 
     // Compute LCP of all paths on this object
     let all_paths: Vec<&str> = same_obj
         .iter()
-        .filter_map(|r| match &r.resolved_path {
+        .filter_map(|(r, _)| match &r.resolved_path {
             ResolvedPath::Resolved(p) => Some(p.as_str()),
             _ => None,
         })
@@ -2211,7 +2811,7 @@ fn extract_router_action(
     // Use p.get() to avoid a panic when prefix.len() is not a valid char boundary.
     let group: Vec<&crate::state::RouteRecord> = same_obj
         .iter()
-        .copied()
+        .map(|(r, _)| *r)
         .filter(|r| match &r.resolved_path {
             ResolvedPath::Resolved(p) => {
                 p == &prefix
@@ -2225,26 +2825,20 @@ fn extract_router_action(
     if group.len() < 2 {
         return None;
     }
+    // The router declaration goes above the first decorator, which must start a module-level
+    // statement.
+    if group.iter().any(|r| r.block_range.start.character != 0) {
+        return None;
+    }
+    let first_record = group
+        .iter()
+        .min_by_key(|r| (r.block_range.start.line, r.block_range.start.character))?;
 
-    // Pick router variable name (avoid "router" if already declared in this file)
-    let router_name: String = if facts.routers.iter().any(|r| r.name == "router") {
-        let last_seg = prefix
-            .rsplit('/')
-            .find(|s| !s.is_empty() && !s.contains('{'))
-            .unwrap_or("sub");
-        format!("{last_seg}_router")
-    } else {
-        "router".to_owned()
-    };
-
+    let router_name = fresh_router_name(tree.root_node(), source.as_bytes(), &prefix);
     let needs_apirouter_import = !facts
         .imported_names
         .iter()
         .any(|n| n == "APIRouter" || n == "*");
-
-    // Find first handler's decorator line for the insert position
-    let first_record = group.iter().min_by_key(|r| r.handler.range.start.line)?;
-    let first_deco_line = find_decorator_line(&lines, first_record)?;
 
     // Build edits, highest line first (defensive ordering for non-compliant LSP clients)
     let mut edits: Vec<
@@ -2266,7 +2860,7 @@ fn extract_router_action(
     let mut seen_path_ranges = std::collections::HashSet::<Range>::new();
 
     for record in &sorted_group {
-        let path_range = record.path_range.unwrap();
+        let path_range = record.path_range?;
         if !seen_path_ranges.insert(path_range) {
             continue;
         }
@@ -2296,20 +2890,17 @@ fn extract_router_action(
         }));
     }
 
-    // Insert router declaration + optional APIRouter import before first decorator
-    let mut router_decl = String::new();
+    // Router declaration before the FIRST decorator of the first moved handler (stacked
+    // decorators included); the `APIRouter` import joins the module imports.
     if needs_apirouter_import {
-        router_decl.push_str("from fastapi import APIRouter\n");
+        edits.push(tower_lsp_server::ls_types::OneOf::Left(TextEdit {
+            range: line_start(import_insert_line(source)),
+            new_text: "from fastapi import APIRouter\n".to_owned(),
+        }));
     }
-    router_decl.push_str(&format!(
-        "{router_name} = APIRouter(prefix=\"{prefix}\")\n\n"
-    ));
     edits.push(tower_lsp_server::ls_types::OneOf::Left(TextEdit {
-        range: Range {
-            start: Position::new(first_deco_line as u32, 0),
-            end: Position::new(first_deco_line as u32, 0),
-        },
-        new_text: router_decl,
+        range: line_start(first_record.block_range.start.line),
+        new_text: format!("{router_name} = APIRouter(prefix=\"{prefix}\")\n\n\n"),
     }));
 
     Some(CodeAction {
@@ -2435,47 +3026,6 @@ mod tests {
     }
 
     #[test]
-    fn param_missing_arg_action_offered_on_path_segment() {
-        let uri: Uri = "file:///app.py".parse().unwrap();
-        let path_param = PathParam {
-            name: "book_id".to_owned(),
-            converter: PathConverter::Str,
-        };
-        let (_, record) = make_route(
-            &uri,
-            "/items/{book_id}",
-            vec![path_param],
-            vec![],
-            vec![],
-            Some(Position::new(5, 15)),
-            false,
-        );
-        let state = make_state(&uri, record);
-        // `{book_id}` is at path offset 7 (0-based), length 9
-        // path_range starts at (2, 0), content starts at col 1 (skip quote)
-        // so segment col_start = 0 + 1 + 7 = 8, col_end = 8 + 9 = 17
-        let cursor = Position::new(2, 8);
-        let params = make_params(&uri, cursor);
-        let actions = code_actions(&state, &params, &PathBuf::from("/tmp"), &[], false);
-
-        let titles: Vec<&str> = actions
-            .iter()
-            .filter_map(|a| {
-                if let CodeActionOrCommand::CodeAction(ca) = a {
-                    Some(ca.title.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(
-            titles.iter().any(|t| t.contains("book_id")),
-            "expected add-param action, got: {:?}",
-            titles
-        );
-    }
-
-    #[test]
     fn param_missing_arg_action_not_offered_when_cursor_misses_segment() {
         let uri: Uri = "file:///app.py".parse().unwrap();
         let path_param = PathParam {
@@ -2510,94 +3060,6 @@ mod tests {
             param_actions.is_empty(),
             "action should not appear when cursor misses segment"
         );
-    }
-
-    #[test]
-    fn param_missing_arg_no_comma_for_empty_params() {
-        let uri: Uri = "file:///app.py".parse().unwrap();
-        let path_param = PathParam {
-            name: "x".to_owned(),
-            converter: PathConverter::Str,
-        };
-        let (_, record) = make_route(
-            &uri,
-            "/{x}",
-            vec![path_param],
-            vec![],
-            vec![],
-            Some(Position::new(5, 10)),
-            false,
-        );
-        let state = make_state(&uri, record);
-        // `{x}` is at path offset 1, length 3; col_start = 0 + 1 + 1 = 2, col_end = 5
-        let params = make_params(&uri, Position::new(2, 2));
-        let actions = code_actions(&state, &params, &PathBuf::from("/tmp"), &[], false);
-
-        let action = actions
-            .iter()
-            .find_map(|a| {
-                if let CodeActionOrCommand::CodeAction(ca) = a {
-                    Some(ca)
-                } else {
-                    None
-                }
-            })
-            .expect("action should exist");
-        let edit = action.edit.as_ref().unwrap();
-        if let Some(tower_lsp_server::ls_types::DocumentChanges::Edits(edits)) =
-            &edit.document_changes
-        {
-            let text = &edits[0].edits[0];
-            if let tower_lsp_server::ls_types::OneOf::Left(te) = text {
-                assert!(
-                    !te.new_text.starts_with(','),
-                    "empty params should not start with comma"
-                );
-                assert!(te.new_text.contains("x: str"));
-            }
-        }
-    }
-
-    #[test]
-    fn param_missing_arg_adds_comma_when_params_exist() {
-        let uri: Uri = "file:///app.py".parse().unwrap();
-        let path_param = PathParam {
-            name: "x".to_owned(),
-            converter: PathConverter::Str,
-        };
-        let (_, record) = make_route(
-            &uri,
-            "/{x}",
-            vec![path_param],
-            vec!["request".to_owned()],
-            vec![Range::default()],
-            Some(Position::new(5, 20)),
-            false,
-        );
-        let state = make_state(&uri, record);
-        let params = make_params(&uri, Position::new(2, 2));
-        let actions = code_actions(&state, &params, &PathBuf::from("/tmp"), &[], false);
-
-        let action = actions
-            .iter()
-            .find_map(|a| {
-                if let CodeActionOrCommand::CodeAction(ca) = a {
-                    Some(ca)
-                } else {
-                    None
-                }
-            })
-            .expect("action should exist");
-        let edit = action.edit.as_ref().unwrap();
-        if let Some(tower_lsp_server::ls_types::DocumentChanges::Edits(edits)) =
-            &edit.document_changes
-            && let tower_lsp_server::ls_types::OneOf::Left(te) = &edits[0].edits[0]
-        {
-            assert!(
-                te.new_text.starts_with(", "),
-                "should prepend comma when params exist"
-            );
-        }
     }
 
     #[test]
@@ -2971,40 +3433,6 @@ mod tests {
         state.file_sources.insert(uri.clone(), src.to_owned());
         let cursor = Position::new(path_range.start.line, path_range.start.character + 8);
         (uri, state, cursor)
-    }
-
-    #[test]
-    fn add_parameter_inserts_before_first_defaulted_param() {
-        let src = "@app.get(\"/items/{book_id}\")\ndef get_item(q: int = 0, db=Depends(get_db)):\n    ...\n";
-        let insert = crate::state::ParamInsert {
-            position: range_of(src, "q: int").start,
-            before: String::new(),
-            after: ", ".to_owned(),
-        };
-        let (uri, state, cursor) = add_param_fixture(src, insert, vec!["q".into(), "db".into()]);
-        let actions = run(&state, &uri, cursor);
-        let action = action_titled(&actions, "Add parameter `book_id: str`").expect("add action");
-        assert_eq!(
-            apply_action(action, &uri, src),
-            "@app.get(\"/items/{book_id}\")\ndef get_item(book_id: str, q: int = 0, db=Depends(get_db)):\n    ...\n"
-        );
-    }
-
-    #[test]
-    fn add_parameter_handles_trailing_comma_signature() {
-        let src = "@app.get(\"/items/{book_id}\")\ndef get_item(\n    a,\n):\n    ...\n";
-        let insert = crate::state::ParamInsert {
-            position: range_of(src, "):\n").start,
-            before: "    ".to_owned(),
-            after: ",\n".to_owned(),
-        };
-        let (uri, state, cursor) = add_param_fixture(src, insert, vec!["a".into()]);
-        let actions = run(&state, &uri, cursor);
-        let action = action_titled(&actions, "Add parameter").expect("add action");
-        assert_eq!(
-            apply_action(action, &uri, src),
-            "@app.get(\"/items/{book_id}\")\ndef get_item(\n    a,\n    book_id: str,\n):\n    ...\n"
-        );
     }
 
     #[test]
@@ -3539,149 +3967,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn route_shadowed_move_above_offered_same_file() {
-        let uri: Uri = "file:///app.py".parse().unwrap();
-
-        // Provide source text:
-        // Line 0: @app.get('/items/{id}')
-        // Line 1: def get_book(id: str): ...
-        // Line 2: (blank)
-        // Line 3: @app.get('/items/featured')
-        // Line 4: def get_featured(): ...
-        let source = "@app.get('/items/{id}')\ndef get_book(id: str): ...\n\n@app.get('/items/featured')\ndef get_featured(): ...\n";
-        // Line 0: @app.get('/items/{id}')
-        // Line 1: def get_book(id: str): ...
-        // Line 2: (blank)
-        // Line 3: @app.get('/items/featured')
-        // Line 4: def get_featured(): ...
-
-        // Adjust ranges to match actual line numbers
-        let shadower_range_adj = Range {
-            start: Position::new(1, 0),
-            end: Position::new(1, 26),
-        };
-        let shadowed_range_adj = Range {
-            start: Position::new(4, 0),
-            end: Position::new(4, 22),
-        };
-
-        let id_sh = RouteId("app.shadower2".to_owned());
-        let shadower2 = RouteRecord {
-            id: id_sh.clone(),
-            ordinal: 0,
-            name: "get_book".to_owned(),
-            method: Method::Get,
-            resolved_path: ResolvedPath::Resolved("/items/{id}".to_owned()),
-            decorator_path: "/items/{id}".to_owned(),
-            chain: vec![],
-            handler: StateLocation {
-                uri: uri.clone(),
-                range: shadower_range_adj,
-            },
-            path_params: vec![PathParam {
-                name: "id".to_owned(),
-                converter: PathConverter::Str,
-            }],
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            dependencies: vec![],
-            middleware: vec![],
-            path_range: None,
-            path_quote_width: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            param_insert: None,
-            block_range: Range {
-                start: Position::new(0, 0),
-                end: Position::new(1, 26),
-            },
-            operation_id: None,
-            operation_id_range: None,
-            tags: vec![],
-            param_markers: vec![],
-            root_app: None,
-            handler_has_splat_args: false,
-            handler_params_known: true,
-        };
-        let id_sd = RouteId("app.shadowed2".to_owned());
-        let shadowed2 = RouteRecord {
-            id: id_sd.clone(),
-            ordinal: 1,
-            name: "get_featured".to_owned(),
-            method: Method::Get,
-            resolved_path: ResolvedPath::Resolved("/items/featured".to_owned()),
-            decorator_path: "/items/featured".to_owned(),
-            chain: vec![],
-            handler: StateLocation {
-                uri: uri.clone(),
-                range: shadowed_range_adj,
-            },
-            path_params: vec![],
-            response_model: None,
-            response_model_range: None,
-            return_annotation: None,
-            dependencies: vec![],
-            middleware: vec![],
-            path_range: None,
-            path_quote_width: None,
-            handler_params: vec![],
-            handler_param_ranges: vec![],
-            param_insert: None,
-            block_range: Range {
-                start: Position::new(3, 0),
-                end: Position::new(4, 22),
-            },
-            operation_id: None,
-            operation_id_range: None,
-            tags: vec![],
-            param_markers: vec![],
-            root_app: None,
-            handler_has_splat_args: false,
-            handler_params_known: true,
-        };
-
-        let state = WorkspaceState::new(ResolvedConfig::default_for_root(PathBuf::from("/tmp")));
-        state
-            .file_facts
-            .insert(uri.clone(), FileFacts::new(uri.clone()));
-        state.file_sources.insert(uri.clone(), source.to_owned());
-        let mut linked = Linked::default();
-        linked.route_index.insert(id_sh, vec![shadower2]);
-        linked.route_index.insert(id_sd, vec![shadowed2]);
-        state.linked.store(Arc::new(linked));
-
-        let cursor = Position::new(4, 0); // cursor on shadowed handler
-        let params = make_params(&uri, cursor);
-        let actions = code_actions(&state, &params, &PathBuf::from("/tmp"), &[], false);
-
-        let move_action = actions.iter().find_map(|a| {
-            if let CodeActionOrCommand::CodeAction(ca) = a {
-                if ca.title.starts_with("Move route above") {
-                    Some(ca)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        });
-        assert!(
-            move_action.is_some(),
-            "Move route above action should be offered"
-        );
-        let action = move_action.unwrap();
-        assert!(
-            action.title.contains("get_book"),
-            "title names the shadowing handler"
-        );
-        assert_eq!(
-            apply_action(action, &uri, source),
-            "@app.get('/items/featured')\ndef get_featured(): ...\n\n@app.get('/items/{id}')\ndef get_book(id: str): ...\n"
-        );
-    }
-
     // ── extract/router tests ─────────────────────────────────────────────────
 
     /// Build a RouteFact for the extract-router tests.
@@ -3718,6 +4003,7 @@ mod tests {
             scope: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            ..Default::default()
         }
     }
 
@@ -3827,125 +4113,6 @@ mod tests {
             action.title.contains("/books"),
             "title must include the prefix"
         );
-    }
-
-    #[test]
-    fn extract_router_rewrites_path_and_object_name() {
-        let source = "@app.get(\"/books\")\ndef list_books(): ...\n@app.get(\"/books/{book_id}\")\ndef get_book(book_id: int): ...\n";
-        let uri: Uri = "file:///project/app.py".parse().unwrap();
-
-        let pr1 = Range {
-            start: Position::new(0, 9),
-            end: Position::new(0, 17),
-        };
-        let hr1 = Range {
-            start: Position::new(1, 0),
-            end: Position::new(1, 20),
-        };
-        let pr2 = Range {
-            start: Position::new(2, 9),
-            end: Position::new(2, 27),
-        };
-        let hr2 = Range {
-            start: Position::new(3, 0),
-            end: Position::new(3, 30),
-        };
-
-        let rf1 = make_route_fact("list_books", "app", "/books", pr1, hr1);
-        let rf2 = make_route_fact("get_book", "app", "/books/{book_id}", pr2, hr2);
-        let rr1 = make_direct_route(&uri, "list_books", "/books", pr1, hr1);
-        let rr2 = make_direct_route(&uri, "get_book", "/books/{book_id}", pr2, hr2);
-
-        let state =
-            WorkspaceState::new(ResolvedConfig::default_for_root(PathBuf::from("/project")));
-        let mut facts = FileFacts::new(uri.clone());
-        facts.routes.push(rf1);
-        facts.routes.push(rf2);
-        state.file_facts.insert(uri.clone(), facts);
-        state.file_sources.insert(uri.clone(), source.to_owned());
-        let mut linked = Linked::default();
-        linked.route_index.insert(rr1.id.clone(), vec![rr1]);
-        linked.route_index.insert(rr2.id.clone(), vec![rr2]);
-        state.linked.store(Arc::new(linked));
-
-        let params = make_params(&uri, Position::new(1, 0));
-        let actions = code_actions(&state, &params, &PathBuf::from("/project"), &[], false);
-
-        let extract = actions
-            .iter()
-            .find_map(|a| {
-                if let CodeActionOrCommand::CodeAction(ca) = a {
-                    if ca.title.contains("Extract router") {
-                        Some(ca)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            .expect("action should exist");
-
-        if let Some(tower_lsp_server::ls_types::DocumentChanges::Edits(edits)) = extract
-            .edit
-            .as_ref()
-            .and_then(|e| e.document_changes.as_ref())
-        {
-            let all_edits: Vec<_> = edits.iter().flat_map(|e| e.edits.iter()).collect();
-            // Path /books → "" (empty, stripped prefix)
-            let has_empty_path = all_edits.iter().any(|e| {
-                if let tower_lsp_server::ls_types::OneOf::Left(te) = e {
-                    te.new_text == "\"\""
-                } else {
-                    false
-                }
-            });
-            assert!(has_empty_path, "should strip prefix from /books → \"\"");
-            // Path /books/{book_id} → /{book_id}
-            let has_stripped_path = all_edits.iter().any(|e| {
-                if let tower_lsp_server::ls_types::OneOf::Left(te) = e {
-                    te.new_text == "\"/{book_id}\""
-                } else {
-                    false
-                }
-            });
-            assert!(
-                has_stripped_path,
-                "should strip prefix from /books/{{book_id}} → /{{book_id}}"
-            );
-            // Object name `app` → `router`
-            let has_obj_rename = all_edits.iter().any(|e| {
-                if let tower_lsp_server::ls_types::OneOf::Left(te) = e {
-                    te.new_text == "router"
-                } else {
-                    false
-                }
-            });
-            assert!(
-                has_obj_rename,
-                "should rename object_name from app to router"
-            );
-            // Router declaration insert
-            let has_router_decl = all_edits.iter().any(|e| {
-                if let tower_lsp_server::ls_types::OneOf::Left(te) = e {
-                    te.new_text.contains("APIRouter(prefix=\"/books\")")
-                } else {
-                    false
-                }
-            });
-            assert!(has_router_decl, "should insert APIRouter declaration");
-            // include_router append
-            let has_include = all_edits.iter().any(|e| {
-                if let tower_lsp_server::ls_types::OneOf::Left(te) = e {
-                    te.new_text.contains("app.include_router(router)")
-                } else {
-                    false
-                }
-            });
-            assert!(has_include, "should append include_router call");
-        } else {
-            panic!("expected document_changes with edits");
-        }
     }
 
     #[test]
@@ -4143,46 +4310,6 @@ mod tests {
             format!(
                 "{EXTRACT_HEAD}SessionDep = Annotated[Session, Depends(get_db)]\n\n\n@app.get(\"/a\")\ndef a(db: SessionDep): ...\n\n\n@app.get(\"/b\")\ndef b(db: SessionDep): ...\n"
             )
-        );
-    }
-
-    #[test]
-    fn extract_dependency_workspace_defines_alias_in_deps_py_with_imports() {
-        let handler_src = "from sqlalchemy.orm import Session\nfrom typing import Annotated\nfrom fastapi import Depends\nfrom app.deps import get_db\n\n\n@app.get(\"/a\")\ndef a(db: Annotated[Session, Depends(get_db)]): ...\n";
-        let deps_src = "from fastapi import Depends\n\n\ndef get_db():\n    ...\n";
-        let (uri, state, cursor) = extract_state(handler_src, "Session");
-        let deps_uri: Uri = "file:///project/app/deps.py".parse().unwrap();
-        state
-            .file_sources
-            .insert(deps_uri.clone(), deps_src.to_owned());
-        let mut deps_facts = FileFacts::new(deps_uri.clone());
-        deps_facts.dep_defs.push(crate::state::DepDef {
-            is_class: false,
-            name: "get_db".to_owned(),
-            node_id: crate::state::NodeId {
-                uri: deps_uri.clone(),
-                range: Range::default(),
-            },
-            has_yield: false,
-            param_names: vec![],
-        });
-        state.file_facts.insert(deps_uri.clone(), deps_facts);
-        state
-            .file_facts
-            .get_mut(&uri)
-            .unwrap()
-            .imported_from
-            .insert("Session".to_owned(), "sqlalchemy.orm".to_owned());
-
-        let actions = run(&state, &uri, cursor);
-        let action = action_titled(&actions, "(workspace)").expect("workspace variant");
-        assert_eq!(
-            apply_action(action, &uri, handler_src),
-            "from app.deps import SessionDep\nfrom sqlalchemy.orm import Session\nfrom typing import Annotated\nfrom fastapi import Depends\nfrom app.deps import get_db\n\n\n@app.get(\"/a\")\ndef a(db: SessionDep): ...\n"
-        );
-        assert_eq!(
-            apply_action(action, &deps_uri, deps_src),
-            "from sqlalchemy.orm import Session\nfrom typing import Annotated\nfrom fastapi import Depends\n\n\ndef get_db():\n    ...\n\n\nSessionDep = Annotated[Session, Depends(get_db)]\n"
         );
     }
 
@@ -4864,139 +4991,6 @@ mod tests {
 
     // ── move route above ─────────────────────────────────────────────────────
 
-    /// Build a state with one route per `(handler, path, block needle start, block end needle)`.
-    fn shadow_state(src: &str, routes: &[(&str, &str, &str, &str)]) -> (Uri, Arc<WorkspaceState>) {
-        let uri: Uri = "file:///app.py".parse().unwrap();
-        let mut linked = Linked::default();
-        for (ordinal, (name, path, block_start, block_end)) in routes.iter().enumerate() {
-            let block = Range {
-                start: range_of(src, block_start).start,
-                end: range_of(src, block_end).end,
-            };
-            let mut record = make_direct_route(
-                &uri,
-                name,
-                path,
-                Range::default(),
-                range_of(src, &format!("def {name}(")),
-            );
-            record.ordinal = ordinal as u32;
-            record.block_range = block;
-            if path.contains('{') {
-                record.path_params = vec![PathParam {
-                    name: "id".to_owned(),
-                    converter: PathConverter::Str,
-                }];
-            }
-            linked.route_index.insert(record.id.clone(), vec![record]);
-        }
-        let state = WorkspaceState::new(ResolvedConfig::default_for_root(PathBuf::from("/tmp")));
-        state
-            .file_facts
-            .insert(uri.clone(), FileFacts::new(uri.clone()));
-        state.file_sources.insert(uri.clone(), src.to_owned());
-        state.linked.store(Arc::new(linked));
-        (uri, state)
-    }
-
-    fn move_action(
-        state: &WorkspaceState,
-        uri: &Uri,
-        handler_needle: &str,
-        src: &str,
-    ) -> Option<CodeAction> {
-        let cursor = range_of(src, handler_needle).start;
-        let actions = code_actions(
-            state,
-            &make_params(uri, cursor),
-            &PathBuf::from("/tmp"),
-            &[],
-            false,
-        );
-        action_titled(&actions, "Move route above").cloned()
-    }
-
-    #[test]
-    fn move_route_moves_whole_multiline_decorator_block() {
-        let src = "@app.get(\n    \"/items/{item_id}\",\n    summary=\"s\",\n)\ndef get_item(item_id: int):\n    return 1\n\n\n@app.get(\"/items/featured\")\ndef featured():\n    return 2\n";
-        let (uri, state) = shadow_state(
-            src,
-            &[
-                ("get_item", "/items/{item_id}", "@app.get(\n", "return 1"),
-                (
-                    "featured",
-                    "/items/featured",
-                    "@app.get(\"/items/featured\")",
-                    "return 2",
-                ),
-            ],
-        );
-        let action = move_action(&state, &uri, "def featured(", src).expect("move action");
-        assert_eq!(
-            apply_action(&action, &uri, src),
-            "@app.get(\"/items/featured\")\ndef featured():\n    return 2\n\n\n@app.get(\n    \"/items/{item_id}\",\n    summary=\"s\",\n)\ndef get_item(item_id: int):\n    return 1\n"
-        );
-    }
-
-    #[test]
-    fn move_route_is_a_single_move_not_a_swap() {
-        let src = "@app.get(\"/a/{id}\")\ndef a(id): ...\n\n\n@app.get(\"/b\")\ndef b(): ...\n\n\n@app.get(\"/a/new\")\ndef c(): ...\n";
-        let (uri, state) = shadow_state(
-            src,
-            &[
-                ("a", "/a/{id}", "@app.get(\"/a/{id}\")", "def a(id): ..."),
-                ("b", "/b", "@app.get(\"/b\")", "def b(): ..."),
-                ("c", "/a/new", "@app.get(\"/a/new\")", "def c(): ..."),
-            ],
-        );
-        let action = move_action(&state, &uri, "def c(", src).expect("move action");
-        assert_eq!(
-            doc_edits_for(&action, &uri).len(),
-            2,
-            "one delete and one insert"
-        );
-        assert_eq!(
-            apply_action(&action, &uri, src),
-            "@app.get(\"/a/new\")\ndef c(): ...\n\n\n@app.get(\"/a/{id}\")\ndef a(id): ...\n\n\n@app.get(\"/b\")\ndef b(): ...\n"
-        );
-    }
-
-    #[test]
-    fn move_route_works_without_trailing_newline_and_with_crlf() {
-        let src =
-            "@app.get(\"/a/{id}\")\r\ndef a(id): ...\r\n\r\n@app.get(\"/a/new\")\r\ndef c(): ...";
-        let (uri, state) = shadow_state(
-            src,
-            &[
-                ("a", "/a/{id}", "@app.get(\"/a/{id}\")", "def a(id): ..."),
-                ("c", "/a/new", "@app.get(\"/a/new\")", "def c(): ..."),
-            ],
-        );
-        let action = move_action(&state, &uri, "def c(", src).expect("move action");
-        assert_eq!(
-            apply_action(&action, &uri, src),
-            "@app.get(\"/a/new\")\r\ndef c(): ...\r\n\r\n@app.get(\"/a/{id}\")\r\ndef a(id): ...\r\n"
-        );
-    }
-
-    #[test]
-    fn move_route_not_offered_for_indented_blocks() {
-        let src = "class R:\n    @app.get(\"/a/{id}\")\n    def a(self, id): ...\n\n    @app.get(\"/a/new\")\n    def c(self): ...\n";
-        let (uri, state) = shadow_state(
-            src,
-            &[
-                (
-                    "a",
-                    "/a/{id}",
-                    "@app.get(\"/a/{id}\")",
-                    "def a(self, id): ...",
-                ),
-                ("c", "/a/new", "@app.get(\"/a/new\")", "def c(self): ..."),
-            ],
-        );
-        assert!(move_action(&state, &uri, "def c(", src).is_none());
-    }
-
     // ── create model (disk-backed) ───────────────────────────────────────────
 
     struct TempProject(PathBuf);
@@ -5190,5 +5184,463 @@ mod tests {
             apply_action(action, &uri, src),
             "x = (\"😀\", \"book_list.html\")\n"
         );
+    }
+
+    // ── real-pipeline fixtures (real extractors + linker) ────────────────────
+
+    const APP_HEAD: &str = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n";
+
+    fn puri(path: &str) -> Uri {
+        format!("file:///project/{path}").parse().unwrap()
+    }
+
+    /// Index `files` (paths under `/project`) with the real extractors and link them.
+    async fn real_state(files: &[(&str, &str)]) -> Arc<WorkspaceState> {
+        let state =
+            WorkspaceState::new(ResolvedConfig::default_for_root(PathBuf::from("/project")));
+        for (path, src) in files {
+            let uri = puri(path);
+            let tree = parse_file(src.as_bytes());
+            let facts = crate::server::extract_all_facts(
+                src.as_bytes(),
+                &tree,
+                &uri,
+                false,
+                &[],
+                Encoding::Utf16,
+            );
+            state.file_facts.insert(uri.clone(), facts);
+            state.file_sources.insert(uri, (*src).to_owned());
+        }
+        crate::linking::relink(&state).await;
+        state
+    }
+
+    /// Actions at `needle` (+ `delta` columns) in `path`.
+    fn actions_at(
+        state: &WorkspaceState,
+        path: &str,
+        src: &str,
+        needle: &str,
+        delta: u32,
+    ) -> Vec<CodeActionOrCommand> {
+        let start = range_of(src, needle).start;
+        run(
+            state,
+            &puri(path),
+            Position::new(start.line, start.character + delta),
+        )
+    }
+
+    fn titles(actions: &[CodeActionOrCommand]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) => Some(ca.title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // ── add parameter ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn add_parameter_follows_signature_layout() {
+        let cases = [
+            ("def f():", "def f(x: str):"),
+            (
+                "def f(request: Request):",
+                "def f(request: Request, x: str):",
+            ),
+            (
+                "def f(q: int = 0, db=Depends(get_db)):",
+                "def f(x: str, q: int = 0, db=Depends(get_db)):",
+            ),
+            (
+                "def f(\n    q: int,\n    limit: int,\n):",
+                "def f(\n    q: int,\n    limit: int,\n    x: str,\n):",
+            ),
+            (
+                "def f(\n    q: int\n):",
+                "def f(\n    q: int,\n    x: str\n):",
+            ),
+            (
+                "def f(\n    q: int = 0,\n):",
+                "def f(\n    x: str,\n    q: int = 0,\n):",
+            ),
+            ("def f(q: int, /):", "def f(q: int, /, x: str):"),
+            (
+                "def f(q: int, /, r: int = 1):",
+                "def f(q: int, /, x: str, r: int = 1):",
+            ),
+        ];
+        for (sig, want) in cases {
+            let src = format!("{APP_HEAD}@app.get(\"/items/{{x}}\")\n{sig}\n    return 1\n");
+            let state = real_state(&[("main.py", &src)]).await;
+            let actions = actions_at(&state, "main.py", &src, "{x}", 1);
+            let action = action_titled(&actions, "Add parameter `x: str`")
+                .unwrap_or_else(|| panic!("no add-parameter action for `{sig}`"));
+            assert_eq!(
+                apply_action(action, &puri("main.py"), &src),
+                format!("{APP_HEAD}@app.get(\"/items/{{x}}\")\n{want}\n    return 1\n"),
+                "for `{sig}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_parameter_not_offered_when_it_would_change_meaning() {
+        // `json` is a module global used in the body: a parameter would shadow it.
+        let shadows = format!(
+            "{APP_HEAD}import json\n\n\n@app.get(\"/items/{{json}}\")\ndef f():\n    return json.dumps(1)\n"
+        );
+        // A default before `/` makes a required parameter impossible after it.
+        let positional =
+            format!("{APP_HEAD}@app.get(\"/items/{{x}}\")\ndef f(q: int = 0, /):\n    return 1\n");
+        for (src, needle) in [(&shadows, "{json}"), (&positional, "{x}")] {
+            let state = real_state(&[("main.py", src)]).await;
+            let actions = actions_at(&state, "main.py", src, needle, 1);
+            assert!(
+                action_titled(&actions, "Add parameter").is_none(),
+                "offered for:\n{src}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stacked_decorators_yield_one_rename_and_one_segment_fix_for_every_path() {
+        let src = format!(
+            "{APP_HEAD}@app.get(\"/r/{{user_id}}\")\n@app.put(\"/q/{{user_id}}\")\ndef h(user_idd: int):\n    return {{\"id\": user_idd}}\n"
+        );
+        let state = real_state(&[("main.py", &src)]).await;
+        let actions = actions_at(&state, "main.py", &src, "user_idd: int", 0);
+        let all = titles(&actions);
+        assert_eq!(
+            all.iter()
+                .filter(|t| t.contains("Rename parameter"))
+                .count(),
+            1,
+            "{all:?}"
+        );
+        assert_eq!(
+            all.iter().filter(|t| t.contains("segment")).count(),
+            1,
+            "{all:?}"
+        );
+        let seg = action_titled(&actions, "segment").unwrap();
+        assert_eq!(
+            apply_action(seg, &puri("main.py"), &src),
+            format!(
+                "{APP_HEAD}@app.get(\"/r/{{user_id}}/{{user_idd}}\")\n@app.put(\"/q/{{user_id}}/{{user_idd}}\")\ndef h(user_idd: int):\n    return {{\"id\": user_idd}}\n"
+            )
+        );
+    }
+
+    // ── rename guards ────────────────────────────────────────────────────────
+
+    #[test]
+    fn rename_refuses_when_a_nested_def_is_named_like_the_new_parameter() {
+        let src = "def h(user_idd: int):\n    def user_id(user_idd):\n        return user_idd * 2\n    return {\"id\": user_idd}\n";
+        assert!(rename(src, "def h", "user_idd", "user_id").is_none());
+        let rebinding =
+            "def h(user_idd: int):\n    def user_idd():\n        return 1\n    return user_idd\n";
+        assert!(rename(rebinding, "def h", "user_idd", "user_id").is_none());
+        let lambda_param =
+            "def h(user_idd: int):\n    f = lambda user_id: user_id\n    return f(user_idd)\n";
+        assert!(rename(lambda_param, "def h", "user_idd", "user_id").is_none());
+    }
+
+    // ── move route above ─────────────────────────────────────────────────────
+
+    fn move_title(actions: &[CodeActionOrCommand]) -> Option<&CodeAction> {
+        action_titled(actions, "Move route above")
+    }
+
+    #[tokio::test]
+    async fn move_route_moves_whole_multiline_decorator_block() {
+        let body = "@app.get(\n    \"/items/{item_id}\",\n    summary=\"s\",\n)\ndef get_item(item_id: int):\n    return 1\n\n\n@app.get(\"/items/featured\")\ndef featured():\n    return 2\n";
+        let src = format!("{APP_HEAD}{body}");
+        let state = real_state(&[("main.py", &src)]).await;
+        let actions = actions_at(&state, "main.py", &src, "def featured(", 0);
+        let action = move_title(&actions).expect("move action");
+        assert_eq!(
+            doc_edits_for(action, &puri("main.py")).len(),
+            2,
+            "one delete and one insert"
+        );
+        assert_eq!(
+            apply_action(action, &puri("main.py"), &src),
+            format!(
+                "{APP_HEAD}@app.get(\"/items/featured\")\ndef featured():\n    return 2\n\n\n@app.get(\n    \"/items/{{item_id}}\",\n    summary=\"s\",\n)\ndef get_item(item_id: int):\n    return 1\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn move_route_works_without_trailing_newline_and_with_crlf() {
+        let body = "@app.get(\"/a/{id}\")\ndef a(id): ...\n\n@app.get(\"/a/new\")\ndef c(): ...";
+        let src = format!("{APP_HEAD}{body}").replace('\n', "\r\n");
+        let state = real_state(&[("main.py", &src)]).await;
+        let actions = actions_at(&state, "main.py", &src, "def c(", 0);
+        let action = move_title(&actions).expect("move action");
+        assert_eq!(
+            apply_action(action, &puri("main.py"), &src),
+            format!("{APP_HEAD}@app.get(\"/a/new\")\ndef c(): ...\n\n@app.get(\"/a/{{id}}\")\ndef a(id): ...\n")
+                .replace('\n', "\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn move_route_not_offered_for_indented_blocks() {
+        let src = format!(
+            "{APP_HEAD}class R:\n    @app.get(\"/a/{{id}}\")\n    def a(self, id): ...\n\n    @app.get(\"/a/new\")\n    def c(self): ...\n"
+        );
+        let state = real_state(&[("main.py", &src)]).await;
+        let indexed: usize = state.linked.load().route_index.values().map(Vec::len).sum();
+        assert_eq!(indexed, 2, "both indented routes are linked");
+        let actions = actions_at(&state, "main.py", &src, "def c(", 0);
+        assert!(move_title(&actions).is_none());
+    }
+
+    #[tokio::test]
+    async fn move_route_not_offered_across_objects() {
+        // The shadowing comes from `include_router` order, which moving a block cannot fix; and
+        // the moved block would land above `r2 = APIRouter()`.
+        let src = "from fastapi import APIRouter, FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/items/{item_id}\")\ndef get_item(item_id: str):\n    return item_id\n\n\nr2 = APIRouter()\n\n\n@r2.get(\"/items/featured\")\ndef featured():\n    return 1\n\n\napp.include_router(r2)\n";
+        let state = real_state(&[("main.py", src)]).await;
+        let actions = actions_at(&state, "main.py", src, "def featured(", 0);
+        assert!(move_title(&actions).is_none(), "{:?}", titles(&actions));
+    }
+
+    #[tokio::test]
+    async fn move_route_requires_names_used_by_the_block_bound_at_the_target() {
+        let below = "from fastapi import Depends, FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/items/{item_id}\")\ndef get_item(item_id: str):\n    return item_id\n\n\ndef verify():\n    return True\n\n\n@app.get(\"/items/featured\", dependencies=[Depends(verify)])\ndef featured(ok: bool = Depends(verify)):\n    return 1\n";
+        let state = real_state(&[("main.py", below)]).await;
+        let actions = actions_at(&state, "main.py", below, "def featured(", 0);
+        assert!(move_title(&actions).is_none(), "{:?}", titles(&actions));
+
+        let above = "from fastapi import Depends, FastAPI\n\napp = FastAPI()\n\n\ndef verify():\n    return True\n\n\n@app.get(\"/items/{item_id}\")\ndef get_item(item_id: str):\n    return item_id\n\n\n@app.get(\"/items/featured\", dependencies=[Depends(verify)])\ndef featured(ok: bool = Depends(verify)):\n    return 1\n";
+        let state = real_state(&[("main.py", above)]).await;
+        let actions = actions_at(&state, "main.py", above, "def featured(", 0);
+        let action = move_title(&actions).expect("offered when `verify` precedes the target");
+        apply_action(action, &puri("main.py"), above);
+    }
+
+    // ── extract router ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn extract_router_picks_an_unbound_name_and_keeps_the_include() {
+        let main = "from fastapi import FastAPI\nfrom app.users import router\n\napp = FastAPI()\n\n\n@app.get(\"/items/a\")\ndef a():\n    return 1\n\n\n@app.get(\"/items/b\")\ndef b():\n    return 2\n\n\napp.include_router(router)\n";
+        let users = "from fastapi import APIRouter\n\nrouter = APIRouter(prefix=\"/users\")\n";
+        let state = real_state(&[("app/main.py", main), ("app/users.py", users)]).await;
+        let actions = actions_at(&state, "app/main.py", main, "def a(", 0);
+        let action = action_titled(&actions, "Extract router").expect("extract");
+        let out = apply_action(action, &puri("app/main.py"), main);
+        assert!(
+            out.contains("items_router = APIRouter(prefix=\"/items\")\n\n\n@items_router.get(\"/a\")\ndef a()"),
+            "{out}"
+        );
+        assert!(out.contains("@items_router.get(\"/b\")"), "{out}");
+        assert!(out.contains("app.include_router(router)\n"), "{out}");
+        assert!(out.ends_with("app.include_router(items_router)\n"), "{out}");
+
+        // Every taken name is skipped.
+        let taken = main.replace("app = FastAPI()", "app = FastAPI()\nitems_router = None");
+        let state = real_state(&[("app/main.py", &taken), ("app/users.py", users)]).await;
+        let actions = actions_at(&state, "app/main.py", &taken, "def a(", 0);
+        let action = action_titled(&actions, "Extract router").expect("extract");
+        let out = apply_action(action, &puri("app/main.py"), &taken);
+        assert!(
+            out.contains("items_router2 = APIRouter(prefix=\"/items\")"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_router_declares_the_router_above_stacked_decorators() {
+        let src = format!(
+            "{APP_HEAD}def cache(f):\n    return f\n\n\n@app.get(\"/items/a\")\n@cache\ndef a():\n    return 1\n\n\n@app.get(\"/items/b\")\ndef b():\n    return 2\n"
+        );
+        let state = real_state(&[("main.py", &src)]).await;
+        let actions = actions_at(&state, "main.py", &src, "def a(", 0);
+        let action = action_titled(&actions, "Extract router").expect("extract");
+        let out = apply_action(action, &puri("main.py"), &src);
+        assert!(
+            out.contains("items_router = APIRouter(prefix=\"/items\")\n\n\n@items_router.get(\"/a\")\n@cache\ndef a()"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_router_not_offered_when_the_object_has_a_route_outside_the_group() {
+        let src = format!(
+            "{APP_HEAD}@app.get(\"/items/a\")\ndef a():\n    return 1\n\n\n@app.get(\"/items/b\")\ndef b():\n    return 2\n\n\n@app.get(\"/{{name}}\")\ndef c(name: str):\n    return name\n"
+        );
+        let state = real_state(&[("main.py", &src)]).await;
+        let actions = actions_at(&state, "main.py", &src, "def a(", 0);
+        assert!(action_titled(&actions, "Extract router").is_none());
+    }
+
+    // ── extract to named dependency (workspace) ──────────────────────────────
+
+    #[tokio::test]
+    async fn workspace_extract_rewrites_only_files_resolving_to_the_same_definitions() {
+        let imports = |models: &str, deps: &str| {
+            format!(
+                "from typing import Annotated\nfrom fastapi import APIRouter, Depends\nfrom {models} import User\nfrom {deps} import get_db\n\nrouter = APIRouter()\n\n\n@router.get(\"/x\")\ndef x(db: Annotated[User, Depends(get_db)]):\n    return db\n"
+            )
+        };
+        let main = imports("app.models", "app.deps");
+        let same = imports("app.models", "app.deps");
+        let other = imports("app.admin.models", "app.admin.deps");
+        let state = real_state(&[
+            ("app/main.py", &main),
+            ("app/same.py", &same),
+            ("app/admin/views.py", &other),
+            ("app/deps.py", "def get_db():\n    yield 1\n"),
+            ("app/admin/deps.py", "def get_db():\n    yield 2\n"),
+        ])
+        .await;
+        let actions = actions_at(&state, "app/main.py", &main, "Annotated[User", 0);
+        let action = action_titled(&actions, "(workspace)").expect("workspace variant");
+        let Some(WorkspaceEdit {
+            document_changes: Some(tower_lsp_server::ls_types::DocumentChanges::Edits(docs)),
+            ..
+        }) = &action.edit
+        else {
+            panic!("expected edits");
+        };
+        let mut touched: Vec<&str> = docs.iter().map(|d| d.text_document.uri.as_str()).collect();
+        touched.sort();
+        assert_eq!(
+            touched,
+            [
+                "file:///project/app/deps.py",
+                "file:///project/app/main.py",
+                "file:///project/app/same.py"
+            ],
+            "the admin file resolves `User`/`get_db` elsewhere and must stay untouched"
+        );
+    }
+
+    // ── model import / create dependency ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn import_model_not_offered_for_self_imports_or_qualified_names() {
+        let own = format!(
+            "{APP_HEAD}from pydantic import BaseModel\n\n\nclass Order(BaseModel):\n    id: int\n\n\n@app.get(\"/o\", response_model=Order)\ndef o():\n    return {{}}\n"
+        );
+        let state = real_state(&[("main.py", &own)]).await;
+        let actions = actions_at(&state, "main.py", &own, "Order)", 0);
+        assert!(
+            action_titled(&actions, "Import").is_none(),
+            "{:?}",
+            titles(&actions)
+        );
+
+        let schemas =
+            "from pydantic import BaseModel\n\n\nclass Book(BaseModel):\n    title: str\n";
+        let bare =
+            format!("{APP_HEAD}@app.get(\"/b\", response_model=Book)\ndef b():\n    return {{}}\n");
+        let state = real_state(&[("app/main.py", &bare), ("app/schemas.py", schemas)]).await;
+        let actions = actions_at(&state, "app/main.py", &bare, "Book)", 0);
+        assert!(
+            action_titled(&actions, "Import `Book` from `app.schemas`").is_some(),
+            "control: bare name is importable, {:?}",
+            titles(&actions)
+        );
+
+        let qualified = format!(
+            "from app import schemas\n{APP_HEAD}@app.get(\"/b\", response_model=schemas.Book)\ndef b():\n    return {{}}\n"
+        );
+        let state = real_state(&[("app/main.py", &qualified), ("app/schemas.py", schemas)]).await;
+        let actions = actions_at(&state, "app/main.py", &qualified, "schemas.Book", 8);
+        assert!(
+            action_titled(&actions, "Import").is_none(),
+            "{:?}",
+            titles(&actions)
+        );
+    }
+
+    #[test]
+    fn create_dependency_not_offered_for_builtins_or_function_locals() {
+        let builtin =
+            "from fastapi import Depends\n\n\n@app.get(\"/b\")\ndef b(c=Depends(dict)): ...\n";
+        let (uri, state, cursor) = dep_state(builtin, "dict", false);
+        assert!(action_titled(&run(&state, &uri, cursor), "Create dependency").is_none());
+
+        let local = "from fastapi import Depends\n\n\ndef make(auth_dep):\n    @app.get(\"/x\")\n    def x(u=Depends(auth_dep)): ...\n    return x\n";
+        let (uri, state, cursor) = dep_state(local, "auth_dep", false);
+        assert!(action_titled(&run(&state, &uri, cursor), "Create dependency").is_none());
+    }
+
+    // ── env quick fixes ──────────────────────────────────────────────────────
+
+    async fn env_state(src: &str, env_files: &[(&str, &str)]) -> Arc<WorkspaceState> {
+        let state = real_state(&[("main.py", src)]).await;
+        for (name, content) in env_files {
+            let uri = puri(name);
+            state
+                .env_file_entries
+                .insert(uri.clone(), crate::parsing::dotenv::parse(content, &uri));
+        }
+        crate::linking::relink(&state).await;
+        state
+    }
+
+    const ENV_SRC: &str = "import os\n\nDB = os.environ[\"DB_URL\"]\n";
+
+    #[tokio::test]
+    async fn env_fixes_need_a_diagnostic_and_create_a_missing_env_file() {
+        // No env file at all: no diagnostic, so no fix.
+        let state = env_state(ENV_SRC, &[]).await;
+        state
+            .can_create_files
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let actions = actions_at(&state, "main.py", ENV_SRC, "DB_URL", 1);
+        assert!(action_titled(&actions, "to .env").is_none());
+
+        // Env files exist but `.env` does not: the fix creates it first, when allowed.
+        let state = env_state(ENV_SRC, &[(".env.example", "OTHER=1\n")]).await;
+        let actions = actions_at(&state, "main.py", ENV_SRC, "DB_URL", 1);
+        assert!(
+            action_titled(&actions, "Add 'DB_URL' to .env").is_none(),
+            "creating files is not supported by the client"
+        );
+        state
+            .can_create_files
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let actions = actions_at(&state, "main.py", ENV_SRC, "DB_URL", 1);
+        let action = action_titled(&actions, "Add 'DB_URL' to .env").expect("add key");
+        let Some(WorkspaceEdit {
+            document_changes: Some(tower_lsp_server::ls_types::DocumentChanges::Operations(ops)),
+            ..
+        }) = &action.edit
+        else {
+            panic!("expected resource operations");
+        };
+        assert!(matches!(
+            &ops[0],
+            tower_lsp_server::ls_types::DocumentChangeOperation::Op(
+                tower_lsp_server::ls_types::ResourceOp::Create(c)
+            ) if c.uri.as_str() == "file:///project/.env"
+        ));
+        assert!(matches!(
+            &ops[1],
+            tower_lsp_server::ls_types::DocumentChangeOperation::Edit(d)
+                if d.text_document.uri.as_str() == "file:///project/.env"
+        ));
+
+        // An existing `.env` is edited in place.
+        let state = env_state(ENV_SRC, &[(".env", "OTHER=1\n")]).await;
+        let actions = actions_at(&state, "main.py", ENV_SRC, "DB_URL", 1);
+        let action = action_titled(&actions, "Add 'DB_URL' to .env").expect("add key");
+        assert!(matches!(
+            &action.edit,
+            Some(WorkspaceEdit {
+                document_changes: Some(tower_lsp_server::ls_types::DocumentChanges::Edits(_)),
+                ..
+            })
+        ));
     }
 }

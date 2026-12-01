@@ -82,10 +82,6 @@ enum Kind {
         path_sites: Vec<Range>,
         param: Range,
     },
-    Dependency {
-        def: NodeId,
-        index: DepIndex,
-    },
 }
 
 struct Target {
@@ -101,11 +97,6 @@ pub fn prepare_rename(
     enc: Encoding,
 ) -> Option<PrepareRenameResponse> {
     let target = target_at(state, uri, pos, enc)?;
-    if let Kind::Dependency { def, index } = &target.kind
-        && dep_use_ranges(state, &target.name, def, index, enc).is_empty()
-    {
-        return None;
-    }
     Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: target.range,
         placeholder: target.name,
@@ -141,9 +132,6 @@ pub fn rename(
             param,
             enc,
         )?,
-        Kind::Dependency { def, index } => {
-            rename_dependency(state, &target.name, new_name, &def, &index, enc)?
-        }
     };
     Ok(Some(WorkspaceEdit {
         changes: Some(changes),
@@ -193,13 +181,7 @@ fn target_at(state: &WorkspaceState, uri: &Uri, pos: Position, enc: Encoding) ->
             range: group.focus,
         });
     }
-    let index = DepIndex::from_state(state);
-    let (name, def, range) = dep_at(state, uri, &src, pos, enc, &index)?;
-    Some(Target {
-        kind: Kind::Dependency { def, index },
-        name,
-        range,
-    })
+    None
 }
 
 /// A route name string under the cursor: `name="..."` in a decorator, a python
@@ -233,46 +215,6 @@ pub(super) fn route_name_at(
             && contains_incl(range, pos)
         {
             return Some((site.name.clone(), range));
-        }
-    }
-    None
-}
-
-/// A dependency under the cursor: the function definition name, the identifier inside a
-/// `Depends(...)`, or a `dependency_overrides` key.
-fn dep_at(
-    state: &WorkspaceState,
-    uri: &Uri,
-    src: &str,
-    pos: Position,
-    enc: Encoding,
-    index: &DepIndex,
-) -> Option<(String, NodeId, Range)> {
-    let facts = state.file_facts.get(uri)?;
-    if let Some(def) = facts
-        .dep_defs
-        .iter()
-        .find(|d| contains_incl(d.node_id.range, pos))
-    {
-        return Some((def.name.clone(), def.node_id.clone(), def.node_id.range));
-    }
-    for dep_ref in &facts.dep_refs {
-        if dep_ref.name.is_empty() || dep_ref.name.contains('.') {
-            continue;
-        }
-        if !contains_incl(dep_ref.range, pos) {
-            continue;
-        }
-        let range = dep_name_range(src, dep_ref.range, &dep_ref.name, enc)?;
-        if contains_incl(range, pos) {
-            let def = index.resolve(&dep_ref.name, uri)?;
-            return Some((dep_ref.name.clone(), def, range));
-        }
-    }
-    for site in &facts.override_sites {
-        if !site.name.contains('.') && contains_incl(site.range, pos) {
-            let def = index.resolve(&site.name, uri)?;
-            return Some((site.name.clone(), def, site.range));
         }
     }
     None
@@ -396,9 +338,14 @@ fn rename_path_param(
         .ok_or("syntax tree is not available")?;
     let body_edits =
         super::code_actions::param_rename_edits(&src, &tree, handler_range, old, new_name, enc)
-            .ok_or("could not locate the handler function")?;
+            .ok_or_else(|| {
+                format!(
+                    "cannot safely rename `{old}` inside the handler: its body shadows or rebinds `{old}` (assignment, comprehension, nested scope), already uses `{new_name}`, or has syntax errors"
+                )
+            })?;
+    let kwarg_edits = url_for_keyword_edits(state, uri, handler_range, old, new_name, enc)?;
 
-    let mut changes = Changes::new();
+    let mut changes = kwarg_edits;
     for range in path_sites {
         push_edit(&mut changes, uri, range, new_name);
     }
@@ -409,82 +356,191 @@ fn rename_path_param(
     Ok(changes)
 }
 
-// ── Dependencies ─────────────────────────────────────────────────────────────
+// ── Path parameter keyword arguments ─────────────────────────────────────────
 
-/// Every `Depends(name)` identifier and `dependency_overrides` key that resolves to `def`.
-fn dep_use_ranges(
-    state: &WorkspaceState,
-    name: &str,
-    def: &NodeId,
-    index: &DepIndex,
-    enc: Encoding,
-) -> Vec<(Uri, Range)> {
-    struct Candidates {
-        uri: Uri,
-        refs: Vec<Range>,
-        overrides: Vec<Range>,
-    }
-    let files: Vec<Candidates> = state
-        .file_facts
-        .iter()
-        .filter_map(|entry| {
-            let facts = entry.value();
-            let refs: Vec<Range> = facts
-                .dep_refs
-                .iter()
-                .filter(|r| r.name == name)
-                .map(|r| r.range)
-                .collect();
-            let overrides: Vec<Range> = facts
-                .override_sites
-                .iter()
-                .filter(|s| s.name == name)
-                .map(|s| s.range)
-                .collect();
-            (!refs.is_empty() || !overrides.is_empty()).then(|| Candidates {
-                uri: facts.uri.clone(),
-                refs,
-                overrides,
-            })
-        })
-        .collect();
-
+/// Start/end byte offsets of every top-level `name=` keyword in the call whose first
+/// argument literal ends at `from` (the string content end). Scanning stops at the call's
+/// closing parenthesis.
+fn keyword_arg_offsets(text: &str, from: usize, name: &str, python: bool) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
     let mut out = vec![];
-    for file in files {
-        if index.resolve(name, &file.uri).as_ref() != Some(def) {
-            continue;
-        }
-        if !file.refs.is_empty() {
-            let src = source(state, &file.uri).unwrap_or_default();
-            for expr in file.refs {
-                if let Some(range) = dep_name_range(&src, expr, name, enc) {
-                    out.push((file.uri.clone(), range));
+    let mut i = from;
+    if matches!(b.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    let mut depth = 0usize;
+    // Last significant byte; the name literal counts as a preceding argument.
+    let mut prev = b',';
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'"' | b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != c {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                prev = c;
+            }
+            b'#' if python => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
                 }
             }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                prev = c;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                prev = c;
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let mut j = i;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                if depth == 0 && prev == b',' && &text[i..j] == name {
+                    let mut k = j;
+                    while k < b.len() && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if b.get(k) == Some(&b'=') && b.get(k + 1) != Some(&b'=') {
+                        out.push((i, j));
+                    }
+                }
+                prev = b'a';
+                i = j;
+            }
+            c => {
+                if !c.is_ascii_whitespace() {
+                    prev = c;
+                }
+                i += 1;
+            }
         }
-        out.extend(file.overrides.into_iter().map(|r| (file.uri.clone(), r)));
     }
     out
 }
 
-fn rename_dependency(
+struct KeywordRename<'a> {
+    old: &'a str,
+    new_name: &'a str,
+    enc: Encoding,
+}
+
+impl KeywordRename<'_> {
+    fn push(&self, changes: &mut Changes, uri: &Uri, text: &str, name_end: Position, python: bool) {
+        let bytes = text.as_bytes();
+        let from = position_to_offset(bytes, name_end, self.enc);
+        for (s, e) in keyword_arg_offsets(text, from, self.old, python) {
+            let range = Range {
+                start: offset_to_position(bytes, s, self.enc),
+                end: offset_to_position(bytes, e, self.enc),
+            };
+            push_edit(changes, uri, range, self.new_name);
+        }
+    }
+}
+
+/// Text of a template: the open document if any, else the file on disk.
+fn template_text(state: &WorkspaceState, uri: &Uri) -> Option<String> {
+    source(state, uri).or_else(|| std::fs::read_to_string(crate::uri::uri_to_path(uri)?).ok())
+}
+
+/// Edits for the `old=` keyword of every `url_for`/`url_path_for` call (Python and
+/// template) that targets a route of this handler. Refuses when a call names a route
+/// shared with another handler, since its keyword cannot be proven to be ours.
+fn url_for_keyword_edits(
     state: &WorkspaceState,
+    uri: &Uri,
+    handler_range: Range,
     old: &str,
     new_name: &str,
-    def: &NodeId,
-    index: &DepIndex,
     enc: Encoding,
 ) -> Result<Changes, String> {
-    check_identifier(new_name)?;
-    if index.0.contains_key(new_name) {
-        return Err(format!(
-            "a function named `{new_name}` already exists in the workspace"
-        ));
+    let mut bases: Vec<String> = vec![];
+    if let Some(facts) = state.file_facts.get(uri) {
+        for route in facts
+            .routes
+            .iter()
+            .filter(|r| r.handler_range == handler_range)
+        {
+            for method in &route.methods {
+                bases.push(crate::state::RouteId::new(uri, &route.handler_name, method).0);
+            }
+        }
     }
+    let owned = |id: &crate::state::RouteId| {
+        bases.iter().any(|b| {
+            id.0 == *b
+                || id
+                    .0
+                    .strip_prefix(b.as_str())
+                    .is_some_and(|r| r.starts_with('#'))
+        })
+    };
+    let linked = state.linked.load();
+    let mut mine: std::collections::HashSet<&str> = Default::default();
+    let mut shared: std::collections::HashSet<&str> = Default::default();
+    for (name, ids) in &linked.route_names {
+        if ids.iter().all(owned) {
+            mine.insert(name);
+        } else if ids.iter().any(owned) {
+            shared.insert(name);
+        }
+    }
+    let targets = |name: &str| -> Result<bool, String> {
+        if shared.contains(name) {
+            return Err(format!(
+                "route name `{name}` is shared with another route, so its `url_for` calls cannot be updated safely"
+            ));
+        }
+        Ok(mine.contains(name))
+    };
+
+    let kw = KeywordRename { old, new_name, enc };
     let mut changes = Changes::new();
-    push_edit(&mut changes, &def.uri, def.range, new_name);
-    for (uri, range) in dep_use_ranges(state, old, def, index, enc) {
-        push_edit(&mut changes, &uri, range, new_name);
+    for entry in state.file_facts.iter() {
+        let facts = entry.value();
+        let mut text: Option<String> = None;
+        for site in &facts.url_for_sites {
+            let Some(name_range) = site.name_range else {
+                continue;
+            };
+            if !targets(&site.name)? {
+                continue;
+            }
+            let text = text.get_or_insert_with(|| source(state, &facts.uri).unwrap_or_default());
+            kw.push(&mut changes, &facts.uri, text, name_range.end, true);
+        }
+    }
+    for entry in state.template_facts.iter() {
+        let mut text: Option<String> = None;
+        for site in entry.value().iter() {
+            if !targets(&site.name)? {
+                continue;
+            }
+            if text.is_none() {
+                text = Some(template_text(state, entry.key()).ok_or_else(|| {
+                    format!("template `{}` could not be read", entry.key().as_str())
+                })?);
+            }
+            if let Some(text) = &text {
+                kw.push(
+                    &mut changes,
+                    entry.key(),
+                    text,
+                    site.string_range.end,
+                    false,
+                );
+            }
+        }
     }
     Ok(changes)
 }
@@ -578,34 +634,6 @@ mod tests {
         assert!(rename(&state, &app, pos, "other", Encoding::Utf16).is_err());
     }
 
-    #[tokio::test]
-    async fn rename_dependency_updates_def_depends_and_overrides() {
-        let state = new_state();
-        let app = uri("file:///app.py");
-        let src = "def get_db():\n    return 1\n\n@app.get(\"/\")\ndef h(db = Depends(get_db), d2: Annotated[int, Depends(get_db)] = 0):\n    pass\n\napp.dependency_overrides[get_db] = lambda: 2\n";
-        index_python(&state, &app, src, Encoding::Utf16);
-        relink(&state).await;
-
-        let pos = pos_of(src, "get_db", 2);
-        assert!(prepare_rename(&state, &app, pos, Encoding::Utf16).is_some());
-        let edit = rename(&state, &app, pos, "get_session", Encoding::Utf16)
-            .expect("ok")
-            .expect("edit");
-        let edits = edits_for(&edit, &app);
-        assert_eq!(edits.len(), 4, "def + 2 Depends + override key: {edits:?}");
-
-        // Same result when started from a Depends(...) identifier.
-        let in_ref = pos_of(src, "Depends(get_db", 10);
-        let edit2 = rename(&state, &app, in_ref, "get_session", Encoding::Utf16)
-            .expect("ok")
-            .expect("edit");
-        assert_eq!(edits_for(&edit2, &app).len(), 4);
-
-        assert!(rename(&state, &app, pos, "class", Encoding::Utf16).is_err());
-        assert!(rename(&state, &app, pos, "h", Encoding::Utf16).is_err());
-        assert!(rename(&state, &app, pos, "1bad", Encoding::Utf16).is_err());
-    }
-
     const PARAM_SRC: &str =
         "@app.get(\"/items/{item_id}\")\ndef read(item_id: int, other: str):\n    return item_id\n";
 
@@ -638,38 +666,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unused_function_is_not_renamable_dependency() {
+    async fn dependency_functions_are_left_to_the_python_server() {
         let state = new_state();
-        let app = uri("file:///app.py");
-        let src = "def helper():\n    return 1\n";
-        index_python(&state, &app, src, Encoding::Utf16);
+        let deps = uri("file:///app/deps.py");
+        let main = uri("file:///app/main.py");
+        let deps_src = "def get_db():\n    return 1\n";
+        let main_src = "from app.deps import get_db\n\n@app.get(\"/\")\ndef h(db = Depends(get_db)):\n    return get_db()\n\napp.dependency_overrides[get_db] = lambda: 2\n";
+        index_python(&state, &deps, deps_src, Encoding::Utf16);
+        index_python(&state, &main, main_src, Encoding::Utf16);
         relink(&state).await;
-        assert!(prepare_rename(&state, &app, pos_of(src, "helper", 1), Encoding::Utf16).is_none());
+        for (u, src, needle, delta) in [
+            (&deps, deps_src, "get_db", 2),
+            (&main, main_src, "Depends(get_db", 10),
+            (&main, main_src, "[get_db", 2),
+            (&main, main_src, "get_db()", 2),
+        ] {
+            let pos = pos_of(src, needle, delta);
+            assert!(prepare_rename(&state, u, pos, Encoding::Utf16).is_none());
+            assert!(
+                rename(&state, u, pos, "get_session", Encoding::Utf16)
+                    .expect("ok")
+                    .is_none()
+            );
+        }
+    }
+
+    const URL_FOR_APP: &str = "@app.get(\"/items/{item_id}\", name=\"read\")\ndef read(item_id: int):\n    return item_id\n\ndef link(request):\n    a = request.url_for(\"read\", item_id=1)\n    b = request.url_for('read', other=item_id, item_id = f(item_id=2))\n    return request.url_for(\"read\", **{\"item_id\": 3})\n";
+
+    fn apply(src: &str, edits: &[TextEdit]) -> String {
+        let mut out = src.to_owned();
+        let mut sorted: Vec<_> = edits.iter().collect();
+        sorted.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
+        for e in sorted {
+            let off = |p: Position| {
+                let line_start: usize = out
+                    .split_inclusive('\n')
+                    .take(p.line as usize)
+                    .map(str::len)
+                    .sum();
+                line_start + p.character as usize
+            };
+            let (s, end) = (off(e.range.start), off(e.range.end));
+            out.replace_range(s..end, &e.new_text);
+        }
+        out
     }
 
     #[tokio::test]
-    async fn rename_dependency_ignores_refs_to_a_different_same_named_def() {
+    async fn rename_path_param_updates_url_for_keyword_arguments() {
         let state = new_state();
-        let a = uri("file:///a.py");
-        let b = uri("file:///b.py");
-        index_python(
-            &state,
-            &a,
-            "def dep():\n    pass\nx = Depends(dep)\n",
-            Encoding::Utf16,
+        let app = uri("file:///app.py");
+        index_python(&state, &app, URL_FOR_APP, Encoding::Utf16);
+        let other = uri("file:///other.py");
+        let other_src = "def g(app):\n    return app.url_path_for('read', item_id=7)\n";
+        index_python(&state, &other, other_src, Encoding::Utf16);
+        let tpl = uri("file:///t/page.html");
+        let tpl_src = "<a href=\"{{ url_for('read', item_id=post.id) }}\">{{ url_for('read',\n  item_id = 2) }}";
+        state.template_facts.insert(
+            tpl.clone(),
+            crate::parsing::templates::scan_url_for_sites(tpl_src.as_bytes()),
         );
-        index_python(
-            &state,
-            &b,
-            "def dep():\n    pass\ny = Depends(dep)\n",
-            Encoding::Utf16,
-        );
+        state.file_sources.insert(tpl.clone(), tpl_src.to_owned());
         relink(&state).await;
-        let edit = rename(&state, &a, Position::new(0, 5), "renamed", Encoding::Utf16)
+
+        let pos = pos_of(URL_FOR_APP, "{item_id}", 3);
+        let edit = rename(&state, &app, pos, "pk", Encoding::Utf16)
             .expect("ok")
             .expect("edit");
-        assert_eq!(edits_for(&edit, &a).len(), 2);
-        assert!(edit.changes.as_ref().is_some_and(|c| !c.contains_key(&b)));
+        let new_app = apply(URL_FOR_APP, edits_for(&edit, &app));
+        assert!(new_app.contains("/items/{pk}"), "{new_app}");
+        assert!(new_app.contains("def read(pk: int)"), "{new_app}");
+        assert!(new_app.contains("url_for(\"read\", pk=1)"), "{new_app}");
+        assert!(
+            new_app.contains("other=item_id, pk = f(item_id=2)"),
+            "only top-level keywords change: {new_app}"
+        );
+        assert!(new_app.contains("**{\"item_id\": 3}"), "{new_app}");
+        assert_eq!(
+            apply(other_src, edits_for(&edit, &other)),
+            "def g(app):\n    return app.url_path_for('read', pk=7)\n"
+        );
+        assert_eq!(
+            apply(tpl_src, edits_for(&edit, &tpl)),
+            "<a href=\"{{ url_for('read', pk=post.id) }}\">{{ url_for('read',\n  pk = 2) }}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_path_param_refuses_shadowed_parameter_with_precise_error() {
+        let state = new_state();
+        let app = uri("file:///app.py");
+        let src = "@app.get(\"/items/{item_id}\")\ndef read(item_id: int):\n    return [item_id for item_id in range(3)]\n";
+        index_python(&state, &app, src, Encoding::Utf16);
+        relink(&state).await;
+        let err = rename(
+            &state,
+            &app,
+            pos_of(src, "{item_id}", 3),
+            "pk",
+            Encoding::Utf16,
+        )
+        .expect_err("shadowed");
+        assert!(err.contains("`item_id`") && err.contains("shadow"), "{err}");
+        assert!(!err.contains("could not locate"), "{err}");
     }
 
     #[test]

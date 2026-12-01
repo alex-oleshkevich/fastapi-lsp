@@ -89,7 +89,7 @@ Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-l
 ```jsonc
 {
   "languages": {
-    "Python": { "language_servers": ["fastapi-lsp", "..."] },
+    "Python": { "language_servers": ["pyright", "fastapi-lsp", "..."] },
     "HTML": { "language_servers": ["fastapi-lsp", "..."] },
     "Jinja2": { "language_servers": ["fastapi-lsp", "..."] }
   }
@@ -97,6 +97,12 @@ Install from the Zed extensions panel (`Cmd+Shift+X`) — search for **fastapi-l
 ```
 
 Without this, the server never starts.
+
+For Python, list your regular language server (`pyright` above; use `basedpyright`, `pylsp`, `ty`, … if that is what you run) **before** `fastapi-lsp`. Zed sends rename, document highlight and linked editing requests only to the first server in the list that advertises them, so putting `fastapi-lsp` first would hide your Python server's symbol rename and highlights. With the order above, fastapi-lsp still serves the features other servers lack (diagnostics, completion of route names and paths, code lens, code actions, and so on). Keep `fastapi-lsp` first for `HTML` and `Jinja2`, where no other server competes for these features.
+
+To turn off fastapi-lsp's own handling of the symbol-level features (rename, highlight, linked editing, call hierarchy, implementation, go to definition and references), set `"features": { "navigation": false }` in the initialization options. This also disables route and dependency navigation, so prefer the language-server ordering above.
+
+The `HTML` and `Jinja2` entries let the server index template files, so `url_for` sites and template references in them resolve; the server does not filter by language itself.
 
 Configure the server under `lsp.fastapi-lsp.initialization_options`. This is the supported configuration path; the `settings` key is not a supported configuration path for this server:
 
@@ -134,7 +140,7 @@ Zero config for standard projects. Priority: `InitializationOptions` › `fastap
 | `process_env_show_values` | `false` | show process-env values in hover |
 | `client_fixtures` | `["client", "async_client"]` | pytest HTTP client fixture names |
 | `env.ignore` | `[]` | env keys to suppress from diagnostics |
-| `scan.ignore` | `[".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".venv", "__pycache__", "node_modules", "target"]` | directory names excluded from workspace scans (replaces, not extends, the default) |
+| `scan.ignore` | `[".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".nox", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "site-packages", "target", "venv"]` | directory names excluded from workspace scans (replaces, not extends, the default) |
 
 Feature toggles — all `true` by default except `test_unknown_paths`:
 
@@ -166,14 +172,14 @@ only = []
 ignore = ["env/undefined-key"]
 
 [scan]
-ignore = [".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".venv", "__pycache__", "node_modules", "target", ".worktrees"]
+ignore = [".beads", ".claude", ".codegraph", ".git", ".mypy_cache", ".nox", ".playwright-mcp", ".pytest_cache", ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "site-packages", "target", "venv", ".worktrees"]
 ```
 
 ## CLI
 
 ```
 fastapi-lsp lsp [--tcp --address 127.0.0.1 --port 9257]
-fastapi-lsp check PATH [--only CODES] [--ignore CODES] [--format text|json] [--fix]
+fastapi-lsp check [PATH ...] [--only CODES] [--ignore CODES] [--format text|json] [--fix]
 fastapi-lsp routes [PATH] [--format text|json]
 ```
 

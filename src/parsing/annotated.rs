@@ -7,7 +7,8 @@ fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
 }
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    walk(src, tree.root_node(), facts, enc, false);
+    let aliases = annotated_aliases(src, tree.root_node());
+    walk(src, tree.root_node(), facts, enc, false, &aliases);
 }
 
 /// `nested`: true when inside a function or class body — module-level alias extraction is skipped.
@@ -17,6 +18,7 @@ fn walk(
     facts: &mut FileFacts,
     enc: crate::offset::Encoding,
     nested: bool,
+    aliases: &[String],
 ) {
     match node.kind() {
         "function_definition" => {
@@ -25,12 +27,12 @@ fn walk(
                 .map(|n| node_text(src, n).to_owned())
                 .unwrap_or_default();
             if let Some(params) = node.child_by_field_name("parameters") {
-                extract_params(src, params, &func_name, facts, enc);
+                extract_params(src, params, &func_name, facts, enc, aliases);
             }
             // Recurse into nested body — functions defined inside functions still have params.
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk(src, child, facts, enc, true);
+                walk(src, child, facts, enc, true, aliases);
             }
             return;
         }
@@ -39,7 +41,7 @@ fn walk(
             // so class-level assignments are not captured as module dep-type aliases.
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk(src, child, facts, enc, true);
+                walk(src, child, facts, enc, true, aliases);
             }
             return;
         }
@@ -54,7 +56,7 @@ fn walk(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk(src, child, facts, enc, nested);
+        walk(src, child, facts, enc, nested, aliases);
     }
 }
 
@@ -64,6 +66,7 @@ fn extract_params(
     func_name: &str,
     facts: &mut FileFacts,
     enc: crate::offset::Encoding,
+    aliases: &[String],
 ) {
     let mut cursor = params_node.walk();
     for param in params_node.children(&mut cursor) {
@@ -125,14 +128,9 @@ fn extract_params(
                 };
                 let mut c = type_wrapper.walk();
                 let type_children: Vec<Node> = type_wrapper.children(&mut c).collect();
-                if let Some(generic_node) =
-                    type_children.iter().find(|n| n.kind() == "generic_type")
+                if let Some((type_text, depends_text, has_extra_args)) =
+                    extract_annotated_type(src, type_wrapper, aliases)
                 {
-                    let Some((type_text, depends_text, has_extra_args)) =
-                        extract_annotated_type(src, *generic_node)
-                    else {
-                        continue;
-                    };
                     facts.annotated_params.push(AnnotatedParam {
                         containing_func: func_name.to_owned(),
                         param_name: node_text(src, name_node).to_owned(),
@@ -201,57 +199,141 @@ fn is_depends_call(src: &[u8], node: Node<'_>) -> bool {
     matches!(name, "Depends" | "Security")
 }
 
-/// For a `generic_type` node that is `Annotated[T, Depends(fn), ...]`, extract
-/// `(type_text, depends_text, has_extra_args)`.
-/// In Python type-annotation position, `X[T, ...]` is a `generic_type` node, not `subscript`.
-fn extract_annotated_type(src: &[u8], node: Node<'_>) -> Option<(String, String, bool)> {
-    if node.kind() != "generic_type" {
+/// `Annotated` as written in this file: the bare name, any `from typing import Annotated as X`
+/// alias, or a dotted `typing.Annotated` / `typing_extensions.Annotated` / `te.Annotated`.
+fn is_annotated_head(src: &[u8], head: Node<'_>, aliases: &[String]) -> bool {
+    match head.kind() {
+        "identifier" => {
+            let t = node_text(src, head);
+            t == "Annotated" || aliases.iter().any(|a| a == t)
+        }
+        "attribute" => head
+            .child_by_field_name("attribute")
+            .is_some_and(|a| node_text(src, a) == "Annotated"),
+        _ => false,
+    }
+}
+
+/// Strip single-child `type` wrappers (annotation position wraps every argument in one).
+fn unwrap_type(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "type" && node.named_child_count() == 1 {
+        match node.named_child(0) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
+}
+
+/// Split `X[a, b, ...]` (`generic_type` in annotation position, `subscript` for dotted heads)
+/// into its head and argument nodes, in source order.
+fn split_subscript(node: Node<'_>) -> Option<(Node<'_>, Vec<Node<'_>>)> {
+    match node.kind() {
+        "generic_type" => {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            let head = *children.first()?;
+            let params = children.get(1).filter(|p| p.kind() == "type_parameter")?;
+            let mut c = params.walk();
+            let args = params.named_children(&mut c).collect();
+            Some((head, args))
+        }
+        "subscript" => {
+            let head = node.child_by_field_name("value")?;
+            let mut cursor = node.walk();
+            let args = node
+                .children_by_field_name("subscript", &mut cursor)
+                .collect();
+            Some((head, args))
+        }
+        _ => None,
+    }
+}
+
+struct Flat<'t> {
+    base: Node<'t>,
+    /// Metadata in `typing` order: inner `Annotated` metadata first, then outer, each left to right.
+    meta: Vec<Node<'t>>,
+}
+
+/// Flatten `Annotated[T, m1, m2]`, and `Annotated[Annotated[T, m1], m2]` into `T` + `[m1, m2]`.
+fn flatten_annotated<'t>(src: &[u8], node: Node<'t>, aliases: &[String]) -> Option<Flat<'t>> {
+    let (head, args) = split_subscript(unwrap_type(node))?;
+    if !is_annotated_head(src, head, aliases) || args.len() < 2 {
         return None;
     }
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let first = unwrap_type(args[0]);
+    let mut flat = flatten_annotated(src, first, aliases).unwrap_or(Flat {
+        base: first,
+        meta: Vec::new(),
+    });
+    flat.meta.extend(args[1..].iter().map(|m| unwrap_type(*m)));
+    Some(flat)
+}
 
-    // First child: identifier "Annotated"
-    let name = children.first()?;
-    if name.kind() != "identifier" || node_text(src, *name) != "Annotated" {
-        return None;
+/// For an annotation that is `Annotated[T, ..., Depends(fn), ...]`, extract
+/// `(type_text, depends_text, has_extra_args)`. The first `Depends`/`Security` marker in
+/// flattened source order wins; `has_extra_args` is true when any other marker exists.
+/// String annotations (`"Annotated[...]"`) are parsed and analysed the same way.
+fn extract_annotated_type(
+    src: &[u8],
+    node: Node<'_>,
+    aliases: &[String],
+) -> Option<(String, String, bool)> {
+    let node = unwrap_type(node);
+    if node.kind() == "string" {
+        return extract_from_string(src, node, aliases);
     }
-
-    // Second child: type_parameter containing the bracketed arguments
-    let type_params = children.get(1)?;
-    if type_params.kind() != "type_parameter" {
-        return None;
-    }
-
-    // Collect the "type" children within type_parameter
-    let mut c = type_params.walk();
-    let type_args: Vec<Node> = type_params
-        .children(&mut c)
-        .filter(|n| n.kind() == "type")
-        .collect();
-    if type_args.len() < 2 {
-        return None;
-    }
-
-    // Second type arg must wrap a Depends(...) call
-    // (In annotation position each arg is wrapped in a "type" node)
-    let depends_arg = type_args[1];
-    let has_depends = {
-        let mut c = depends_arg.walk();
-        depends_arg
-            .children(&mut c)
-            .any(|n| is_depends_call(src, n))
-    };
-    if !has_depends {
-        return None;
-    }
-
-    let has_extra_args = type_args.len() > 2;
+    let flat = flatten_annotated(src, node, aliases)?;
+    let depends = flat.meta.iter().find(|m| is_depends_call(src, **m))?;
     Some((
-        node_text(src, type_args[0]).to_owned(),
-        node_text(src, depends_arg).to_owned(),
-        has_extra_args,
+        node_text(src, flat.base).to_owned(),
+        node_text(src, *depends).to_owned(),
+        flat.meta.len() > 1,
     ))
+}
+
+fn extract_from_string(
+    src: &[u8],
+    node: Node<'_>,
+    aliases: &[String],
+) -> Option<(String, String, bool)> {
+    let raw = node_text(src, node);
+    let body = raw.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let inner = body
+        .strip_prefix("\"\"\"")
+        .and_then(|b| b.strip_suffix("\"\"\""))
+        .or_else(|| body.strip_prefix('"').and_then(|b| b.strip_suffix('"')))
+        .or_else(|| body.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')))?
+        .trim();
+    let tree = crate::parsing::parse_file(inner.as_bytes());
+    let stmt = tree.root_node().named_child(0)?;
+    let expr = if stmt.kind() == "expression_statement" {
+        stmt.named_child(0)?
+    } else {
+        stmt
+    };
+    extract_annotated_type(inner.as_bytes(), expr, aliases)
+}
+
+/// Local names bound to `Annotated` via `from x import Annotated as Name`.
+fn annotated_aliases(src: &[u8], root: Node<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "aliased_import"
+            && let (Some(name), Some(alias)) = (
+                n.child_by_field_name("name"),
+                n.child_by_field_name("alias"),
+            )
+            && node_text(src, name).rsplit('.').next() == Some("Annotated")
+        {
+            out.push(node_text(src, alias).to_owned());
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
 }
 
 /// For a module-level `X = Annotated[T, Depends(fn)]` assignment, extract `("X", "fn")`.
@@ -504,5 +586,100 @@ mod tests {
             facts.dep_type_aliases.get("Me").map(|s| s.as_str()),
             Some("get_user")
         );
+    }
+
+    fn one(src: &str) -> (String, String, bool) {
+        let facts = extract_from(src);
+        assert_eq!(facts.annotated_params.len(), 1, "{src}");
+        let p = &facts.annotated_params[0];
+        (
+            p.type_text.clone(),
+            p.depends_text.clone(),
+            p.has_extra_args,
+        )
+    }
+
+    #[test]
+    fn depends_found_after_other_markers_in_source_order() {
+        let (t, d, extra) =
+            one("def f(x: Annotated[int, Path(gt=0), Query(), Depends(x)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str(), extra), ("int", "Depends(x)", true));
+    }
+
+    #[test]
+    fn first_depends_wins_among_several() {
+        let (_, d, extra) =
+            one("def f(x: Annotated[int, Depends(a), Query(), Depends(b)]): pass\n");
+        assert_eq!(d, "Depends(a)");
+        assert!(extra);
+    }
+
+    #[test]
+    fn three_markers_depends_last_is_extra_only_when_others_exist() {
+        let (_, _, extra) = one("def f(x: Annotated[int, Depends(a)]): pass\n");
+        assert!(!extra);
+        let (_, d, extra) = one("def f(x: Annotated[int, Query(), Header(), Depends(c)]): pass\n");
+        assert_eq!(d, "Depends(c)");
+        assert!(extra);
+    }
+
+    #[test]
+    fn nested_annotated_flattens_inner_first() {
+        let (t, d, extra) = one("def f(x: Annotated[Annotated[int, Query()], Depends(b)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str(), extra), ("int", "Depends(b)", true));
+        // Inner Depends precedes outer Depends.
+        let (t, d, _) =
+            one("def f(x: Annotated[Annotated[int, Depends(inner)], Depends(outer)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str()), ("int", "Depends(inner)"));
+    }
+
+    #[test]
+    fn nested_annotated_without_depends_ignored() {
+        let facts = extract_from("def f(x: Annotated[Annotated[int, Query()], Path()]): pass\n");
+        assert!(facts.annotated_params.is_empty());
+    }
+
+    #[test]
+    fn typing_extensions_and_aliased_annotated() {
+        let (t, d, _) =
+            one("def f(x: typing_extensions.Annotated[int, Query(), Depends(a)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str()), ("int", "Depends(a)"));
+        let (t, d, _) = one("def f(x: te.Annotated[int, Depends(a)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str()), ("int", "Depends(a)"));
+        let (t, d, extra) = one(
+            "from typing_extensions import Annotated as Ann\ndef f(x: Ann[int, Query(), Depends(a)]): pass\n",
+        );
+        assert_eq!((t.as_str(), d.as_str(), extra), ("int", "Depends(a)", true));
+    }
+
+    #[test]
+    fn unrelated_alias_name_not_treated_as_annotated() {
+        let facts = extract_from("def f(x: Ann[int, Depends(a)]): pass\n");
+        assert!(facts.annotated_params.is_empty());
+    }
+
+    #[test]
+    fn string_annotation_is_analysed() {
+        let (t, d, extra) = one("def f(x: \"Annotated[int, Query(), Depends(a)]\"): pass\n");
+        assert_eq!((t.as_str(), d.as_str(), extra), ("int", "Depends(a)", true));
+        let (t, d, _) = one("def f(x: 'Annotated[Annotated[int, Query()], Depends(a)]'): pass\n");
+        assert_eq!((t.as_str(), d.as_str()), ("int", "Depends(a)"));
+    }
+
+    #[test]
+    fn optional_union_inside_annotated_keeps_union_as_type() {
+        let (t, d, _) = one("def f(x: Annotated[int | None, Query(), Depends(a)]): pass\n");
+        assert_eq!((t.as_str(), d.as_str()), ("int | None", "Depends(a)"));
+        let (t, _, _) = one("def f(x: Annotated[Optional[int], Depends(a)]): pass\n");
+        assert_eq!(t, "Optional[int]");
+    }
+
+    #[test]
+    fn annotated_wrapped_in_optional_is_not_a_dependency() {
+        // FastAPI does not unwrap `Optional[Annotated[...]]`, so neither do we.
+        let facts = extract_from("def f(x: Optional[Annotated[int, Depends(a)]]): pass\n");
+        assert!(facts.annotated_params.is_empty());
+        let facts = extract_from("def f(x: Annotated[int, Depends(a)] | None): pass\n");
+        assert!(facts.annotated_params.is_empty());
     }
 }

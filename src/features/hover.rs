@@ -19,7 +19,7 @@ pub fn hover(state: &WorkspaceState, uri: &Uri, pos: Position) -> Option<Hover> 
     }
     records.sort_by(|a, b| a.id.cmp(&b.id).then(a.ordinal.cmp(&b.ordinal)));
 
-    let cards: Vec<String> = records.into_iter().map(route_card).collect();
+    let cards: Vec<String> = records.into_iter().map(|r| route_card(state, r)).collect();
     Some(make_hover(cards.join("\n\n---\n\n")))
 }
 
@@ -49,7 +49,47 @@ pub(crate) fn chain_line(record: &RouteRecord) -> Option<String> {
     Some(parts.join(" → "))
 }
 
-fn route_card(record: &RouteRecord) -> String {
+/// Facts about the route's decorator, matched on the decorated block; table-style routes have
+/// no fact and show nothing. `description` is the decorator kwarg or, failing that, the
+/// handler docstring's first paragraph (as recorded by the parser).
+fn route_fact_lines(state: &WorkspaceState, record: &RouteRecord) -> Vec<String> {
+    let Some(facts) = state.file_facts.get(&record.handler.uri) else {
+        return vec![];
+    };
+    let Some(fact) = facts
+        .routes
+        .iter()
+        .find(|f| f.block_range == record.block_range && f.handler_name == record.name)
+    else {
+        return vec![];
+    };
+    let mut lines = vec![match fact.status_code {
+        Some(code) => format!("- status: {code}"),
+        None => "- status: 200 (default)".to_owned(),
+    }];
+    if let Some(summary) = &fact.summary {
+        lines.push(format!("- summary: {summary}"));
+    }
+    if fact.deprecated {
+        lines.push("- deprecated".to_owned());
+    }
+    if fact.hidden_from_schema {
+        lines.push("- hidden from schema (`include_in_schema=False`)".to_owned());
+    }
+    if let Some(desc) = &fact.description {
+        lines.push(format!("- description: {}", truncate_chars(desc, 160)));
+    }
+    lines
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", s[..idx].trim_end()),
+        None => s.to_owned(),
+    }
+}
+
+fn route_card(state: &WorkspaceState, record: &RouteRecord) -> String {
     let path_str = match &record.resolved_path {
         ResolvedPath::Resolved(p) => p.clone(),
         ResolvedPath::Unresolved => format!("⟨unresolved⟩{}", record.decorator_path),
@@ -61,6 +101,8 @@ fn route_card(record: &RouteRecord) -> String {
     if let Some(chain) = chain_line(record) {
         lines.push(format!("- chain: {chain}"));
     }
+
+    lines.extend(route_fact_lines(state, record));
 
     if let Some(id) = &record.operation_id {
         lines.push(format!("- operation id: `{id}`"));
@@ -1012,6 +1054,10 @@ mod tests {
             scope: None,
             handler_has_splat_args: false,
             handler_params_known: true,
+            summary: None,
+            description: None,
+            deprecated: false,
+            hidden_from_schema: false,
         });
         state.file_facts.insert(router_uri.clone(), router_facts);
 
@@ -1147,5 +1193,90 @@ mod tests {
         );
         assert!(md.contains("- chain: app `/v1` → router `/items`"), "{md}");
         assert!(md.contains("- tags: items"), "{md}");
+    }
+
+    fn status_state(
+        status: Option<u16>,
+    ) -> (
+        Arc<crate::state::WorkspaceState>,
+        tower_lsp_server::ls_types::Uri,
+    ) {
+        let (_, r) = make_route("h", "file:///app.py", vec![]);
+        let name = r.name.clone();
+        let (state, uri) = card_state(vec![r]);
+        let fact = crate::state::RouteFact {
+            handler_name: name,
+            block_range: Range::new(Position::new(2, 0), Position::new(6, 12)),
+            status_code: status,
+            ..Default::default()
+        };
+        let mut facts = crate::state::FileFacts::new(uri.clone());
+        facts.routes.push(fact);
+        state.file_facts.insert(uri.clone(), facts);
+        (state, uri)
+    }
+
+    #[test]
+    fn route_card_shows_explicit_status_code() {
+        let (state, uri) = status_state(Some(201));
+        let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
+        assert!(md.contains("- status: 201"), "{md}");
+        assert!(!md.contains("default"), "{md}");
+    }
+
+    #[test]
+    fn route_card_shows_default_status_without_kwarg() {
+        let (state, uri) = status_state(None);
+        let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
+        assert!(md.contains("- status: 200 (default)"), "{md}");
+    }
+
+    #[test]
+    fn route_card_omits_status_without_route_fact() {
+        let (_, r) = make_route("h", "file:///app.py", vec![]);
+        let (state, uri) = card_state(vec![r]);
+        let md = md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap());
+        assert!(!md.contains("status"), "{md}");
+    }
+
+    fn parsed_card(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let tree = crate::parsing::python::parse_file(bytes);
+        let (_, r) = make_route("h", "file:///app.py", vec![]);
+        let (state, uri) = card_state(vec![r]);
+        let mut facts =
+            crate::parsing::routes::extract(bytes, &tree, &uri, crate::offset::Encoding::Utf8);
+        assert_eq!(facts.routes.len(), 1);
+        facts.routes[0].block_range = Range::new(Position::new(2, 0), Position::new(6, 12));
+        state.file_facts.insert(uri.clone(), facts);
+        md_of(super::hover(&state, &uri, Position::new(3, 4)).unwrap())
+    }
+
+    #[test]
+    fn route_card_shows_summary_description_deprecated_and_hidden() {
+        let md = parsed_card(
+            "app = FastAPI()\n\n@app.get(\"/h\", summary=\"List h\", description=\"From kwarg\", deprecated=True, include_in_schema=False)\ndef h():\n    \"\"\"Docstring ignored.\"\"\"\n",
+        );
+        assert!(md.contains("- summary: List h"), "{md}");
+        assert!(md.contains("- deprecated"), "{md}");
+        assert!(md.contains("- description: From kwarg"), "{md}");
+        assert!(!md.contains("Docstring ignored"), "{md}");
+        assert!(md.contains("include_in_schema=False"), "{md}");
+    }
+
+    #[test]
+    fn route_card_description_falls_back_to_truncated_docstring_first_paragraph() {
+        let md = parsed_card(
+            "app = FastAPI()\n\n@app.get(\"/h\")\ndef h():\n    \"\"\"\n    First line\n    continues.\n\n    Second paragraph.\n    \"\"\"\n",
+        );
+        assert!(md.contains("- description: First line continues."), "{md}");
+        assert!(!md.contains("Second paragraph"), "{md}");
+        assert!(!md.contains("- summary"), "{md}");
+        assert!(!md.contains("deprecated"), "{md}");
+        let long = "word ".repeat(60);
+        let md = parsed_card(&format!(
+            "app = FastAPI()\n\n@app.get(\"/h\")\ndef h():\n    \"\"\"{long}\"\"\"\n"
+        ));
+        assert!(md.contains("word…"), "{md}");
     }
 }

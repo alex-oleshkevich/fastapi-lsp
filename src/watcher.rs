@@ -1,5 +1,5 @@
 use notify::{EventKind, RecursiveMode, Watcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower_lsp_server::ls_types::FileChangeType;
 
@@ -42,7 +42,7 @@ pub fn start(
             }
         };
 
-        if let Err(e) = watch_tree(&mut watcher, &root, &ignore) {
+        if let Err(e) = watch_tree(&mut watcher, &root, &ignore, &mut Vec::new()) {
             tracing::error!("notify watch failed on {}: {e}", root.display());
             return;
         }
@@ -61,9 +61,20 @@ pub fn start(
                 if matches!(event.kind, EventKind::Create(_))
                     && path.is_dir()
                     && !is_ignored_dir(path, &ignore)
-                    && let Err(e) = watch_tree(&mut watcher, path, &ignore)
                 {
-                    tracing::warn!("notify watch failed on {}: {e}", path.display());
+                    // Files written into the new directory before its watch existed produce
+                    // no events of their own (`mkdir -p a/b && touch a/b/c.py`, checkouts,
+                    // archive extraction): report what the walk finds as created (M6).
+                    let mut found = Vec::new();
+                    if let Err(e) = watch_tree(&mut watcher, path, &ignore, &mut found) {
+                        tracing::warn!("notify watch failed on {}: {e}", path.display());
+                    }
+                    for file in found {
+                        let _ = tx_to_server.send(FileEvent {
+                            path: file,
+                            typ: FileChangeType::CREATED,
+                        });
+                    }
                 }
                 if !is_relevant(path) {
                     continue;
@@ -90,24 +101,35 @@ fn is_ignored_dir(dir: &Path, ignore: &[String]) -> bool {
 }
 
 /// Watch `dir` and every non-ignored subdirectory (non-recursive watches, so ignored
-/// trees such as `.venv` or `node_modules` never register inotify watches).
+/// trees such as `.venv` or `node_modules` never register inotify watches). Relevant files
+/// seen during the walk are appended to `found`.
 fn watch_tree(
     watcher: &mut impl Watcher,
     dir: &Path,
     ignore: &[String],
+    found: &mut Vec<PathBuf>,
 ) -> Result<(), notify::Error> {
+    // Watch before listing: a file created in between is reported by the watch, the listing,
+    // or both (a duplicate CREATED only re-reads the file).
     watcher.watch(dir, RecursiveMode::NonRecursive)?;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && !is_ignored_dir(&path, ignore) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if is_ignored_dir(&path, ignore) {
+                continue;
+            }
             // A subdirectory vanishing or being unreadable must not abort the whole watch.
-            if let Err(e) = watch_tree(watcher, &path, ignore) {
+            if let Err(e) = watch_tree(watcher, &path, ignore, found) {
                 tracing::debug!("notify watch skipped {}: {e}", path.display());
             }
+        } else if file_type.is_file() && is_relevant(&path) {
+            found.push(path);
         }
     }
     Ok(())
@@ -156,5 +178,23 @@ mod tests {
         let ignore = vec!["venv".to_owned(), "node_modules".to_owned()];
         assert!(is_ignored_dir(Path::new("/p/venv"), &ignore));
         assert!(!is_ignored_dir(Path::new("/p/src"), &ignore));
+    }
+
+    /// M6: a directory tree created before its watch existed is reported file by file.
+    #[test]
+    fn new_directory_walk_reports_existing_relevant_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("pkg/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/venv")).unwrap();
+        std::fs::write(sub.join("c.py"), "x = 1\n").unwrap();
+        std::fs::write(sub.join("notes.txt"), "").unwrap();
+        std::fs::write(dir.path().join("pkg/venv/lib.py"), "").unwrap();
+        let mut watcher =
+            notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap();
+        let mut found = Vec::new();
+        let ignore = vec!["venv".to_owned()];
+        watch_tree(&mut watcher, &dir.path().join("pkg"), &ignore, &mut found).unwrap();
+        assert_eq!(found, vec![sub.join("c.py")]);
     }
 }

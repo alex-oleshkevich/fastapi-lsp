@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 from pathlib import Path
 
 import pytest
 import pytest_lsp
 from lsprotocol import types
 
-# Path to the compiled binary (built by `cargo build` before running tests)
-SERVER_BIN = Path(__file__).parent.parent / "target" / "debug" / "fastapi-lsp"
+# Path to the compiled binary (built by `cargo build` before running tests); FASTAPI_LSP_BIN
+# points the suite at another build.
+SERVER_BIN = Path(
+    os.environ.get("FASTAPI_LSP_BIN")
+    or Path(__file__).parent.parent / "target" / "debug" / "fastapi-lsp"
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
