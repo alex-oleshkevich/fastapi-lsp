@@ -57,6 +57,15 @@ static OS_CI_ALLOWLIST: &[&str] = &[
     // Python
     "PYTHONPATH",
     "DJANGO_SETTINGS_MODULE",
+    // pytest
+    "PYTEST_CURRENT_TEST",
+    "PYTEST_VERSION",
+    "PYTEST_XDIST_WORKER",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
 ];
 
 /// Returns true when `key` should be suppressed (OS/CI built-in or user-ignored).

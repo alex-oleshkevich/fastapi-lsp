@@ -27,6 +27,34 @@ struct Bindings {
     starlette_configs: Vec<String>, // names bound to starlette.config.Config(...)
     environs_envs: Vec<String>,     // names bound to environs.Env(...)
     dotenv_dicts: Vec<String>,      // names bound to dotenv_values(...)
+    environ_names: Vec<String>,     // local names bound via `from os import environ [as x]`
+}
+
+fn collect_os_environ_import(src: &[u8], node: Node<'_>, b: &mut Bindings) {
+    let module = node
+        .child_by_field_name("module_name")
+        .map(|n| node_text(src, n))
+        .unwrap_or("");
+    if module != "os" {
+        return;
+    }
+    let mut c = node.walk();
+    for child in node.children_by_field_name("name", &mut c) {
+        match child.kind() {
+            "dotted_name" if node_text(src, child) == "environ" => {
+                b.environ_names.push("environ".to_owned());
+            }
+            "aliased_import" => {
+                let name = child.child_by_field_name("name").map(|n| node_text(src, n));
+                if name == Some("environ")
+                    && let Some(alias) = child.child_by_field_name("alias")
+                {
+                    b.environ_names.push(node_text(src, alias).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_bindings(src: &[u8], root: Node<'_>) -> Bindings {
@@ -39,6 +67,10 @@ fn collect_bindings(src: &[u8], root: Node<'_>) -> Bindings {
 }
 
 fn collect_binding(src: &[u8], node: Node<'_>, b: &mut Bindings) {
+    if node.kind() == "import_from_statement" {
+        collect_os_environ_import(src, node, b);
+        return;
+    }
     if node.kind() != "assignment" && node.kind() != "expression_statement" {
         let mut c = node.walk();
         for child in node.children(&mut c) {
@@ -141,7 +173,7 @@ fn extract_subscript_site(
         Some(n) => n,
         None => return,
     };
-    if !is_os_environ(src, value) && !is_dotenv_dict(src, value, bindings) {
+    if !is_os_environ(src, value, bindings) && !is_dotenv_dict(src, value, bindings) {
         return;
     }
 
@@ -154,7 +186,7 @@ fn extract_subscript_site(
         None => return,
     };
 
-    let loader = if is_os_environ(src, value) {
+    let loader = if is_os_environ(src, value, bindings) {
         EnvLoader::OsEnviron
     } else {
         EnvLoader::DotenvValues
@@ -169,7 +201,7 @@ fn extract_subscript_site(
     });
 }
 
-fn is_os_environ(src: &[u8], node: Node<'_>) -> bool {
+fn is_os_environ(src: &[u8], node: Node<'_>, bindings: &Bindings) -> bool {
     // Matches `os.environ` or bare `environ`
     match node.kind() {
         "attribute" => {
@@ -183,7 +215,10 @@ fn is_os_environ(src: &[u8], node: Node<'_>) -> bool {
                 .unwrap_or("");
             obj == "os" && attr == "environ"
         }
-        "identifier" => node_text(src, node) == "environ",
+        "identifier" => {
+            let name = node_text(src, node);
+            bindings.environ_names.iter().any(|n| n == name)
+        }
         _ => false,
     }
 }
@@ -215,9 +250,9 @@ fn extract_call_site(
     };
 
     // os.environ.get("KEY") or os.getenv("KEY")
-    if is_os_get(src, func) {
+    if is_os_get(src, func, bindings) {
         if let Some(key_node) = first_string_arg_node(args) {
-            let has_default = has_second_positional(src, args);
+            let has_default = has_second_positional(src, args) || has_kwarg(src, args, "default");
             facts.env_lookups.push(EnvLookupSite {
                 key: unquote(node_text(src, key_node)).to_owned(),
                 has_default,
@@ -275,7 +310,8 @@ fn extract_call_site(
                 ) || method == obj; // direct call
                 if is_lookup {
                     if let Some(key_node) = first_string_arg_node(args) {
-                        let has_default = has_kwarg(src, args, "default");
+                        let has_default =
+                            has_second_positional(src, args) || has_kwarg(src, args, "default");
                         facts.env_lookups.push(EnvLookupSite {
                             key: unquote(node_text(src, key_node)).to_owned(),
                             has_default,
@@ -313,7 +349,7 @@ fn extract_call_site(
     }
 }
 
-fn is_os_get(src: &[u8], func: Node<'_>) -> bool {
+fn is_os_get(src: &[u8], func: Node<'_>, bindings: &Bindings) -> bool {
     match func.kind() {
         "attribute" => {
             let attr = func
@@ -327,7 +363,9 @@ fn is_os_get(src: &[u8], func: Node<'_>) -> bool {
             }
             if attr == "get" {
                 // os.environ.get
-                return obj.map(|n| is_os_environ(src, n)).unwrap_or(false);
+                return obj
+                    .map(|n| is_os_environ(src, n, bindings))
+                    .unwrap_or(false);
             }
             false
         }
@@ -396,7 +434,7 @@ fn first_string_arg_node(args: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = args.walk();
     for child in args.children(&mut cursor) {
         match child.kind() {
-            "(" | ")" | "," => continue,
+            "(" | ")" | "," | "comment" => continue,
             "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
             "string" => return Some(child),
             _ => break,
@@ -420,7 +458,7 @@ fn count_positionals(args: Node<'_>) -> usize {
     let mut count = 0usize;
     for child in args.children(&mut cursor) {
         match child.kind() {
-            "(" | ")" | "," => continue,
+            "(" | ")" | "," | "comment" => continue,
             "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
             _ => count += 1,
         }
@@ -939,5 +977,65 @@ class Settings(BaseSettings):
             assert_eq!(r.start.character, start as u32, "{enc:?}");
             assert_eq!(r.end.character, start as u32 + 3, "{enc:?}");
         }
+    }
+
+    fn defaults(src: &str) -> Vec<(String, bool)> {
+        run(src)
+            .env_lookups
+            .iter()
+            .map(|s| (s.key.clone(), s.has_default))
+            .collect()
+    }
+
+    #[test]
+    fn getenv_default_kwarg() {
+        let d = defaults("import os\nv = os.getenv('A', default='1')\nw = os.getenv('B')\n");
+        assert_eq!(d, vec![("A".into(), true), ("B".into(), false)]);
+    }
+
+    #[test]
+    fn environs_positional_and_kwarg_defaults() {
+        let d = defaults(
+            "from environs import Env\nenv = Env()\na = env.int('A', 20)\nb = env.str('B', default='x')\nc = env.str('C')\n",
+        );
+        assert_eq!(
+            d,
+            vec![("A".into(), true), ("B".into(), true), ("C".into(), false)]
+        );
+    }
+
+    #[test]
+    fn environs_multiline_default_on_next_line() {
+        let d = defaults(
+            "from environs import Env\nenv = Env()\nA = env.str(\n    'A',\n    # note\n    'dflt',\n)\nB = env.str(\n    'B',\n    default=None,\n)\nC = env.str(\n    'C',  # only key\n)\n",
+        );
+        assert_eq!(
+            d,
+            vec![("A".into(), true), ("B".into(), true), ("C".into(), false)]
+        );
+    }
+
+    #[test]
+    fn bare_environ_requires_os_import() {
+        assert!(
+            run("def h(environ):\n    return environ['asgi.scope']\n")
+                .env_lookups
+                .is_empty()
+        );
+        let d = defaults("from os import environ\nx = environ['A']\ny = environ.get('B', 'd')\n");
+        assert_eq!(d, vec![("A".into(), false), ("B".into(), true)]);
+        let d = defaults("from os import environ as e\nx = e['A']\n");
+        assert_eq!(d, vec![("A".into(), false)]);
+    }
+
+    #[test]
+    fn starlette_config_default_kwarg() {
+        let d = defaults(
+            "from starlette.config import Config\nconfig = Config()\na = config('A', cast=int, default=1)\nb = config('B', default='x')\nc = config('C', cast=int)\n",
+        );
+        assert_eq!(
+            d,
+            vec![("A".into(), true), ("B".into(), true), ("C".into(), false)]
+        );
     }
 }
