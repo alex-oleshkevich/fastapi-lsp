@@ -27,12 +27,21 @@ impl zed::Extension for FastApiLspExtension {
             }
         }
 
-        let binary = worktree
-            .which(SERVER_NAME)
+        // Prefer an installed binary; otherwise run the PyPI package through uvx so users need
+        // no manual download. `uvx` caches the package, so it starts fast after the first run.
+        if let Some(binary) = worktree.which(SERVER_NAME) {
+            return Ok(zed::Command {
+                command: binary,
+                args: vec!["lsp".to_owned()],
+                env,
+            });
+        }
+        let uvx = worktree
+            .which("uvx")
             .ok_or_else(binary_not_found_message)?;
         Ok(zed::Command {
-            command: binary,
-            args: vec!["lsp".to_owned()],
+            command: uvx,
+            args: vec![SERVER_NAME.to_owned(), "lsp".to_owned()],
             env,
         })
     }
@@ -62,13 +71,13 @@ impl zed::Extension for FastApiLspExtension {
     }
 }
 
-/// Message shown in Zed's LSP logs when the server binary is missing. Kept identical
-/// across all alex-oleshkevich LSP extensions (see the lsp-maker skill). These
-/// extensions never download the binary — the user installs it manually.
+/// Message shown in Zed's LSP logs when neither the server binary nor `uvx` is available.
+/// The extension never downloads the binary itself.
 fn binary_not_found_message() -> String {
     format!(
-        "{SERVER_NAME} was not found on your PATH.\n\
-         This extension does not download it — you must install it manually.\n\
+        "{SERVER_NAME} was not found on your PATH, and neither was uvx.\n\
+         Install uv (https://docs.astral.sh/uv/) so the extension can run it with `uvx {SERVER_NAME} lsp`,\n\
+         or install the binary: `uv tool install {SERVER_NAME}`.\n\
          Repository: https://github.com/alex-oleshkevich/{SERVER_NAME}\n\
          Releases:   https://github.com/alex-oleshkevich/{SERVER_NAME}/releases"
     )

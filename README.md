@@ -42,13 +42,15 @@ pip install fastapi-lsp
 
 You can also download a pre-built binary from the [releases page](https://github.com/alex-oleshkevich/fastapi-lsp/releases).
 
+Or skip the install and run it on demand with [uv](https://docs.astral.sh/uv/): `uvx fastapi-lsp lsp`. uv caches the package, so only the first start downloads anything. To pick up a new release, run `uvx --refresh fastapi-lsp lsp` once, or pin a version with `uvx fastapi-lsp@0.2.2 lsp`.
+
 ## Editor setup
 
 ### Neovim
 
 ```lua
 vim.lsp.config('fastapi_lsp', {
-  cmd = { 'fastapi-lsp', 'lsp' },
+  cmd = { 'fastapi-lsp', 'lsp' }, -- or { 'uvx', 'fastapi-lsp', 'lsp' } if you have uv but no install
   filetypes = { 'python', 'html', 'htmldjango' },
   root_markers = { 'pyproject.toml', 'fastapi-lsp.toml', '.git' },
   -- init_options = { entrypoint = 'app/main.py', source_roots = { 'src' }, features = { code_lens = false } },
@@ -69,6 +71,7 @@ Neovim 0.12 has no document link UI, so document links do not show up there.
 [language-server.fastapi-lsp]
 command = "fastapi-lsp"
 args = ["lsp"]
+# No install? Use: command = "uvx", args = ["fastapi-lsp", "lsp"]
 
 [[language]]
 name = "python"
@@ -87,7 +90,7 @@ Pyright comes first, so its hover and goto stay primary in Python files and fast
 
 ### Zed
 
-Install the extension from the Zed extensions panel (`Cmd+Shift+X`): search for fastapi-lsp and click Install. The extension only declares the server, and Zed starts a non-default language server only for languages that list it. Add it to each language you want in `~/.config/zed/settings.json`. The `"..."` entry keeps Zed's default servers running:
+Install the extension from the Zed extensions panel (`Cmd+Shift+X`): search for fastapi-lsp and click Install. The extension uses `fastapi-lsp` from your PATH and falls back to `uvx fastapi-lsp lsp` when uv is installed, so no manual download is needed. Zed starts a non-default language server only for languages that list it. Add it to each language you want in `~/.config/zed/settings.json`. The `"..."` entry keeps Zed's default servers running:
 
 ```jsonc
 {
