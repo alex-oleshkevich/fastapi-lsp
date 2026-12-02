@@ -1047,6 +1047,7 @@ mod tests {
             status_code: None,
             dependencies: vec![],
             route_name: None,
+            mount_callee: None,
             route_name_range: None,
             handler_params: vec![],
             handler_param_ranges: vec![],

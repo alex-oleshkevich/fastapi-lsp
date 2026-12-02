@@ -145,7 +145,8 @@ pub fn offset_to_position(src: &[u8], offset: usize, enc: Encoding) -> Position 
 }
 
 /// Convert an LSP Position to a byte offset in `src` using the negotiated encoding.
-/// An over-long `character` clamps to the end of its line (excluding the `\n`).
+/// An over-long `character` clamps to the end of its line, before the `\n` or `\r\n` line
+/// ending (F4S-10).
 pub fn position_to_offset(src: &[u8], pos: Position, enc: Encoding) -> usize {
     let mut line_start = 0;
     for _ in 0..pos.line {
@@ -156,7 +157,10 @@ pub fn position_to_offset(src: &[u8], pos: Position, enc: Encoding) -> usize {
         }
     }
     let rest = &src[line_start..];
-    let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let mut line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    if line_len > 0 && rest[line_len - 1] == b'\r' {
+        line_len -= 1;
+    }
     line_start + char_to_byte(&rest[..line_len], pos.character, enc)
 }
 
@@ -177,12 +181,14 @@ fn char_to_byte(line_bytes: &[u8], character: u32, enc: Encoding) -> usize {
         }
         Encoding::Utf16 => {
             let s = std::str::from_utf8(line_bytes).unwrap_or("");
+            // Snap backward like the UTF-8 branch: a position inside a surrogate pair names
+            // the character the pair encodes (F4S-11).
             let mut utf16 = 0u32;
             for (i, c) in s.char_indices() {
-                if utf16 >= character {
+                utf16 += c.len_utf16() as u32;
+                if utf16 > character {
                     return i;
                 }
-                utf16 += c.len_utf16() as u32;
             }
             s.len()
         }
@@ -389,6 +395,47 @@ mod index_tests {
             assert_eq!(position_to_offset(src, Position::new(1, 999), enc), 5);
             assert_eq!(position_to_offset(src, Position::new(9, 0), enc), src.len());
         }
+    }
+
+    /// F4S-10: on a CRLF line an over-long character stops before the `\r`, so an edit range
+    /// ending past the visible line keeps the line ending intact.
+    #[test]
+    fn overlong_character_clamps_before_crlf() {
+        let src = b"ab\r\ncd\r\nef";
+        for enc in [Encoding::Utf8, Encoding::Utf16] {
+            assert_eq!(position_to_offset(src, Position::new(0, 999), enc), 2);
+            assert_eq!(position_to_offset(src, Position::new(1, 999), enc), 6);
+            assert_eq!(
+                position_to_offset(src, Position::new(2, 999), enc),
+                src.len()
+            );
+            // In-range characters are unchanged.
+            assert_eq!(position_to_offset(src, Position::new(1, 1), enc), 5);
+        }
+    }
+
+    /// F4S-11: a UTF-16 position inside a surrogate pair snaps back to the start of the
+    /// character, as a mid-codepoint UTF-8 position does.
+    #[test]
+    fn utf16_inside_surrogate_pair_snaps_backward() {
+        let src = "a\u{1F600}b".as_bytes();
+        let utf16 = |c| position_to_offset(src, Position::new(0, c), Encoding::Utf16);
+        let utf8 = |c| position_to_offset(src, Position::new(0, c), Encoding::Utf8);
+        assert_eq!(utf16(1), 1);
+        assert_eq!(utf16(2), 1, "inside the pair → emoji start");
+        assert_eq!(
+            utf16(2),
+            utf8(3),
+            "both encodings agree on mid-character positions"
+        );
+        assert_eq!(utf16(3), 5);
+        assert_eq!(utf16(4), 6);
+        // Emoji at the line start: the snap stops at 0.
+        let src = "\u{1F600}x".as_bytes();
+        assert_eq!(
+            position_to_offset(src, Position::new(0, 1), Encoding::Utf16),
+            0
+        );
     }
 
     #[test]

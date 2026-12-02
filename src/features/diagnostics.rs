@@ -205,30 +205,46 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
         state, uri, &linked, &facts,
     ));
 
-    // tpl/missing-template (REQ-TPL-05): gated on index being non-empty (P4).
+    // tpl/missing-template (REQ-TPL-05): gated on the index being non-empty (P4).
     // An empty index means either no roots are configured or the initial scan hasn't finished —
-    // in both cases we can't prove absence, so we stay silent. Likewise a ref on an env whose
-    // loader directories are not all statically known (computed paths, PackageLoader,
-    // DictLoader): the index cannot tell where that env really looks.
-    if !linked.template_index.is_empty() {
-        let index_keys: Vec<&str> = linked.template_index.keys().map(|k| k.as_str()).collect();
-        for tpl in &facts.templates {
-            if let Some(var) = &tpl.env_var {
-                let mut decls = facts.template_envs.iter().filter(|e| &e.var_name == var);
-                if decls.any(|e| !e.dirs_resolved()) {
+    // in both cases we can't prove absence, so we stay silent. A ref made on a known env is
+    // checked only against that env's own directories (plus configured roots); when not all
+    // of them are statically known (computed paths, PackageLoader, DictLoader, roots outside
+    // the workspace) the index cannot tell where that env really looks, so it stays silent.
+    // Refs without env information use the union index.
+    for tpl in &facts.templates {
+        let index = match tpl
+            .env_var
+            .as_ref()
+            .and_then(|var| linked.template_envs.get(&(uri.clone(), var.clone())))
+        {
+            Some(env) if !env.resolved => continue,
+            Some(env) => &env.index,
+            None => {
+                if let Some(var) = &tpl.env_var
+                    && facts
+                        .template_envs
+                        .iter()
+                        .any(|e| &e.var_name == var && !e.dirs_resolved())
+                {
                     continue;
                 }
+                &linked.template_index
             }
-            if linked.template_index.contains_key(&tpl.path) {
-                continue;
-            }
-            let suggestion = index_keys
-                .iter()
-                .copied()
-                .filter(|k| edit_distance(k, &tpl.path) <= 2)
-                .min_by_key(|k| edit_distance(k, &tpl.path));
-            diags.push(missing_template_diag(&tpl.path, suggestion, tpl.range));
+        };
+        if index.is_empty() || index.contains_key(&tpl.path) {
+            continue;
         }
+        let suggestion = index
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| edit_distance(k, &tpl.path) <= 2)
+            .min_by(|a, b| {
+                edit_distance(a, &tpl.path)
+                    .cmp(&edit_distance(b, &tpl.path))
+                    .then_with(|| a.cmp(b))
+            });
+        diags.push(missing_template_diag(&tpl.path, suggestion, tpl.range));
     }
 
     // url/unknown-name + url/param-mismatch (REQ-DIAG-06), anchored on the name string.
@@ -1437,8 +1453,9 @@ fn route_param_checks(uri: &Uri, linked: &Linked, enc: Encoding) -> Vec<Diagnost
 
 /// Emit `model/unknown-response-model` for routes whose `response_model` symbol
 /// is not in the workspace model index and not imported into the handler's file.
+/// Generic arguments (`list[Mdl]`, `Mdl | None`) are checked one by one.
 fn model_unknown_response_model_checks(
-    _state: &WorkspaceState,
+    state: &WorkspaceState,
     uri: &Uri,
     linked: &crate::state::Linked,
     facts: &crate::state::FileFacts,
@@ -1446,7 +1463,28 @@ fn model_unknown_response_model_checks(
     let mut diags = vec![];
 
     // Wildcard import (`from x import *`) means any name could be in scope.
-    let has_wildcard = facts.imported_names.contains(&"*".to_owned());
+    if facts.imported_names.iter().any(|n| n == "*") {
+        return diags;
+    }
+    let known = |qualifier: Option<&str>, name: &str| -> bool {
+        if linked.model_index.contains_key(name) {
+            return true;
+        }
+        // Explicitly imported name → might be external library → silence (P4)
+        if qualifier.is_none() && facts.imported_names.iter().any(|n| n == name) {
+            return true;
+        }
+        // `pkg.Name`: silent unless `pkg` is a workspace module (then the name is missing).
+        if let Some(q) = qualifier {
+            let head = q.split('.').next().unwrap_or(q);
+            if facts.imported_names.iter().any(|n| n == head) {
+                return !module_is_in_workspace(state, facts, q);
+            }
+            // Not imported at all: an attribute of a local object, nothing to prove.
+            return true;
+        }
+        false
+    };
 
     for record in linked
         .route_index
@@ -1454,7 +1492,19 @@ fn model_unknown_response_model_checks(
         .flat_map(|v| v.iter())
         .filter(|r| &r.handler.uri == uri)
     {
-        // Use response_model kwarg first; fall back to `-> T` return annotation.
+        if let Some(site) = facts
+            .response_type_sites
+            .iter()
+            .find(|s| s.handler_range == record.handler.range)
+        {
+            for n in &site.names {
+                if !known(n.qualifier.as_deref(), &n.name) {
+                    diags.push(unknown_response_model_diag(&n.name, n.range));
+                }
+            }
+            continue;
+        }
+        // No parse-time site (route registered by call): use the record's plain name.
         let model_name_opt = record
             .response_model
             .as_deref()
@@ -1462,27 +1512,40 @@ fn model_unknown_response_model_checks(
         let Some(model_name) = model_name_opt else {
             continue;
         };
-        // Strip attribute access — `schemas.Book` → check "Book"
-        let bare_name = model_name.rsplit('.').next().unwrap_or(model_name);
-
-        // In model_index: workspace-defined model → OK
-        if linked.model_index.contains_key(bare_name) {
+        let (qualifier, bare_name) = match model_name.rsplit_once('.') {
+            Some((q, n)) => (Some(q), n),
+            None => (None, model_name),
+        };
+        if known(qualifier, bare_name) {
             continue;
         }
-        // Wildcard import could cover any name → silence (P4)
-        if has_wildcard {
-            continue;
-        }
-        // Explicitly imported name → might be external library → silence (P4)
-        if facts.imported_names.iter().any(|n| n == bare_name) {
-            continue;
-        }
-
         let range = record.response_model_range.unwrap_or(record.handler.range);
         diags.push(unknown_response_model_diag(bare_name, range));
     }
 
     dedup_diags(diags)
+}
+
+/// Does the dotted `module` (as written in `facts`' file, its head an imported name) name a
+/// file of the workspace?
+fn module_is_in_workspace(
+    state: &WorkspaceState,
+    facts: &crate::state::FileFacts,
+    module: &str,
+) -> bool {
+    let head = module.split('.').next().unwrap_or(module);
+    let full = match facts.imported_from.get(head) {
+        Some(from) => format!("{from}.{module}"),
+        None => module.to_owned(),
+    };
+    let rel = full.trim_start_matches('.').replace('.', "/");
+    let file = format!("/{rel}.py");
+    let pkg = format!("/{rel}/__init__.py");
+    state.file_facts.iter().any(|e| {
+        let p = e.key().path();
+        let p = p.as_str();
+        p.ends_with(&file) || p.ends_with(&pkg)
+    })
 }
 
 /// Remove duplicate diagnostics that arise when the same route is mounted at multiple prefixes.
@@ -1873,46 +1936,133 @@ pub fn missing_template_diag(path: &str, suggestion: Option<&str>, range: Range)
 }
 
 /// Remove diagnostics suppressed by `# noqa` comments in `source`.
-/// Bare `# noqa` suppresses every finding on that line.
-/// `# noqa: di/cycle` suppresses only that code on that line.
+/// A bare `# noqa` / `#noqa` suppresses every finding on that line;
+/// `# noqa: di/cycle, route/duplicate` (commas or spaces, optional trailing explanation)
+/// suppresses only the listed codes. Only real comments count (not `#` inside strings),
+/// and a diagnostic is checked on its first and last line.
 pub fn apply_noqa(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagnostic> {
-    // ASCII lowercasing keeps byte offsets and line breaks, so positions found in the
-    // lowered text index the original line.
-    let lowered = source.to_ascii_lowercase();
-    if !lowered.contains("# noqa") {
+    if !source
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"noqa"))
+    {
         return diags;
     }
-    let lines: Vec<&str> = source.lines().collect();
-    let lowered_lines: Vec<&str> = lowered.lines().collect();
+    let comments = line_comments(source);
+    if comments.iter().all(Option::is_none) {
+        return diags;
+    }
     diags
         .into_iter()
         .filter(|d| {
-            let line_idx = d.range.start.line as usize;
-            let (Some(line), Some(lowered_line)) =
-                (lines.get(line_idx), lowered_lines.get(line_idx))
-            else {
-                return true;
+            let code = match d.code.as_ref() {
+                Some(NumberOrString::String(s)) => Some(s.as_str()),
+                _ => None,
             };
-            let Some(pos) = lowered_line.find("# noqa") else {
-                return true;
-            };
-            let after = line[pos + 6..].trim_start();
-            if after.is_empty() || after.starts_with('\n') || after.starts_with('#') {
-                return false; // bare # noqa — suppress everything on this line
+            let (start, end) = (d.range.start.line as usize, d.range.end.line as usize);
+            let mut lines = vec![start];
+            if end != start {
+                lines.push(end);
             }
-            if let Some(rest) = after.strip_prefix(':') {
-                let code_str = match d.code.as_ref() {
-                    Some(NumberOrString::String(s)) => s.as_str(),
-                    _ => return true,
-                };
-                return !rest
-                    .split(',')
-                    .map(str::trim)
-                    .any(|c| c.eq_ignore_ascii_case(code_str));
-            }
-            true
+            !lines.iter().any(|line| {
+                comments
+                    .get(*line)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|comment| noqa_matches(comment, code))
+            })
         })
         .collect()
+}
+
+/// Does a line comment (text after the first `#`) carry a `noqa` that covers `code`?
+fn noqa_matches(comment: &str, code: Option<&str>) -> bool {
+    for segment in comment.split('#') {
+        let segment = segment.trim_start();
+        let Some(head) = segment.get(..4) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case("noqa") {
+            continue;
+        }
+        let rest = &segment[4..];
+        match rest.chars().next() {
+            None => return true,
+            Some(':') => {
+                let Some(code) = code else { continue };
+                if rest[1..]
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .any(|t| t.eq_ignore_ascii_case(code))
+                {
+                    return true;
+                }
+            }
+            Some(c) if c.is_whitespace() => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Per source line, the text after the `#` that starts its comment, skipping `#` inside
+/// (single- and triple-quoted) string literals.
+fn line_comments(source: &str) -> Vec<Option<&str>> {
+    let bytes = source.as_bytes();
+    let mut out = vec![];
+    let mut quote: Option<(u8, bool)> = None; // (quote char, triple)
+    let mut line_start = 0;
+    while line_start <= bytes.len() {
+        let line_end = bytes[line_start..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |p| line_start + p);
+        let mut comment = None;
+        let mut i = line_start;
+        while i < line_end {
+            let b = bytes[i];
+            match quote {
+                Some((q, triple)) => {
+                    if b == b'\\' {
+                        i += 1;
+                    } else if b == q {
+                        if !triple {
+                            quote = None;
+                        } else if bytes.get(i..i + 3).is_some_and(|t| t == [q; 3]) {
+                            quote = None;
+                            i += 2;
+                        }
+                    }
+                }
+                None => {
+                    if b == b'#' {
+                        comment = source.get(i + 1..line_end);
+                        break;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        if bytes.get(i..i + 3).is_some_and(|t| t == [b; 3]) {
+                            quote = Some((b, true));
+                            i += 2;
+                        } else {
+                            quote = Some((b, false));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        // A single-quoted string does not continue past its line (unless backslash-continued).
+        if matches!(quote, Some((_, false)))
+            && !(line_end > line_start && bytes[line_end - 1] == b'\\')
+        {
+            quote = None;
+        }
+        out.push(comment.map(|c| c.trim_end_matches('\r')));
+        if line_end >= bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3723,6 +3873,105 @@ one.get_template('nope.html')\n";
     }
 
     #[test]
+    fn two_envs_are_checked_against_their_own_directories() {
+        let src = "from fastapi.templating import Jinja2Templates\n\
+t1 = Jinja2Templates(directory='templates')\n\
+t2 = Jinja2Templates(directory='other')\n\
+def a(request):\n    t1.TemplateResponse(request, 'base.html')\n\
+def b(request):\n    t2.TemplateResponse(request, 'ok.html')\n\
+def c(request):\n    t1.TemplateResponse(request, 'ok.html')\n    t2.TemplateResponse(request, 'base.html')\n";
+        let (dir, state) = tpl_project(&[
+            ("app.py", src),
+            ("templates/ok.html", ""),
+            ("other/base.html", ""),
+        ]);
+        let diags = missing_templates(&dir, &state, "app.py");
+        let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diags.len(), 2, "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("base.html")));
+        assert!(msgs.iter().any(|m| m.contains("ok.html")));
+    }
+
+    #[test]
+    fn code_roots_outside_the_workspace_are_not_indexed() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("leak.html"), "").unwrap();
+        let src = format!(
+            "from fastapi.templating import Jinja2Templates\nt = Jinja2Templates(directory={:?})\ndef a(request):\n    t.TemplateResponse(request, 'leak.html')\n",
+            outside.path().to_str().unwrap()
+        );
+        let (dir, state) = tpl_project(&[("app.py", &src), ("templates/x.html", "")]);
+        let linked = state.linked.load();
+        assert!(!linked.template_index.contains_key("leak.html"));
+        assert!(
+            linked
+                .template_roots
+                .iter()
+                .all(|r| !r.starts_with(outside.path()))
+        );
+        // The env's directory is not trusted, so the ref is not reported either.
+        assert!(missing_templates(&dir, &state, "app.py").is_empty());
+    }
+
+    fn unknown_models(dir: &tempfile::TempDir, state: &WorkspaceState, rel: &str) -> Vec<String> {
+        let path = dir.path().canonicalize().unwrap().join(rel);
+        let uri = crate::uri::path_to_uri(&path).unwrap();
+        compute(state, &uri, &[])
+            .into_iter()
+            .filter(|d| {
+                d.code
+                    == Some(NumberOrString::String(
+                        "model/unknown-response-model".to_owned(),
+                    ))
+            })
+            .map(|d| d.message)
+            .collect()
+    }
+
+    #[test]
+    fn response_model_ignores_non_models_and_checks_generic_arguments() {
+        let src = "from enum import Enum\nfrom typing import NamedTuple, Optional\n\
+import schemas_ext\nfrom fastapi import FastAPI\nfrom pydantic import BaseModel\n\
+app = FastAPI()\nclass Color(str, Enum):\n    R = 'r'\nclass N(NamedTuple):\n    a: int\n\
+class Mdl(BaseModel):\n    a: int\n\
+@app.get('/c')\ndef c() -> Color: ...\n\
+@app.get('/n')\ndef n() -> N: ...\n\
+@app.get('/o')\ndef o() -> object: ...\n\
+@app.get('/e', response_model=schemas_ext.Book)\ndef e(): ...\n\
+@app.delete('/d', response_model=None)\ndef d() -> Undefined1: ...\n\
+@app.get('/l', response_model=list[Missing1])\ndef l(): ...\n\
+@app.get('/p')\ndef p() -> Optional[Missing2]: ...\n\
+@app.get('/u')\ndef u() -> Missing3 | None: ...\n\
+@app.get('/ok')\ndef ok() -> list[Mdl]: ...\n";
+        let (dir, state) = tpl_project(&[("app.py", src)]);
+        let mut msgs = unknown_models(&dir, &state, "app.py");
+        msgs.sort();
+        assert_eq!(
+            msgs,
+            [
+                "Unknown response model: Missing1.",
+                "Unknown response model: Missing2.",
+                "Unknown response model: Missing3.",
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_module_qualified_response_model_is_checked() {
+        let (dir, state) = tpl_project(&[
+            ("schemas_ws.py", "class Other: ...\n"),
+            (
+                "app.py",
+                "import schemas_ws\nfrom fastapi import FastAPI\napp = FastAPI()\n@app.get('/a', response_model=schemas_ws.Gone)\ndef a(): ...\n",
+            ),
+        ]);
+        assert_eq!(
+            unknown_models(&dir, &state, "app.py"),
+            ["Unknown response model: Gone."]
+        );
+    }
+
+    #[test]
     fn unresolvable_loaders_stay_silent() {
         let other = "from fastapi.templating import Jinja2Templates\nt = Jinja2Templates(directory='tpls')\n";
         let app = "import os\nfrom jinja2 import Environment, FileSystemLoader, PackageLoader, DictLoader\n\
@@ -5476,5 +5725,38 @@ def f(request):\n    templates.TemplateResponse(request, \"home.html\")\n    ret
         let diags = vec![make_diag_on_line(0, "route/duplicate")];
         let result = apply_noqa(diags, source);
         assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn apply_noqa_edge_cases() {
+        let source = "a  #noqa\n\
+                      b  # noqa: route/duplicate di/cycle\n\
+                      c  # noqa: route/duplicate - legacy\n\
+                      d = \"# noqa\"\n\
+                      e = \"\"\"\n# noqa\n\"\"\"\n\
+                      f  # noqa: other/code\n\
+                      g  # type: ignore  # noqa: di/cycle\n\
+                      h  # noqa-ish\n";
+        let diags = [
+            (0, "route/duplicate"),
+            (1, "di/cycle"),
+            (2, "route/duplicate"),
+            (3, "route/duplicate"),
+            (5, "route/duplicate"),
+            (7, "route/duplicate"),
+            (8, "di/cycle"),
+            (9, "route/duplicate"),
+        ];
+        let kept: Vec<u32> = apply_noqa(
+            diags
+                .iter()
+                .map(|(l, c)| make_diag_on_line(*l, c))
+                .collect(),
+            source,
+        )
+        .iter()
+        .map(|d| d.range.start.line)
+        .collect();
+        assert_eq!(kept, [3, 5, 7, 9]);
     }
 }

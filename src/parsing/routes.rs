@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use tower_lsp_server::ls_types::{Range, Uri};
 use tree_sitter::{Node, Tree};
@@ -68,7 +68,7 @@ pub fn extract(src: &[u8], tree: &Tree, uri: &Uri, enc: Encoding) -> FileFacts {
     // known apps/routers and function/class definitions.
     let mut tables = Tables::default();
     tables.scopes.entry(root.id()).or_default();
-    tables.collect(src, root, root.id());
+    tables.collect(src, root, root.id(), 0);
 
     // Second pass: extract facts
     let mut extractor = Extractor {
@@ -82,6 +82,7 @@ pub fn extract(src: &[u8], tree: &Tree, uri: &Uri, enc: Encoding) -> FileFacts {
             name: None,
         }],
         depth: 0,
+        ast_depth: 0,
     };
     extractor.walk(root);
     extractor.facts.module_consts = extractor
@@ -163,13 +164,16 @@ impl<'t> Tables<'t> {
         }
     }
 
-    fn bind_targets(&mut self, src: &[u8], target: Node<'t>, scope: usize) {
+    fn bind_targets(&mut self, src: &[u8], target: Node<'t>, scope: usize, depth: usize) {
+        if depth > crate::parsing::MAX_AST_DEPTH {
+            return;
+        }
         match target.kind() {
             "identifier" => self.bind(scope, node_text(src, target), Binding::Other),
             "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
                 let mut cursor = target.walk();
                 for child in target.named_children(&mut cursor) {
-                    self.bind_targets(src, child, scope);
+                    self.bind_targets(src, child, scope, depth + 1);
                 }
             }
             _ => {}
@@ -185,7 +189,10 @@ impl<'t> Tables<'t> {
         }
     }
 
-    fn collect(&mut self, src: &[u8], node: Node<'t>, scope: usize) {
+    fn collect(&mut self, src: &[u8], node: Node<'t>, scope: usize, depth: usize) {
+        if depth > crate::parsing::MAX_AST_DEPTH {
+            return;
+        }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             match child.kind() {
@@ -203,7 +210,7 @@ impl<'t> Tables<'t> {
                             }
                         }
                     }
-                    self.collect(src, child, child.id());
+                    self.collect(src, child, child.id(), depth + 1);
                 }
                 "class_definition" => {
                     self.note_def(src, child);
@@ -221,28 +228,28 @@ impl<'t> Tables<'t> {
                             .or_insert(Some(bases));
                     }
                     self.scopes.entry(child.id()).or_default();
-                    self.collect(src, child, child.id());
+                    self.collect(src, child, child.id(), depth + 1);
                 }
                 "assignment" => {
                     self.collect_assignment(src, child, scope);
-                    self.collect(src, child, scope);
+                    self.collect(src, child, scope, depth + 1);
                 }
                 "augmented_assignment" => {
                     if let Some(left) = child.child_by_field_name("left") {
-                        self.bind_targets(src, left, scope);
+                        self.bind_targets(src, left, scope, 0);
                     }
                 }
                 "for_statement" => {
                     if let Some(left) = child.child_by_field_name("left") {
-                        self.bind_targets(src, left, scope);
+                        self.bind_targets(src, left, scope, 0);
                     }
-                    self.collect(src, child, scope);
+                    self.collect(src, child, scope, depth + 1);
                 }
                 "import_statement" | "import_from_statement" => {
                     self.collect_import(src, child, scope);
                 }
                 "lambda" => {}
-                _ => self.collect(src, child, scope),
+                _ => self.collect(src, child, scope, depth + 1),
             }
         }
     }
@@ -268,7 +275,7 @@ impl<'t> Tables<'t> {
             };
             self.bind(scope, node_text(src, left), binding);
         } else {
-            self.bind_targets(src, left, scope);
+            self.bind_targets(src, left, scope, 0);
         }
     }
 
@@ -350,6 +357,8 @@ struct Extractor<'a, 't> {
     frames: Vec<Frame>,
     /// Current nesting of `routes=` lists (guards against self-referencing tables).
     depth: usize,
+    /// Nesting of `walk`/`recurse`; subtrees deeper than `MAX_AST_DEPTH` are skipped.
+    ast_depth: usize,
 }
 
 /// Handler function (or endpoint) a route is anchored on.
@@ -443,7 +452,7 @@ impl<'a, 't> Extractor<'a, 't> {
     /// is not statically known in this file.
     fn resolve_str(&self, node: Node<'_>) -> Option<String> {
         let mut parts = Vec::new();
-        self.pieces(node, &mut parts)?;
+        self.pieces(node, &mut parts, 0)?;
         let mut s = String::new();
         for part in parts {
             match part {
@@ -458,7 +467,7 @@ impl<'a, 't> Extractor<'a, 't> {
     /// to fold across files. `None` when every piece is known here or one is hopeless.
     fn prefix_parts(&self, node: Node<'_>) -> Option<Vec<PrefixPart>> {
         let mut parts = Vec::new();
-        self.pieces(node, &mut parts)?;
+        self.pieces(node, &mut parts, 0)?;
         parts
             .iter()
             .any(|p| matches!(p, PrefixPart::Name(_)))
@@ -466,12 +475,15 @@ impl<'a, 't> Extractor<'a, 't> {
     }
 
     /// Split a string expression into literal text and imported-constant names.
-    fn pieces(&self, node: Node<'_>, out: &mut Vec<PrefixPart>) -> Option<()> {
+    fn pieces(&self, node: Node<'_>, out: &mut Vec<PrefixPart>, depth: usize) -> Option<()> {
+        if depth > crate::parsing::MAX_AST_DEPTH {
+            return None;
+        }
         match node.kind() {
             "string" => {
                 let raw = node_text(self.src, node);
                 if is_fstring(raw) {
-                    self.fstring_pieces(node, raw, out)
+                    self.fstring_pieces(node, raw, out, depth)
                 } else {
                     out.push(PrefixPart::Lit(unquote(raw)));
                     Some(())
@@ -482,20 +494,20 @@ impl<'a, 't> Extractor<'a, 't> {
                 for child in node.named_children(&mut cursor) {
                     match child.kind() {
                         "comment" => {}
-                        "string" => self.pieces(child, out)?,
+                        "string" => self.pieces(child, out, depth + 1)?,
                         _ => return None,
                     }
                 }
                 Some(())
             }
-            "parenthesized_expression" => self.pieces(node.named_child(0)?, out),
+            "parenthesized_expression" => self.pieces(node.named_child(0)?, out, depth + 1),
             "binary_operator" => {
                 let op = node.child_by_field_name("operator")?;
                 if node_text(self.src, op) != "+" {
                     return None;
                 }
-                self.pieces(node.child_by_field_name("left")?, out)?;
-                self.pieces(node.child_by_field_name("right")?, out)
+                self.pieces(node.child_by_field_name("left")?, out, depth + 1)?;
+                self.pieces(node.child_by_field_name("right")?, out, depth + 1)
             }
             "identifier" => {
                 let name = node_text(self.src, node);
@@ -532,7 +544,13 @@ impl<'a, 't> Extractor<'a, 't> {
         }
     }
 
-    fn fstring_pieces(&self, node: Node<'_>, raw: &str, out: &mut Vec<PrefixPart>) -> Option<()> {
+    fn fstring_pieces(
+        &self,
+        node: Node<'_>,
+        raw: &str,
+        out: &mut Vec<PrefixPart>,
+        depth: usize,
+    ) -> Option<()> {
         let (prefix_len, quote_len) = quote_lens(raw);
         let start = node.start_byte() + prefix_len + quote_len;
         let end = node.end_byte().checked_sub(quote_len)?;
@@ -552,7 +570,7 @@ impl<'a, 't> Extractor<'a, 't> {
                         child.start_byte(),
                     )?)));
                     let expr = child.child_by_field_name("expression")?;
-                    self.pieces(expr, out)?;
+                    self.pieces(expr, out, depth + 1)?;
                     at = child.end_byte();
                 }
                 "escape_interpolation" => return None,
@@ -677,10 +695,15 @@ impl<'a, 't> Extractor<'a, 't> {
     }
 
     fn recurse(&mut self, node: Node<'t>) {
+        if self.ast_depth > crate::parsing::MAX_AST_DEPTH {
+            return;
+        }
+        self.ast_depth += 1;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.walk(child);
         }
+        self.ast_depth -= 1;
     }
 
     // ── Decorated function: route decorators ─────────────────────────────────
@@ -715,7 +738,9 @@ impl<'a, 't> Extractor<'a, 't> {
 
         let mut routes = vec![];
         let mut cursor = decorated.walk();
-        for decorator in decorated.children(&mut cursor) {
+        // Python applies the innermost (bottom) decorator first, so it registers first.
+        let decorators: Vec<_> = decorated.children(&mut cursor).collect();
+        for decorator in decorators.into_iter().rev() {
             if decorator.kind() != "decorator" {
                 continue;
             }
@@ -1276,6 +1301,9 @@ impl<'a, 't> Extractor<'a, 't> {
                         route_name: mount_name,
                         block_range: self.range(call),
                         scope: self.scope_name(),
+                        mount_callee: app_val
+                            .child_by_field_name("function")
+                            .map(|f| node_text(self.src, f).to_owned()),
                         ..Default::default()
                     },
                     parts,
@@ -1603,98 +1631,63 @@ fn extract_non_none_return_ranges(src: &[u8], func: Node<'_>, enc: Encoding) -> 
     let Some(body) = func.child_by_field_name("body") else {
         return vec![];
     };
-    let mut response_names = HashSet::new();
-    if let Some(params) = func.child_by_field_name("parameters") {
-        let mut cursor = params.walk();
-        for param in params.named_children(&mut cursor) {
-            if matches!(param.kind(), "typed_parameter" | "typed_default_parameter")
-                && let Some(ty) = param.child_by_field_name("type")
-                && is_response_type(node_text(src, ty))
-                && let Some(name) = param_name(src, param)
-            {
-                response_names.insert(name.to_owned());
-            }
-        }
-    }
-    collect_response_names(src, body, &mut response_names);
     let mut ranges = vec![];
-    collect_non_none_return_ranges(src, body, enc, &response_names, &mut ranges);
+    collect_non_none_return_ranges(body, src, enc, &mut ranges);
     ranges
 }
 
-/// `Response`, `JSONResponse`, `starlette.responses.Response`, ...
-fn is_response_type(text: &str) -> bool {
-    last_segment(text.trim()).ends_with("Response")
-}
-
-/// Local names assigned a `*Response(...)` call or annotated with a `*Response` type.
-fn collect_response_names(src: &[u8], node: Node<'_>, names: &mut HashSet<String>) {
-    match node.kind() {
-        "function_definition" | "async_function_definition" | "class_definition" | "lambda" => {}
-        "assignment" => {
-            if let Some(left) = node.child_by_field_name("left")
-                && left.kind() == "identifier"
-            {
-                let by_type = node
-                    .child_by_field_name("type")
-                    .is_some_and(|t| is_response_type(node_text(src, t)));
-                let by_call = node
-                    .child_by_field_name("right")
-                    .is_some_and(|r| is_response_call(src, r));
-                if by_type || by_call {
-                    names.insert(node_text(src, left).to_owned());
-                }
-            }
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_response_names(src, child, names);
-            }
+/// A value that can only be a response body: a non-`None` constant or a literal
+/// display. Calls, names and attributes may be `Response` objects (which FastAPI passes
+/// through unchanged), so they are never flagged.
+fn is_provable_body(node: Node<'_>) -> bool {
+    let mut node = node;
+    for _ in 0..=crate::parsing::MAX_AST_DEPTH {
+        match node.kind() {
+            "parenthesized_expression" => match node.named_child(0) {
+                Some(inner) => node = inner,
+                None => return false,
+            },
+            "string"
+            | "concatenated_string"
+            | "integer"
+            | "float"
+            | "true"
+            | "false"
+            | "dictionary"
+            | "list"
+            | "set"
+            | "tuple"
+            | "list_comprehension"
+            | "dictionary_comprehension"
+            | "set_comprehension" => return true,
+            _ => return false,
         }
     }
-}
-
-fn is_response_call(src: &[u8], node: Node<'_>) -> bool {
-    node.kind() == "call" && callee_name(src, node).is_some_and(is_response_type)
+    false
 }
 
 fn collect_non_none_return_ranges(
-    src: &[u8],
     node: Node<'_>,
+    src: &[u8],
     enc: Encoding,
-    response_names: &HashSet<String>,
     ranges: &mut Vec<Range>,
 ) {
-    match node.kind() {
+    crate::parsing::walk_preorder(node, |n| match n.kind() {
         "return_statement" => {
-            // FastAPI passes Response objects through unchanged, so returning one
-            // (the standard 204 idiom) is not a body.
-            if let Some(value) = node.named_child(0)
-                && !is_none_literal(value)
-                && !is_response_call(src, value)
-                && !(value.kind() == "identifier" && response_names.contains(node_text(src, value)))
+            if let Some(value) = n.named_child(0)
+                && is_provable_body(value)
             {
                 ranges.push(range_from_node(value, src, enc));
             }
+            false
         }
-        "function_definition" | "async_function_definition" | "class_definition" | "lambda" => {}
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_non_none_return_ranges(src, child, enc, response_names, ranges);
-            }
+        "function_definition" | "async_function_definition" | "class_definition" | "lambda" => {
+            false
         }
-    }
+        _ => true,
+    });
 }
 
-fn is_none_literal(node: Node<'_>) -> bool {
-    node.kind() == "none"
-        || node.kind() == "parenthesized_expression"
-            && node.named_child(0).is_some_and(is_none_literal)
-}
-
-/// Extract the bare identifier from the `-> T` return annotation of a function definition.
 /// Returns None for subscripts, attributes, and Python builtin type names.
 fn extract_return_annotation(src: &[u8], func_node: Node<'_>) -> Option<String> {
     let return_type = func_node.child_by_field_name("return_type")?;
@@ -1893,38 +1886,39 @@ fn extract_methods_kwarg(src: &[u8], args: Node<'_>) -> Option<Vec<Method>> {
 }
 
 fn depends_arg_name<'a>(src: &'a [u8], node: Node<'_>) -> Option<String> {
-    match node.kind() {
-        "identifier" => Some(node_text(src, node).to_owned()),
-        "attribute" => {
-            let mut parts: Vec<&'a str> = Vec::new();
-            collect_dotted_parts(src, node, &mut parts);
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("."))
+    let mut node = node;
+    for _ in 0..=crate::parsing::MAX_AST_DEPTH {
+        match node.kind() {
+            "identifier" => return Some(node_text(src, node).to_owned()),
+            "attribute" => {
+                let mut parts: Vec<&'a str> = Vec::new();
+                collect_dotted_parts(src, node, &mut parts);
+                return (!parts.is_empty()).then(|| parts.join("."));
             }
+            "call" => node = node.child_by_field_name("function")?,
+            _ => return None,
         }
-        "call" => {
-            let func = node.child_by_field_name("function")?;
-            depends_arg_name(src, func)
-        }
-        _ => None,
     }
+    None
 }
 
 fn collect_dotted_parts<'a>(src: &'a [u8], node: Node<'_>, parts: &mut Vec<&'a str>) {
-    match node.kind() {
-        "identifier" => parts.push(node_text(src, node)),
-        "attribute" => {
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_dotted_parts(src, obj, parts);
-            }
-            if let Some(attr) = node.child_by_field_name("attribute") {
-                parts.push(node_text(src, attr));
-            }
+    // Walk down the `object` chain, then emit the attribute names innermost first.
+    let mut attrs = vec![];
+    let mut cur = node;
+    while cur.kind() == "attribute" && attrs.len() <= crate::parsing::MAX_AST_DEPTH {
+        if let Some(attr) = cur.child_by_field_name("attribute") {
+            attrs.push(node_text(src, attr));
         }
-        _ => {}
+        match cur.child_by_field_name("object") {
+            Some(obj) => cur = obj,
+            None => break,
+        }
     }
+    if cur.kind() == "identifier" {
+        parts.push(node_text(src, cur));
+    }
+    parts.extend(attrs.into_iter().rev());
 }
 
 fn extract_dependencies_kwarg(src: &[u8], args: Node<'_>) -> Vec<String> {
@@ -3020,6 +3014,59 @@ def delete_item(item_id: int):
         assert_eq!(facts.routes.len(), 2);
         assert_eq!(facts.view_responses.len(), 1);
         assert_eq!(facts.view_responses[0].non_none_return_ranges.len(), 1);
+    }
+
+    #[test]
+    fn no_content_returns_flag_only_provable_bodies() {
+        let facts = run(r#"
+from fastapi import FastAPI
+from starlette.responses import Response as R2
+app = FastAPI()
+
+@app.delete("/1", status_code=204)
+def a(): return no_content()
+@app.delete("/2", status_code=204)
+async def b(x):
+    resp = await x.delete()
+    return resp
+@app.delete("/3", status_code=204)
+def c(): return R2(status_code=204)
+@app.delete("/4", status_code=204)
+def d():
+    resp = R2(status_code=204)
+    return resp
+@app.delete("/5", status_code=204)
+def f(): return (R2(status_code=204))
+@app.delete("/6", status_code=204)
+def g(): return {"ok": True}
+@app.delete("/7", status_code=204)
+def h(n):
+    return f"deleted {n}"
+@app.delete("/8", status_code=204)
+def i(): return ("x")
+@app.delete("/9", status_code=204)
+def j(): return x.y
+"#);
+        let counts: Vec<usize> = facts
+            .view_responses
+            .iter()
+            .map(|v| v.non_none_return_ranges.len())
+            .collect();
+        assert_eq!(counts, [0, 0, 0, 0, 0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn stacked_decorators_register_bottom_first() {
+        let facts = run(r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/s/new")
+@app.get("/s/{x}")
+def f(x=None): ...
+"#);
+        let paths: Vec<_> = facts.routes.iter().map(|r| lit(&r.path)).collect();
+        assert_eq!(paths, [Some("/s/{x}"), Some("/s/new")]);
     }
 
     // ── helpers for the facts below ───────────────────────────────────────────

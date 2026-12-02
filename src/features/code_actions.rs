@@ -799,7 +799,7 @@ pub fn code_actions(
         .can_create_files
         .load(std::sync::atomic::Ordering::Relaxed);
     let cfg_guard = state.config.try_read();
-    let template_roots: Vec<std::path::PathBuf> = cfg_guard
+    let configured_roots: Vec<std::path::PathBuf> = cfg_guard
         .as_ref()
         .map(|c| c.template_roots.clone())
         .unwrap_or_default();
@@ -815,7 +815,16 @@ pub fn code_actions(
         {
             continue;
         }
-        if linked.template_index.contains_key(&tpl.path) {
+        // The env the call is made on decides which files and roots count.
+        let env = tpl
+            .env_var
+            .as_ref()
+            .and_then(|var| linked.template_envs.get(&(uri.clone(), var.clone())));
+        if env.is_some_and(|e| !e.resolved) {
+            continue;
+        }
+        let tpl_index = env.map_or(&linked.template_index, |e| &e.index);
+        if tpl_index.contains_key(&tpl.path) {
             continue;
         }
 
@@ -843,7 +852,7 @@ pub fn code_actions(
             ),
         };
 
-        let index_keys: Vec<&str> = linked.template_index.keys().map(|k| k.as_str()).collect();
+        let index_keys: Vec<&str> = tpl_index.keys().map(|k| k.as_str()).collect();
 
         // "Change to <near-miss>": replace the string content with the suggestion.
         if let Some(suggestion) = index_keys
@@ -882,8 +891,13 @@ pub fn code_actions(
             actions.push(CodeActionOrCommand::CodeAction(action));
         }
 
-        // "Create <path>": create the file under the highest-precedence template root.
-        if can_create && let Some(root) = template_roots.first() {
+        // "Create <path>": create the file under the env's highest-precedence root
+        // (code-derived roots included), else the global effective roots.
+        let create_root = env
+            .and_then(|e| e.roots.first())
+            .or_else(|| linked.template_roots.first())
+            .or_else(|| configured_roots.first());
+        if can_create && let Some(root) = create_root {
             let Some(target_path) = crate::config::safe_join(root, &tpl.path) else {
                 // Reject path traversal attempts embedded in template string literals
                 tracing::warn!("code_action: rejecting unsafe template path: {}", tpl.path);

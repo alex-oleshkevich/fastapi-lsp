@@ -44,6 +44,42 @@ const PUBLISH_BATCH: usize = 32;
 /// Maximum number of entries offered in a `window/showMessageRequest` location picker.
 const MAX_PICKER_ENTRIES: usize = 30;
 
+/// CPU-heavy blocking jobs (parse and extract, relink, diagnostics batches, will-rename) that
+/// run at once. Bounds peak memory and CPU under typing load while the blocking pool keeps
+/// threads free for cheap file and config reads (F4S-1).
+const HEAVY_JOBS: usize = 3;
+static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HEAVY_JOBS);
+
+/// Files above this size are neither scanned nor re-read from disk (F4S-2): generated
+/// bundles and dumps, not sources anyone edits.
+const MAX_SOURCE_BYTES: u64 = 4 << 20;
+
+/// Bytes and files the scan reads ahead per blocking batch (F4S-2).
+const SCAN_BATCH_BYTES: usize = 8 << 20;
+const SCAN_BATCH_FILES: usize = 64;
+
+/// Largest message body accepted from either side of the proxy (F4S-5).
+const MAX_FRAME_BYTES: usize = 256 << 20;
+
+/// Longest header line read as one; longer lines are consumed in pieces (F4S-5).
+const MAX_HEADER_LINE: u64 = 8 << 10;
+
+/// Run a CPU-heavy job on the blocking pool once one of the `HEAVY_JOBS` slots is free. The
+/// slot moves into the job, so a caller that stops waiting does not free it early.
+async fn spawn_heavy<T, F>(job: F) -> std::result::Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    // The semaphore is never closed, so `acquire` cannot fail.
+    let permit = HEAVY.acquire().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+}
+
 pub(crate) fn is_ignored_scan_directory(path: &Path, ignore: &[String]) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -99,6 +135,11 @@ struct Session {
     /// Held by config writers and by `willRenameFiles`, whose config read must not lose
     /// against a queued writer (L6).
     config_gate: tokio::sync::Mutex<()>,
+    /// Bumped by every full rescan: a scan that sees a newer value was superseded and stops,
+    /// leaving the finishing steps to the newer one (F4S-9).
+    scan_gen: AtomicU64,
+    /// The native file watcher, when this client has no dynamic file-watch registration.
+    native_watcher: std::sync::OnceLock<crate::watcher::NativeWatcher>,
 }
 
 impl Session {
@@ -125,6 +166,8 @@ impl Session {
             republish: std::sync::Mutex::new(Vec::new()),
             library_docs: DashMap::new(),
             config_gate: tokio::sync::Mutex::new(()),
+            scan_gen: AtomicU64::new(0),
+            native_watcher: std::sync::OnceLock::new(),
         };
         session.set_roots(roots);
         session
@@ -417,10 +460,11 @@ fn is_exit_notification(body: &[u8]) -> bool {
 /// A file opened from outside the workspace or below an ignored directory (site-packages,
 /// `.venv`, …): read-only library text that is never indexed or diagnosed (M8). Without any
 /// workspace root every file is a workspace file (single-file mode), and non-file URIs are
-/// indexed as before.
+/// indexed as before. A `file:` URI naming no local file (a `?query`/`#fragment` view such
+/// as a diff or history buffer) is library text too, never a second copy of the file (F4S-6).
 async fn is_library(state: &WorkspaceState, session: &Session, uri: &Uri) -> bool {
     let Some(path) = crate::uri::uri_to_path(uri) else {
-        return false;
+        return crate::uri::is_file_uri(uri.as_str());
     };
     if session.roots().is_empty() {
         return false;
@@ -438,13 +482,24 @@ fn parse_affecting(cfg: &config::ResolvedConfig) -> (Vec<String>, Vec<String>, V
     )
 }
 
-/// Reload config from disk plus the session overlay. Returns true when a parse-affecting key
-/// changed and the workspace must be rescanned.
+/// The directory whose `pyproject.toml`/`fastapi-lsp.toml` configure the session: the first
+/// workspace folder (one workspace is the supported scope), else the root the config was
+/// last loaded for.
+fn config_root(cfg: &config::ResolvedConfig, session: &Session) -> PathBuf {
+    session
+        .roots()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| cfg.workspace_root.clone())
+}
+
+/// Reload config from disk plus the session overlay, for the current config root (F4S-3).
+/// Returns true when a parse-affecting key changed and the workspace must be rescanned.
 async fn reload_config(state: &WorkspaceState, session: &Session) -> bool {
     let _writer = session.config_gate.lock().await;
     let (root, old_key) = {
         let cfg = state.config.read().await;
-        (cfg.workspace_root.clone(), parse_affecting(&cfg))
+        (config_root(&cfg, session), parse_affecting(&cfg))
     };
     let overlay = session.overlay();
     let join = tokio::task::spawn_blocking(move || config::load(&root, Some(overlay))).await;
@@ -461,12 +516,14 @@ async fn reload_config(state: &WorkspaceState, session: &Session) -> bool {
     changed
 }
 
+/// Rescan every root, superseding scans that are still running (F4S-9).
 fn spawn_rescan(state: &Arc<WorkspaceState>, client: &Client, session: &Arc<Session>) {
     session.begin_scan();
+    let generation = session.scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let (state, client, session) = (state.clone(), client.clone(), session.clone());
     tokio::spawn(async move {
         let roots = session.roots();
-        scan_workspace(&state, &client, &session, roots, true).await;
+        scan_workspace(&state, &client, &session, roots, generation, true).await;
     });
 }
 
@@ -818,7 +875,9 @@ impl LanguageServer for FastApiLsp {
                                 "**/*.py",
                                 "**/fastapi-lsp.toml",
                                 "**/pyproject.toml",
+                                // Over-matches (`.envrc`): events are filtered (F4S-7).
                                 "**/.env*",
+                                "**/*.env",
                                 // Template file extensions — create/delete/rename trigger index rebuild.
                                 "**/*.html",
                                 "**/*.jinja2",
@@ -843,7 +902,7 @@ impl LanguageServer for FastApiLsp {
                 }
             });
         } else if !session.roots().is_empty() {
-            start_native_watcher(state.clone(), client.clone(), session.clone());
+            start_native_watcher(state.clone(), client.clone(), session.clone()).await;
         }
 
         // Start the debounce linker task (REQ-ARCH-04); it is the only diagnostics publisher.
@@ -856,9 +915,10 @@ impl LanguageServer for FastApiLsp {
 
         // Background workspace scan (REQ-ARCH-11: returns before scan finishes). It is the
         // scan that `Session::new` already counts as pending.
+        let generation = session.scan_gen.load(Ordering::SeqCst);
         tokio::spawn(async move {
             let roots = session.roots();
-            scan_workspace(&state, &client, &session, roots, false).await;
+            scan_workspace(&state, &client, &session, roots, generation, false).await;
         });
     }
 
@@ -910,7 +970,19 @@ impl LanguageServer for FastApiLsp {
         let uri = params.text_document.uri;
         let version = params.text_document.version as i64;
         let lock = self.state.doc_lock(&uri);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
+
+        // Only open documents have a buffer to patch: a change for anything else would index
+        // empty-plus-patch text over the file on disk (F4S-12).
+        if !self.state.open_docs.contains(&uri) && !self.session.library_docs.contains_key(&uri) {
+            tracing::debug!("did_change: ignoring {} (not open)", uri.as_str());
+            drop(guard);
+            drop(lock);
+            self.state
+                .doc_locks
+                .remove_if(&uri, |_, lock| Arc::strong_count(lock) == 1);
+            return;
+        }
 
         if let Some(stored) = self.state.doc_versions.get(&uri)
             && version <= *stored
@@ -1008,6 +1080,7 @@ impl LanguageServer for FastApiLsp {
             .iter()
             .filter_map(|f| crate::uri::uri_to_path(&f.uri))
             .collect();
+        let old_config_root = self.session.roots().first().cloned();
         {
             let mut roots = self.session.roots();
             roots.retain(|r| !removed.contains(r));
@@ -1018,21 +1091,36 @@ impl LanguageServer for FastApiLsp {
             }
             self.session.set_roots(roots);
         }
+        // Another folder configures the session now: load its config, dropping the old
+        // root's (F4S-3). Its scan_ignore then decides what the eviction below keeps.
+        let new_config_root = self.session.roots().first().cloned();
+        let rescan = new_config_root.is_some()
+            && new_config_root != old_config_root
+            && reload_config(&self.state, &self.session).await;
+        if let Some(watcher) = self.session.native_watcher.get() {
+            for path in &added {
+                watcher.watch(path.clone());
+            }
+        }
         if !removed.is_empty() {
             // Running scans skip the removed folders from here on and reconcile again when
             // they finish; the relink this triggers publishes empty sets for evicted files.
             evict_under(&self.state, &self.session, &removed);
             reconcile_scope(&self.state, &self.session).await;
         }
-        if !added.is_empty() {
+        if rescan {
+            // Covers the added folders as well.
+            spawn_rescan(&self.state, &self.client, &self.session);
+        } else if !added.is_empty() {
             self.session.begin_scan();
+            let generation = self.session.scan_gen.load(Ordering::SeqCst);
             let (state, client, session) = (
                 self.state.clone(),
                 self.client.clone(),
                 self.session.clone(),
             );
             tokio::spawn(async move {
-                scan_workspace(&state, &client, &session, added, false).await;
+                scan_workspace(&state, &client, &session, added, generation, false).await;
             });
         }
     }
@@ -1316,10 +1404,8 @@ impl LanguageServer for FastApiLsp {
         // reads run on the blocking pool (L6).
         let _no_writer = self.session.config_gate.lock().await;
         let state = self.state.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::features::will_rename::will_rename_files(&state, &renames)
-        })
-        .await
+        match spawn_heavy(move || crate::features::will_rename::will_rename_files(&state, &renames))
+            .await
         {
             Ok(edit) => Ok(edit),
             Err(e) => {
@@ -1674,10 +1760,36 @@ async fn reconcile_scope(state: &WorkspaceState, session: &Session) {
     }
 }
 
+/// Contents of a file to index; `None` when it cannot be read or is larger than
+/// `MAX_SOURCE_BYTES` (F4S-2). Blocking.
+fn read_source(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > MAX_SOURCE_BYTES {
+        tracing::debug!(
+            "not indexing {}: {size} bytes exceed the {MAX_SOURCE_BYTES}-byte limit",
+            path.display()
+        );
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    // A file that grew past the limit since the size check is not read whole either.
+    file.take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_SOURCE_BYTES).then_some(bytes)
+}
+
 /// Re-index `uri` from the file on disk, refreshing `file_sources` for Python files so
-/// `# noqa` keeps working. Evicts the file when it can no longer be read.
+/// `# noqa` keeps working. Evicts the file when it can no longer be read (or is too large).
 async fn reload_from_disk(state: &WorkspaceState, uri: &Uri, path: &Path) {
-    let Ok(bytes) = tokio::fs::read(path).await else {
+    let path = path.to_path_buf();
+    let Some(bytes) = tokio::task::spawn_blocking(move || read_source(&path))
+        .await
+        .ok()
+        .flatten()
+    else {
         evict_file(state, uri);
         return;
     };
@@ -1690,27 +1802,65 @@ async fn reload_from_disk(state: &WorkspaceState, uri: &Uri, path: &Path) {
     index_text_document(state, uri, text).await;
 }
 
+/// True when `path` is a config file of the config root itself (F4S-8): a `pyproject.toml`
+/// of a subproject, a vendored package or `.venv` configures nothing.
+async fn is_root_config_file(state: &WorkspaceState, session: &Session, path: &Path) -> bool {
+    let root = config_root(&*state.config.read().await, session);
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    dir == root
+        || matches!(
+            (std::fs::canonicalize(dir), std::fs::canonicalize(&root)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// Evict every closed file indexed below `dir`, a directory that was deleted or moved away
+/// (F4S-4).
+fn evict_dir(state: &WorkspaceState, dir: &Path) {
+    for uri in indexed_uris(state) {
+        if !state.open_docs.contains(&uri)
+            && crate::uri::uri_to_path(&uri).is_some_and(|p| p.starts_with(dir))
+        {
+            evict_file(state, &uri);
+        }
+    }
+}
+
 /// Apply a single watched-file event to workspace state (create/modify/delete).
 /// Client-free so it can be unit-tested directly. Events outside the workspace root or under
-/// a `scan_ignore` directory are dropped (P7); open buffers are ignored (REQ-ARCH-12).
+/// a `scan_ignore` directory are dropped (P7), as are files the scan would not index
+/// (F4S-7); open buffers are ignored (REQ-ARCH-12).
 /// Returns true when a config change requires a workspace rescan.
 async fn handle_watched_file_change(
     state: &WorkspaceState,
     session: &Session,
     change: FileEvent,
 ) -> bool {
+    let Some(path) = crate::uri::uri_to_path(&change.uri) else {
+        return false;
+    };
     // Config file change: reload config (init options stay applied) and re-run diagnostics.
     if is_config_file(change.uri.path().as_str()) {
+        if !is_root_config_file(state, session, &path).await {
+            return false;
+        }
         let rescan = reload_config(state, session).await;
         tracing::info!("workspace config reloaded");
         return rescan;
     }
 
-    let Some(path) = crate::uri::uri_to_path(&change.uri) else {
-        return false;
-    };
     let scan_ignore = state.config.read().await.scan_ignore.clone();
     if is_excluded(&path, &session.roots(), &scan_ignore) {
+        return false;
+    }
+    if !crate::watcher::is_relevant(&path) {
+        // Not a source, template or env file (`.envrc`, `notes.txt`): never indexed. A
+        // deletion of such a path is a directory deleted or moved away (F4S-4).
+        if change.typ == FileChangeType::DELETED {
+            evict_dir(state, &path);
+        }
         return false;
     }
 
@@ -1732,7 +1882,7 @@ async fn index_file_forced(state: &WorkspaceState, uri: &Uri, src: Vec<u8>) {
     };
     let is_test = is_test_file(uri, &root);
     let enc = state.get_encoding();
-    let join = tokio::task::spawn_blocking(move || {
+    let join = spawn_heavy(move || {
         let tree = crate::parsing::parse_file(&src);
         let facts = extract_all_facts(&src, &tree, &uri_clone, is_test, &client_fixtures, enc);
         (tree, facts)
@@ -1812,7 +1962,7 @@ async fn compute_batch(
         return uris.into_iter().map(|u| (u, Vec::new())).collect();
     }
     let (state, session) = (state.clone(), session.clone());
-    tokio::task::spawn_blocking(move || {
+    spawn_heavy(move || {
         uris.into_iter()
             .take_while(|_| !session.is_cancelled())
             .filter_map(|uri| compute_diagnostics(&state, &uri, &env_ignore).map(|d| (uri, d)))
@@ -1986,8 +2136,7 @@ async fn relink_blocking(state: &Arc<WorkspaceState>, session: &Session) {
     let generation = state.current_generation();
     let state = state.clone();
     let handle = tokio::runtime::Handle::current();
-    match tokio::task::spawn_blocking(move || handle.block_on(crate::linking::relink(&state))).await
-    {
+    match spawn_heavy(move || handle.block_on(crate::linking::relink(&state))).await {
         Ok(()) => session.linked_gen.store(generation, Ordering::SeqCst),
         Err(e) => tracing::error!("relink panicked: {}", panic_message(e)),
     }
@@ -2087,10 +2236,14 @@ fn payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
-/// Fallback file watching for clients without dynamic registration (P6).
-fn start_native_watcher(state: Arc<WorkspaceState>, client: Client, session: Arc<Session>) {
+/// Fallback file watching for clients without dynamic registration (P6), on every root;
+/// folders added later are watched through `Session::native_watcher`.
+async fn start_native_watcher(state: Arc<WorkspaceState>, client: Client, session: Arc<Session>) {
+    let ignore = state.config.read().await.scan_ignore.clone();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    crate::watcher::start(state.clone(), tx);
+    let _ = session
+        .native_watcher
+        .set(crate::watcher::start(session.roots(), ignore, tx));
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     spawn_supervised("file watcher", session.clone(), move || {
         let (state, client, session, rx) =
@@ -2179,16 +2332,20 @@ enum ScanKind {
     Env,
 }
 
-struct ScanItem {
+struct ScanEntry {
     path: PathBuf,
     uri: Uri,
     kind: ScanKind,
-    bytes: Vec<u8>,
 }
 
-/// Walk `roots` and read every indexable file (blocking filesystem work).
-fn collect_scan_items(roots: &[PathBuf], scan_ignore: &[String]) -> Vec<ScanItem> {
-    let mut items = Vec::new();
+/// Walk `roots` for indexable files (blocking filesystem work). Only paths are collected;
+/// the scan reads contents batch by batch (F4S-2). Returns early once `superseded`.
+fn collect_scan_entries(
+    roots: &[PathBuf],
+    scan_ignore: &[String],
+    superseded: impl Fn() -> bool,
+) -> Vec<ScanEntry> {
+    let mut entries = Vec::new();
     for root in roots {
         let walker = walkdir::WalkDir::new(root)
             .follow_links(false)
@@ -2199,7 +2356,10 @@ fn collect_scan_items(roots: &[PathBuf], scan_ignore: &[String]) -> Vec<ScanItem
                     || !is_ignored_scan_directory(entry.path(), scan_ignore)
             })
             .filter_map(|e| e.ok());
-        for entry in walker {
+        for (n, entry) in walker.enumerate() {
+            if n % 1024 == 0 && superseded() {
+                return entries;
+            }
             if entry.file_type().is_dir() {
                 continue;
             }
@@ -2217,28 +2377,46 @@ fn collect_scan_items(roots: &[PathBuf], scan_ignore: &[String]) -> Vec<ScanItem
             let Some(uri) = crate::uri::path_to_uri(path) else {
                 continue;
             };
-            if let Ok(bytes) = std::fs::read(path) {
-                items.push(ScanItem {
-                    path: path.to_path_buf(),
-                    uri,
-                    kind,
-                    bytes,
-                });
-            }
+            entries.push(ScanEntry {
+                path: entry.into_path(),
+                uri,
+                kind,
+            });
         }
     }
-    items
+    entries
+}
+
+/// Read the files of `batch` in order until `SCAN_BATCH_BYTES` are held (blocking). Returns
+/// the entries read, with their contents (`None`: unreadable or too large), and the rest.
+type ScanRead = (ScanEntry, Option<Vec<u8>>);
+
+fn read_scan_batch(batch: Vec<ScanEntry>) -> (Vec<ScanRead>, Vec<ScanEntry>) {
+    let mut read = Vec::with_capacity(batch.len());
+    let mut held = 0;
+    let mut rest = batch.into_iter();
+    for entry in rest.by_ref() {
+        let bytes = read_source(&entry.path);
+        held += bytes.as_ref().map_or(0, Vec::len);
+        read.push((entry, bytes));
+        if held >= SCAN_BATCH_BYTES {
+            break;
+        }
+    }
+    (read, rest.collect())
 }
 
 /// Index every file under `roots`, then let the session know this scan finished (the last
 /// running scan marks it ready and triggers the publish). No roots → no scan (P3). With
 /// `evict_unseen` (config rescans) closed files that the walk no longer reaches are dropped.
+/// A scan stops once a rescan newer than `generation` started (F4S-9).
 /// Callers count the scan with `Session::begin_scan`, except the initial one.
 async fn scan_workspace(
     state: &Arc<WorkspaceState>,
     client: &Client,
     session: &Arc<Session>,
     roots: Vec<PathBuf>,
+    generation: u64,
     evict_unseen: bool,
 ) {
     /// Counts the scan as finished however it ends: return, panic or cancellation (R3S-6).
@@ -2250,7 +2428,7 @@ async fn scan_workspace(
     }
     let _end = EndScan(session);
     if !roots.is_empty() && !session.is_cancelled() {
-        scan_roots(state, client, session, roots, evict_unseen).await;
+        scan_roots(state, client, session, roots, generation, evict_unseen).await;
     }
 }
 
@@ -2259,15 +2437,25 @@ async fn scan_roots(
     client: &Client,
     session: &Arc<Session>,
     roots: Vec<PathBuf>,
+    generation: u64,
     evict_unseen: bool,
 ) {
     let scan_ignore = state.config.read().await.scan_ignore.clone();
     // Dropping the sender (early return) ends the progress report as well.
     let progress = start_progress(state, client);
+    // Cancelled, or a newer rescan covers this one: it relinks and evicts instead.
+    let stopped =
+        || session.is_cancelled() || session.scan_gen.load(Ordering::SeqCst) != generation;
 
-    let items =
-        match tokio::task::spawn_blocking(move || collect_scan_items(&roots, &scan_ignore)).await {
-            Ok(items) => items,
+    let walk_session = session.clone();
+    let walk = move || {
+        collect_scan_entries(&roots, &scan_ignore, || {
+            walk_session.scan_gen.load(Ordering::SeqCst) != generation
+        })
+    };
+    let mut queue: std::collections::VecDeque<ScanEntry> =
+        match tokio::task::spawn_blocking(walk).await {
+            Ok(entries) => entries.into(),
             Err(e) => {
                 tracing::error!("scan_workspace: walk failed: {}", panic_message(e));
                 return;
@@ -2275,41 +2463,59 @@ async fn scan_roots(
         };
 
     let mut seen: HashSet<Uri> = HashSet::new();
-    for item in items {
-        if session.is_cancelled() {
+    while !queue.is_empty() {
+        if stopped() {
             return;
         }
-        let ScanItem {
-            path,
-            uri,
-            kind,
-            bytes,
-        } = item;
-        // Its workspace folder was removed while the scan ran (M4).
-        if !session.covers(&path) {
-            continue;
-        }
-        seen.insert(uri.clone());
-        if state.open_docs.contains(&uri) {
-            // Editor buffer is truth, but config changes (client_fixtures) still re-extract it.
-            let text = state.file_sources.get(&uri).map(|s| s.clone());
-            if let Some(text) = text {
-                index_text_document(state, &uri, text).await;
+        let batch: Vec<ScanEntry> = queue.drain(..queue.len().min(SCAN_BATCH_FILES)).collect();
+        let (read, rest) = match tokio::task::spawn_blocking(move || read_scan_batch(batch)).await {
+            Ok(batch) => batch,
+            Err(e) => {
+                tracing::error!("scan_workspace: read failed: {}", panic_message(e));
+                return;
             }
-            continue;
+        };
+        for entry in rest.into_iter().rev() {
+            queue.push_front(entry);
         }
-        match kind {
-            ScanKind::Python => match String::from_utf8(bytes) {
-                Ok(text) => {
-                    // Cache source text for apply_noqa.
-                    state.file_sources.insert(uri.clone(), text.clone());
-                    index_file_forced(state, &uri, text.into_bytes()).await;
+        for (ScanEntry { path, uri, kind }, bytes) in read {
+            if stopped() {
+                return;
+            }
+            // Its workspace folder was removed while the scan ran (M4).
+            if !session.covers(&path) {
+                continue;
+            }
+            if state.open_docs.contains(&uri) {
+                seen.insert(uri.clone());
+                // Editor buffer is truth, but config changes (client_fixtures) still
+                // re-extract it.
+                let text = state.file_sources.get(&uri).map(|s| s.clone());
+                if let Some(text) = text {
+                    index_text_document(state, &uri, text).await;
                 }
-                Err(e) => index_file_forced(state, &uri, e.into_bytes()).await,
-            },
-            ScanKind::Template => index_template_file(state, &uri, &bytes),
-            ScanKind::Env => index_env_file(state, &uri, &String::from_utf8_lossy(&bytes)),
+                continue;
+            }
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            seen.insert(uri.clone());
+            match kind {
+                ScanKind::Python => match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        // Cache source text for apply_noqa.
+                        state.file_sources.insert(uri.clone(), text.clone());
+                        index_file_forced(state, &uri, text.into_bytes()).await;
+                    }
+                    Err(e) => index_file_forced(state, &uri, e.into_bytes()).await,
+                },
+                ScanKind::Template => index_template_file(state, &uri, &bytes),
+                ScanKind::Env => index_env_file(state, &uri, &String::from_utf8_lossy(&bytes)),
+            }
         }
+    }
+    if stopped() {
+        return;
     }
 
     if evict_unseen {
@@ -2393,14 +2599,16 @@ pub async fn run(tcp: Option<(std::net::IpAddr, u16)>) {
         let (read, write) = tokio::io::split(stream);
         serve(read, write, service, socket, session.clone()).await;
     } else {
-        serve(
-            tokio::io::stdin(),
-            tokio::io::stdout(),
-            service,
-            socket,
-            session.clone(),
-        )
-        .await;
+        let (input, output, output_done) = match stdio_pipes() {
+            Ok(pipes) => pipes,
+            Err(e) => {
+                eprintln!("fastapi-lsp: failed to start stdio threads: {e}");
+                std::process::exit(1);
+            }
+        };
+        serve(input, output, service, socket, session.clone()).await;
+        // `serve` flushed into the pipe; let the stdout thread hand it to the client.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), output_done).await;
     }
 
     // LSP: `exit` after `shutdown` terminates with code 0, without it with code 1. Terminate
@@ -2432,8 +2640,17 @@ async fn serve<I, O>(
     let reader_session = session.clone();
     let reader = tokio::spawn(async move {
         let mut input = tokio::io::BufReader::new(input);
-        // EOF or a broken pipe ends the loop; dropping `feed` then ends the server's input.
-        while let Ok(Some(body)) = read_frame(&mut input).await {
+        // EOF, a broken pipe or a malformed frame ends the loop; dropping `feed` then ends
+        // the server's input.
+        loop {
+            let body = match read_frame(&mut input).await {
+                Ok(Some(body)) => body,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::error!("reading client input failed: {e}");
+                    break;
+                }
+            };
             let body = reader_session.canonicalize_incoming(&body).unwrap_or(body);
             if write_frame(&mut feed, &body).await.is_err() {
                 break;
@@ -2506,7 +2723,68 @@ async fn flush_retired<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read one `Content-Length`-framed message body; `None` at end of input.
+/// stdin and stdout behind in-memory pipes, each served by its own thread. tokio's `Stdin`
+/// and `Stdout` run every read and write on the blocking pool, where a read parked on stdin
+/// holds a thread for good and busy pool threads delay every frame in and out (F4S-1). The
+/// receiver completes once the stdout thread wrote everything and the pipe was closed.
+fn stdio_pipes() -> std::io::Result<(
+    tokio::io::DuplexStream,
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Receiver<()>,
+)> {
+    const CHUNK: usize = 1 << 16;
+    let (input, mut feed) = tokio::io::duplex(CHUNK);
+    let (output, mut drain) = tokio::io::duplex(CHUNK);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::runtime::Handle::current();
+    let stdin_handle = handle.clone();
+    std::thread::Builder::new()
+        .name("lsp-stdin".to_owned())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                let n = match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if stdin_handle.block_on(feed.write_all(&buf[..n])).is_err() {
+                    break;
+                }
+            }
+            // Dropping `feed` is the end of input.
+        })?;
+    std::thread::Builder::new()
+        .name("lsp-stdout".to_owned())
+        .spawn(move || {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                match handle.block_on(drain.read(&mut buf)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stdout
+                            .write_all(&buf[..n])
+                            .and_then(|()| stdout.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send(());
+        })?;
+    Ok((input, output, done_rx))
+}
+
+/// Read one `Content-Length`-framed message body; `None` at end of input. A length above
+/// `MAX_FRAME_BYTES` is an `InvalidData` error rather than an allocation of that size, and the
+/// body buffer only grows with the bytes that actually arrive (F4S-5).
 async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
@@ -2514,7 +2792,11 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
     let mut line = Vec::new();
     let len = loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line).await? == 0 {
+        let read = (&mut *reader)
+            .take(MAX_HEADER_LINE)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if read == 0 {
             return Ok(None);
         }
         let header = String::from_utf8_lossy(&line);
@@ -2528,11 +2810,27 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
         if let Some((name, value)) = header.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
-            content_length = value.trim().parse().ok();
+            let value = value.trim();
+            content_length = match value.parse::<usize>() {
+                Ok(len) if len <= MAX_FRAME_BYTES => Some(len),
+                Err(_) if !value.bytes().all(|b| b.is_ascii_digit()) || value.is_empty() => None,
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Content-Length {value} exceeds the {MAX_FRAME_BYTES}-byte limit"),
+                    ));
+                }
+            };
         }
     };
-    let mut body = vec![0; len];
-    reader.read_exact(&mut body).await?;
+    let mut body = Vec::with_capacity(len.min(1 << 20));
+    (&mut *reader)
+        .take(len as u64)
+        .read_to_end(&mut body)
+        .await?;
+    if body.len() < len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(Some(body))
 }
 
@@ -2733,6 +3031,216 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         reload_from_disk(&state, &uri, &file).await;
         assert!(!state.file_facts.contains_key(&uri));
+    }
+
+    fn workspace(files: &[(&str, &str)]) -> (tempfile::TempDir, Arc<WorkspaceState>, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let state = WorkspaceState::new(ResolvedConfig::default_for_root(root.clone()));
+        let session = Session::new(vec![root], serde_json::Value::Object(Default::default()));
+        (dir, state, session)
+    }
+
+    fn file_uri(dir: &tempfile::TempDir, rel: &str) -> Uri {
+        crate::uri::path_to_uri(&dir.path().join(rel)).unwrap()
+    }
+
+    /// F4S-7: a client watcher that over-matches (`**/.env*` matches `.envrc`) or reports any
+    /// file must not get it indexed as Python; real env files still are.
+    #[tokio::test]
+    async fn watched_events_for_files_the_scan_skips_are_ignored() {
+        let router =
+            "from fastapi import APIRouter\nr = APIRouter()\n@r.get('/txt')\ndef g(): pass\n";
+        let (dir, state, session) = workspace(&[
+            ("notes.txt", router),
+            (".envrc", "export FOO=1\n"),
+            (".env.local", "FOO=1\n"),
+        ]);
+        for (rel, typ) in [
+            ("notes.txt", FileChangeType::CHANGED),
+            (".envrc", FileChangeType::CREATED),
+            (".env.local", FileChangeType::CREATED),
+        ] {
+            let uri = file_uri(&dir, rel);
+            handle_watched_file_change(&state, &session, FileEvent { uri, typ }).await;
+        }
+        for rel in ["notes.txt", ".envrc"] {
+            let uri = file_uri(&dir, rel);
+            assert!(!state.file_facts.contains_key(&uri), "{rel} indexed");
+            assert!(!state.file_sources.contains_key(&uri), "{rel} cached");
+            assert!(
+                !state.env_file_entries.contains_key(&uri),
+                "{rel} read as env"
+            );
+        }
+        assert!(
+            state
+                .env_file_entries
+                .contains_key(&file_uri(&dir, ".env.local"))
+        );
+    }
+
+    /// F4S-4: deleting (or moving away) a directory evicts the closed files indexed below
+    /// it; open buffers and files elsewhere stay.
+    #[tokio::test]
+    async fn deleted_directory_evicts_the_files_below_it() {
+        let (dir, state, session) = workspace(&[]);
+        let [a, b, open, other, sibling] = [
+            "pkg/a.py",
+            "pkg/sub/b.py",
+            "pkg/open.py",
+            "other.py",
+            "pkg2/c.py",
+        ]
+        .map(|rel| file_uri(&dir, rel));
+        for uri in [&a, &b, &open, &other, &sibling] {
+            index_file_forced(&state, uri, b"x = 1\n".to_vec()).await;
+        }
+        state.open_docs.insert(open.clone());
+        let ev = FileEvent {
+            uri: file_uri(&dir, "pkg"),
+            typ: FileChangeType::DELETED,
+        };
+        handle_watched_file_change(&state, &session, ev).await;
+        assert!(!state.file_facts.contains_key(&a));
+        assert!(!state.file_facts.contains_key(&b));
+        for kept in [&open, &other, &sibling] {
+            assert!(state.file_facts.contains_key(kept), "{}", kept.as_str());
+        }
+    }
+
+    /// F4S-8: only the config root's own `pyproject.toml`/`fastapi-lsp.toml` reload config.
+    #[tokio::test]
+    async fn only_root_config_files_reload_config() {
+        let (dir, state, session) = workspace(&[
+            (".venv/lib/pkg/pyproject.toml", ""),
+            ("sub/fastapi-lsp.toml", "client_fixtures = [\"nested\"]\n"),
+            ("fastapi-lsp.toml", "client_fixtures = [\"api\"]\n"),
+        ]);
+        for rel in [".venv/lib/pkg/pyproject.toml", "sub/fastapi-lsp.toml"] {
+            let ev = FileEvent {
+                uri: file_uri(&dir, rel),
+                typ: FileChangeType::CHANGED,
+            };
+            let generation = state.current_generation();
+            assert!(!handle_watched_file_change(&state, &session, ev).await);
+            assert_eq!(
+                state.current_generation(),
+                generation,
+                "{rel} reloaded config"
+            );
+        }
+        let ev = FileEvent {
+            uri: file_uri(&dir, "fastapi-lsp.toml"),
+            typ: FileChangeType::CHANGED,
+        };
+        assert!(handle_watched_file_change(&state, &session, ev).await);
+        assert_eq!(
+            state.config.read().await.client_fixtures,
+            vec!["api".to_owned()]
+        );
+    }
+
+    /// F4S-3: config follows the first workspace folder; swapping folders loads the new
+    /// root's config and drops the old one's.
+    #[tokio::test]
+    async fn config_reload_follows_the_first_workspace_folder() {
+        let (a, state, session) = workspace(&[("fastapi-lsp.toml", "client_fixtures = [\"a\"]\n")]);
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(
+            b.path().join("fastapi-lsp.toml"),
+            "client_fixtures = [\"b\"]\n",
+        )
+        .unwrap();
+        reload_config(&state, &session).await;
+        assert_eq!(
+            state.config.read().await.client_fixtures,
+            vec!["a".to_owned()]
+        );
+
+        session.set_roots(vec![b.path().to_path_buf()]);
+        assert!(
+            reload_config(&state, &session).await,
+            "client_fixtures changed"
+        );
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.client_fixtures, vec!["b".to_owned()]);
+        assert_eq!(cfg.workspace_root, b.path());
+        assert_ne!(cfg.workspace_root, a.path());
+    }
+
+    /// F4S-2: the scan walk collects paths only; contents are read per batch, bounded by
+    /// bytes, and files above the size limit are skipped.
+    #[test]
+    fn scan_reads_bounded_batches_and_skips_oversized_files() {
+        let big = "x = 1\n".repeat((MAX_SOURCE_BYTES as usize) / 6 + 1);
+        // Three of these exceed the batch budget; each stays below the per-file limit.
+        let chunk = "y = 2\n".repeat(SCAN_BATCH_BYTES / 3 / 6 + 1);
+        assert!(chunk.len() as u64 <= MAX_SOURCE_BYTES);
+        let (dir, _state, _session) = workspace(&[
+            ("a.py", &chunk),
+            ("b.py", &chunk),
+            ("c.py", &chunk),
+            ("d.py", "z = 3\n"),
+            ("huge.py", &big),
+            ("notes.txt", "n"),
+        ]);
+        let roots = [dir.path().to_path_buf()];
+        let mut entries = collect_scan_entries(&roots, &[], || false);
+        entries.sort_by(|x, y| x.path.cmp(&y.path));
+        let names: Vec<_> = entries
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["a.py", "b.py", "c.py", "d.py", "huge.py"]);
+
+        let (read, rest) = read_scan_batch(entries);
+        // a.py to c.py together reach the byte budget: the batch stops there.
+        assert_eq!(read.len(), 3);
+        assert!(read.iter().all(|(_, bytes)| bytes.is_some()));
+        let (read, rest) = read_scan_batch(rest);
+        assert!(rest.is_empty());
+        let contents: Vec<_> = read.iter().map(|(_, b)| b.as_ref().map(Vec::len)).collect();
+        assert_eq!(contents, [Some(6), None], "huge.py is skipped");
+
+        // A superseded walk stops without collecting everything.
+        assert!(collect_scan_entries(&roots, &[], || true).is_empty());
+    }
+
+    /// F4S-5: a bogus `Content-Length` is an error, not an allocation of that size (which
+    /// aborted the process); a long header line and a truncated body do not hang or abort.
+    #[tokio::test]
+    async fn oversized_or_truncated_frames_are_errors() {
+        for header in [
+            "Content-Length: 1099511627776",
+            "Content-Length: 9223372036854775807",
+            "Content-Length: 99999999999999999999999999",
+        ] {
+            let wire = format!("{header}\r\n\r\n{{");
+            let mut reader = tokio::io::BufReader::new(wire.as_bytes());
+            let err = read_frame(&mut reader).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{header}");
+        }
+        // Within the limit but never delivered: the buffer follows the bytes that arrive.
+        let wire = b"Content-Length: 200000000\r\n\r\n{\"a\":1}";
+        let mut reader = tokio::io::BufReader::new(&wire[..]);
+        let err = read_frame(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // A junk header line longer than the line limit is skipped, the frame still parses.
+        let mut wire = format!("X-Junk: {}\r\n", "j".repeat(20_000)).into_bytes();
+        wire.extend_from_slice(b"Content-Length: 2\r\n\r\n[]");
+        let mut reader = tokio::io::BufReader::new(&wire[..]);
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"[]");
+        // Negative and non-numeric lengths are ignored as before.
+        let mut reader =
+            tokio::io::BufReader::new(&b"Content-Length: -5\r\n\r\nContent-Length: 1\r\n\r\n1"[..]);
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"1");
     }
 
     #[test]

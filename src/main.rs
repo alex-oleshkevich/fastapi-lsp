@@ -41,12 +41,21 @@ enum Command {
     Routes(RoutesArgs),
 }
 
+/// Stack of every runtime thread and of the thread driving `async_main`: AST walkers recurse
+/// per nesting level, and a generated file with thousands of chained terms must not overflow
+/// the default 2 MiB (H1). Only touched pages count towards RSS.
+const THREAD_STACK: usize = 64 << 20;
+
+/// Blocking-pool cap. stdin and stdout have their own threads (`server::stdio_pipes`) and
+/// CPU-heavy jobs are bounded separately (`server::spawn_heavy`), so the pool only needs room
+/// for those jobs plus cheap file and config reads.
+const MAX_BLOCKING_THREADS: usize = 16;
+
 fn main() {
-    // Diagnostics and scans run on the blocking pool; an unbounded pool (default 512 threads)
-    // multiplies malloc arenas and peak RSS under typing load.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .max_blocking_threads(4)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .thread_stack_size(THREAD_STACK)
         .build()
     {
         Ok(rt) => rt,
@@ -55,7 +64,21 @@ fn main() {
             std::process::exit(1);
         }
     };
-    runtime.block_on(async_main());
+    // `block_on` runs `async_main` (and the CLI's parsing) on the calling thread: give it the
+    // same stack as the runtime threads.
+    let main = std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(THREAD_STACK)
+        .spawn(move || runtime.block_on(async_main()));
+    match main.map(|handle| handle.join()) {
+        Ok(Ok(())) => {}
+        // The panic hook already reported it.
+        Ok(Err(_)) => std::process::exit(101),
+        Err(err) => {
+            eprintln!("error: failed to start main thread: {err}");
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn async_main() {

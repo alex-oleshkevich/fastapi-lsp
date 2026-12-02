@@ -4,7 +4,7 @@ use tree_sitter::{Node, Tree};
 
 use tower_lsp_server::ls_types::Range;
 
-use super::unquote;
+use super::{unquote, walk_preorder};
 use crate::state::{
     EnvFileDecl, EnvLoader, EnvLookupSite, FileFacts, LoaderKind, SettingsClassDecl, SettingsField,
     range_from_node,
@@ -17,7 +17,27 @@ pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offse
     let bindings = collect_bindings(src, root);
 
     // Second pass: extract sites
-    walk(src, root, facts, &bindings, enc);
+    let before = facts.env_lookups.len();
+    walk_preorder(root, |node| {
+        match node.kind() {
+            "class_definition" => extract_settings_class(src, node, facts, enc),
+            "call" => extract_call_site(src, node, facts, &bindings, enc),
+            "subscript" => extract_subscript_site(src, node, facts, &bindings, enc),
+            _ => {}
+        }
+        true
+    });
+
+    // A key the same file writes (`os.environ["K"] = …`, `setdefault("K", …)`) is defined
+    // there; reads of it are not undefined.
+    let stored = stored_env_keys(src, root, &bindings);
+    if !stored.is_empty() {
+        let mut idx = 0usize;
+        facts.env_lookups.retain(|site| {
+            idx += 1;
+            idx <= before || !stored.contains(&site.key)
+        });
+    }
 }
 
 // ── Binding discovery ─────────────────────────────────────────────────────────
@@ -59,29 +79,23 @@ fn collect_os_environ_import(src: &[u8], node: Node<'_>, b: &mut Bindings) {
 
 fn collect_bindings(src: &[u8], root: Node<'_>) -> Bindings {
     let mut b = Bindings::default();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        collect_binding(src, child, &mut b);
-    }
+    walk_preorder(root, |node| collect_binding(src, node, &mut b));
     b
 }
 
-fn collect_binding(src: &[u8], node: Node<'_>, b: &mut Bindings) {
+/// Record the binding `node` introduces; returns whether to descend into it.
+fn collect_binding(src: &[u8], node: Node<'_>, b: &mut Bindings) -> bool {
     if node.kind() == "import_from_statement" {
         collect_os_environ_import(src, node, b);
-        return;
+        return false;
     }
     if node.kind() != "assignment" && node.kind() != "expression_statement" {
-        let mut c = node.walk();
-        for child in node.children(&mut c) {
-            collect_binding(src, child, b);
-        }
-        return;
+        return true;
     }
     let node = if node.kind() == "expression_statement" {
         match node.child(0) {
             Some(n) if n.kind() == "assignment" => n,
-            _ => return,
+            _ => return false,
         }
     } else {
         node
@@ -89,11 +103,11 @@ fn collect_binding(src: &[u8], node: Node<'_>, b: &mut Bindings) {
 
     let lhs = match node.child_by_field_name("left") {
         Some(n) if n.kind() == "identifier" => node_text(src, n).to_owned(),
-        _ => return,
+        _ => return false,
     };
     let rhs = match node.child_by_field_name("right") {
         Some(n) if n.kind() == "call" => n,
-        _ => return,
+        _ => return false,
     };
 
     let callee_name = callee_short_name(src, rhs);
@@ -103,6 +117,7 @@ fn collect_binding(src: &[u8], node: Node<'_>, b: &mut Bindings) {
         _ if callee_name == "dotenv_values" => b.dotenv_dicts.push(lhs),
         _ => {}
     }
+    false
 }
 
 fn callee_short_name<'a>(src: &'a [u8], call: Node<'_>) -> &'a str {
@@ -122,42 +137,60 @@ fn callee_short_name<'a>(src: &'a [u8], call: Node<'_>) -> &'a str {
 
 // ── Site extraction ───────────────────────────────────────────────────────────
 
-fn walk(
-    src: &[u8],
-    node: Node<'_>,
-    facts: &mut FileFacts,
-    bindings: &Bindings,
-    enc: crate::offset::Encoding,
-) {
-    match node.kind() {
-        "class_definition" => {
-            extract_settings_class(src, node, facts, enc);
-            // Recurse for nested classes
-            recurse(src, node, facts, bindings, enc);
+/// Keys written to `os.environ` in this file: `os.environ["K"] = v` and
+/// `os.environ.setdefault("K", v)` with a literal key.
+fn stored_env_keys(src: &[u8], root: Node<'_>, bindings: &Bindings) -> Vec<String> {
+    let mut keys = vec![];
+    walk_preorder(root, |node| {
+        match node.kind() {
+            "subscript" => {
+                if let Some(value) = node.child_by_field_name("value")
+                    && is_os_environ(src, value, bindings)
+                    && is_store_target(node)
+                    && let Some(key) = node
+                        .child_by_field_name("subscript")
+                        .and_then(|k| string_value(src, k))
+                {
+                    keys.push(key);
+                }
+            }
+            "call" => {
+                if let Some(func) = node.child_by_field_name("function")
+                    && func.kind() == "attribute"
+                    && as_method_name(src, func) == Some("setdefault")
+                    && let Some(obj) = func.child_by_field_name("object")
+                    && is_os_environ(src, obj, bindings)
+                    && let Some(args) = node.child_by_field_name("arguments")
+                    && let Some(key_node) = first_string_arg_node(args)
+                {
+                    keys.push(unquote(node_text(src, key_node)));
+                }
+            }
+            _ => {}
         }
-        "call" => {
-            extract_call_site(src, node, facts, bindings, enc);
-            recurse(src, node, facts, bindings, enc);
-        }
-        "subscript" => {
-            extract_subscript_site(src, node, facts, bindings, enc);
-            recurse(src, node, facts, bindings, enc);
-        }
-        _ => recurse(src, node, facts, bindings, enc),
-    }
+        true
+    });
+    keys
 }
 
-fn recurse(
-    src: &[u8],
-    node: Node<'_>,
-    facts: &mut FileFacts,
-    bindings: &Bindings,
-    enc: crate::offset::Encoding,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(src, child, facts, bindings, enc);
+/// Is this subscript written to (assignment / augmented assignment / `del` / `for`
+/// target, possibly inside a tuple pattern) rather than read?
+fn is_store_target(node: Node<'_>) -> bool {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                return parent
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.id() == cur.id());
+            }
+            "delete_statement" => return true,
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "expression_list" | "tuple"
+            | "list" => cur = parent,
+            _ => return false,
+        }
     }
+    false
 }
 
 // ── os.environ["KEY"] / os.environ.get("KEY") ────────────────────────────────
@@ -173,7 +206,9 @@ fn extract_subscript_site(
         Some(n) => n,
         None => return,
     };
-    if !is_os_environ(src, value, bindings) && !is_dotenv_dict(src, value, bindings) {
+    if (!is_os_environ(src, value, bindings) && !is_dotenv_dict(src, value, bindings))
+        || is_store_target(node)
+    {
         return;
     }
 
@@ -436,11 +471,19 @@ fn first_string_arg_node(args: Node<'_>) -> Option<Node<'_>> {
         match child.kind() {
             "(" | ")" | "," | "comment" => continue,
             "keyword_argument" | "dictionary_splat_argument" | "list_splat_argument" => break,
-            "string" => return Some(child),
+            // `f"APP_{name}"` is not a literal key.
+            "string" if !has_interpolation(child) => return Some(child),
             _ => break,
         }
     }
     None
+}
+
+fn has_interpolation(string: Node<'_>) -> bool {
+    let mut cursor = string.walk();
+    string
+        .children(&mut cursor)
+        .any(|c| c.kind() == "interpolation")
 }
 
 fn has_second_positional(src: &[u8], args: Node<'_>) -> bool {
@@ -515,7 +558,8 @@ fn extract_settings_class(
 
     let mut env_prefix: Option<String> = None;
     let mut env_file: Option<String> = None;
-    let mut fields: Vec<SettingsField> = vec![];
+    let mut fields: Vec<ParsedField> = vec![];
+    let fctx = FieldCtx::new(src, node);
 
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
@@ -531,7 +575,7 @@ fn extract_settings_class(
                         if file.is_some() {
                             env_file = file;
                         }
-                    } else if let Some(field) = extract_settings_field(src, inner, enc) {
+                    } else if let Some(field) = extract_settings_field(src, inner, enc, &fctx) {
                         fields.push(field);
                     }
                 }
@@ -544,7 +588,7 @@ fn extract_settings_class(
                     if file.is_some() {
                         env_file = file;
                     }
-                } else if let Some(field) = extract_settings_field(src, child, enc) {
+                } else if let Some(field) = extract_settings_field(src, child, enc, &fctx) {
                     fields.push(field);
                 }
             }
@@ -564,14 +608,16 @@ fn extract_settings_class(
         }
     }
 
-    // Apply prefix to field env_keys
+    // Apply the prefix to field env_keys; explicit aliases bypass `env_prefix`.
     let prefixed_fields: Vec<SettingsField> = fields
         .into_iter()
-        .map(|mut f| {
-            if let (Some(k), Some(p)) = (&f.env_key, &env_prefix) {
-                f.env_key = Some(format!("{}{}", p.to_uppercase(), k));
+        .map(|mut p| {
+            if !p.aliased
+                && let (Some(k), Some(prefix)) = (&p.field.env_key, &env_prefix)
+            {
+                p.field.env_key = Some(format!("{}{}", prefix.to_uppercase(), k));
             }
-            f
+            p.field
         })
         .collect();
 
@@ -640,53 +686,185 @@ fn kwarg_string_value(src: &[u8], args: Node<'_>, name: &str) -> Option<String> 
     None
 }
 
+/// File-level facts the settings-field model needs.
+struct FieldCtx {
+    /// `from pydantic import BaseSettings` (pydantic v1): `Optional[X]` defaults to `None`.
+    v1: bool,
+    /// Classes of this file deriving from `BaseModel`; fields typed with one are nested
+    /// models, populated through a delimiter rather than a single env key.
+    models: Vec<String>,
+}
+
+impl FieldCtx {
+    fn new(src: &[u8], class: Node<'_>) -> Self {
+        let mut root = class;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        let mut v1 = false;
+        let mut models = vec![];
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            match child.kind() {
+                "import_from_statement" => {
+                    let module = child
+                        .child_by_field_name("module_name")
+                        .map(|n| node_text(src, n))
+                        .unwrap_or("");
+                    if module == "pydantic" && node_text(src, child).contains("BaseSettings") {
+                        v1 = true;
+                    }
+                }
+                "class_definition" => {
+                    let derives_model = child
+                        .child_by_field_name("superclasses")
+                        .is_some_and(|sc| node_text(src, sc).contains("BaseModel"));
+                    if derives_model && let Some(name) = child.child_by_field_name("name") {
+                        models.push(node_text(src, name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        FieldCtx { v1, models }
+    }
+}
+
+struct ParsedField {
+    field: SettingsField,
+    /// Key comes from an explicit alias: `env_prefix` does not apply.
+    aliased: bool,
+}
+
 fn extract_settings_field(
     src: &[u8],
     node: Node<'_>,
     enc: crate::offset::Encoding,
-) -> Option<SettingsField> {
+    ctx: &FieldCtx,
+) -> Option<ParsedField> {
     // Handle both `annotated_assignment` (field: type = default) and `assignment`
     let left = node.child_by_field_name("left")?;
     if left.kind() != "identifier" {
         return None;
     }
     let field_name = node_text(src, left).to_owned();
-    // Skip dunder names and model_config
-    if field_name.starts_with("__") || field_name == "model_config" {
+    // Skip private attributes (`_x`, dunders) and model_config
+    if field_name.starts_with('_') || field_name == "model_config" {
         return None;
     }
 
-    let has_default = node.child_by_field_name("right").is_some();
+    let annotation = node.child_by_field_name("type").map(|t| node_text(src, t));
+    if let Some(ann) = annotation {
+        let head = ann.split('[').next().unwrap_or("").trim();
+        if head == "ClassVar" || head.ends_with(".ClassVar") {
+            return None;
+        }
+        let mentions_model = ann
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|tok| ctx.models.iter().any(|m| m == tok));
+        if mentions_model {
+            return None;
+        }
+    }
 
-    // Check for alias/validation_alias in Field(...) default
-    let env_key = extract_field_alias(src, node).unwrap_or_else(|| field_name.to_uppercase());
+    let right = node.child_by_field_name("right");
+    let right_field = right.filter(|r| is_field_call(src, *r));
+    let annotated_field = node.child_by_field_name("type").and_then(|t| {
+        let mut found = None;
+        walk_preorder(t, |n| {
+            if found.is_none() && is_field_call(src, n) {
+                found = Some(n);
+            }
+            found.is_none()
+        });
+        found
+    });
 
-    Some(SettingsField {
-        field_name,
-        env_key: Some(env_key),
-        has_default,
-        range: range_from_node(node, src, enc),
+    let mut has_default = match (right, right_field, annotated_field) {
+        (Some(_), Some(call), _) => field_call_has_default(src, call),
+        (Some(_), None, _) => true,
+        (None, _, Some(call)) => field_call_has_default(src, call),
+        (None, _, None) => false,
+    };
+    if !has_default && right.is_none() && ctx.v1 && annotation.is_some_and(is_optional_annotation) {
+        has_default = true;
+    }
+
+    let alias = [right_field, annotated_field]
+        .into_iter()
+        .flatten()
+        .find_map(|call| field_alias(src, call));
+    let aliased = alias.is_some();
+    // A non-literal alias (`AliasChoices(...)`) has no single provable key.
+    let env_key = match alias {
+        Some(key) => key,
+        None => Some(field_name.to_uppercase()),
+    };
+
+    Some(ParsedField {
+        field: SettingsField {
+            field_name,
+            env_key,
+            has_default,
+            range: range_from_node(node, src, enc),
+        },
+        aliased,
     })
 }
 
-fn extract_field_alias(src: &[u8], node: Node<'_>) -> Option<String> {
-    let value = node.child_by_field_name("right")?;
-    if value.kind() != "call" {
-        return None;
+fn is_field_call(src: &[u8], node: Node<'_>) -> bool {
+    node.kind() == "call" && callee_short_name(src, node) == "Field"
+}
+
+fn is_optional_annotation(ann: &str) -> bool {
+    ann.contains("Optional[")
+        || ann
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|tok| tok == "None")
+}
+
+/// Does `Field(...)` supply a default? `Field(...)` / `default=...` mean required.
+fn field_call_has_default(src: &[u8], call: Node<'_>) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    for arg in args.named_children(&mut cursor) {
+        match arg.kind() {
+            "comment" => {}
+            "keyword_argument" => {
+                let name = arg
+                    .child_by_field_name("name")
+                    .map(|n| node_text(src, n))
+                    .unwrap_or("");
+                let value = arg.child_by_field_name("value");
+                match name {
+                    "default" => return value.is_some_and(|v| v.kind() != "ellipsis"),
+                    "default_factory" => return true,
+                    _ => {}
+                }
+            }
+            "dictionary_splat_argument" | "list_splat_argument" => {}
+            // First positional of `Field(default, ...)`; `Field(...)` is required.
+            kind => return kind != "ellipsis",
+        }
     }
-    // Field(validation_alias="KEY") or Field(alias="KEY")
-    let args = value.child_by_field_name("arguments")?;
+    false
+}
+
+/// Explicit env key from `Field(validation_alias=…)`/`alias=…`/`env=…`: `Some(None)` when
+/// an alias is given that is not a plain string.
+fn field_alias(src: &[u8], call: Node<'_>) -> Option<Option<String>> {
+    let args = call.child_by_field_name("arguments")?;
     // validation_alias takes precedence over alias
-    for prefer in ["validation_alias", "alias"] {
+    for prefer in ["validation_alias", "alias", "env"] {
         let mut cursor = args.walk();
         for child in args.children(&mut cursor) {
             if child.kind() == "keyword_argument" {
                 let key = child.child(0).map(|n| node_text(src, n)).unwrap_or("");
-                if key == prefer
-                    && let Some(val) = child.child(2)
-                    && let Some(s) = string_value(src, val)
-                {
-                    return Some(s.to_uppercase());
+                if key == prefer {
+                    let val = child.child(2).and_then(|v| string_value(src, v));
+                    return Some(val.map(|s| s.to_uppercase()));
                 }
             }
         }
@@ -732,7 +910,7 @@ fn extract_legacy_config(src: &[u8], node: Node<'_>) -> (Option<String>, Option<
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn string_value(src: &[u8], node: Node<'_>) -> Option<String> {
-    if node.kind() == "string" {
+    if node.kind() == "string" && !has_interpolation(node) {
         Some(unquote(node_text(src, node)))
     } else {
         None
@@ -1037,5 +1215,114 @@ class Settings(BaseSettings):
             d,
             vec![("A".into(), true), ("B".into(), true), ("C".into(), false)]
         );
+    }
+
+    fn settings_fields(src: &str) -> Vec<(String, Option<String>, bool)> {
+        run(src).settings_classes[0]
+            .fields
+            .iter()
+            .map(|f| (f.field_name.clone(), f.env_key.clone(), f.has_default))
+            .collect()
+    }
+
+    #[test]
+    fn settings_field_model() {
+        let fields = settings_fields(
+            r#"
+from typing import Annotated, ClassVar, Optional
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Sub(BaseModel):
+    x: int = 1
+
+class S(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_")
+    plain: str
+    dflt: str = "x"
+    ann_default: Annotated[str, Field(default="x")]
+    ann_factory: Annotated[list[str], Field(default_factory=list)]
+    ann_required: Annotated[str, Field(min_length=1)]
+    req_dots: str = Field(...)
+    req_kw: str = Field(default=...)
+    fld_default: str = Field("y")
+    fld_factory: list[str] = Field(default_factory=list)
+    cv: ClassVar[str]
+    _private: str
+    nested: Sub
+    opt_nested: Optional[Sub] = None
+    aliased: str = Field(alias="Custom_Key")
+    val_aliased: str = Field(validation_alias="OTHER")
+    ann_aliased: Annotated[str, Field(alias="ann_key")]
+    choices: str = Field(validation_alias=AliasChoices("a", "b"))
+"#,
+        );
+        let get = |name: &str| fields.iter().find(|f| f.0 == name).cloned();
+        let key = |name: &str| get(name).unwrap().1;
+        let has_default = |name: &str| get(name).unwrap().2;
+
+        assert_eq!(key("plain").as_deref(), Some("APP_PLAIN"));
+        assert!(!has_default("plain"));
+        assert!(has_default("dflt"));
+        assert!(has_default("ann_default"));
+        assert!(has_default("ann_factory"));
+        assert!(!has_default("ann_required"));
+        assert!(!has_default("req_dots"));
+        assert!(!has_default("req_kw"));
+        assert!(has_default("fld_default"));
+        assert!(has_default("fld_factory"));
+        for skipped in ["cv", "_private", "nested", "opt_nested"] {
+            assert!(get(skipped).is_none(), "{skipped} is not an env field");
+        }
+        // Explicit aliases bypass env_prefix.
+        assert_eq!(key("aliased").as_deref(), Some("CUSTOM_KEY"));
+        assert_eq!(key("val_aliased").as_deref(), Some("OTHER"));
+        assert_eq!(key("ann_aliased").as_deref(), Some("ANN_KEY"));
+        // No single provable key for AliasChoices.
+        assert_eq!(key("choices"), None);
+    }
+
+    #[test]
+    fn pydantic_v1_optional_defaults_to_none() {
+        let v1 = settings_fields(
+            "from pydantic import BaseSettings\nclass S(BaseSettings):\n    opt: Optional[str]\n    opt2: str | None\n    req: str\n",
+        );
+        assert_eq!(
+            v1.iter().map(|f| f.2).collect::<Vec<_>>(),
+            vec![true, true, false]
+        );
+        let v2 = settings_fields(
+            "from pydantic_settings import BaseSettings\nclass S(BaseSettings):\n    opt: Optional[str]\n    req: str\n",
+        );
+        assert_eq!(
+            v2.iter().map(|f| f.2).collect::<Vec<_>>(),
+            vec![false, false]
+        );
+    }
+
+    #[test]
+    fn environ_stores_deletes_and_dynamic_keys_are_not_lookups() {
+        let keys = |src: &str| {
+            run(src)
+                .env_lookups
+                .iter()
+                .map(|s| s.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let src = "import os\nos.environ['SET1'] = '1'\nos.environ['AUG'] += 'x'\ndel os.environ['DEL1']\nos.environ.setdefault('SD', '1')\nos.environ.pop('POP', None)\nname = 'x'\nf = os.getenv(f'APP_{name}')\ng = os.environ[f'APP_{name}']\nread = os.environ['SET1']\nsd = os.environ['SD']\nreal = os.environ['REAL']\nplain_f = os.getenv(f'LITERAL')\na, os.environ['TUP'] = 1, 2\n";
+        assert_eq!(keys(src), vec!["REAL".to_owned(), "LITERAL".to_owned()]);
+    }
+
+    #[test]
+    fn deeply_chained_expressions_do_not_overflow_the_walkers() {
+        let src = format!(
+            "import os\nx = {}\nv = os.environ['AFTER']\n",
+            vec!["1"; 5000].join("+")
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || run(&src).env_lookups.len())
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), 1);
     }
 }

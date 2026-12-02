@@ -95,11 +95,15 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// Decode a `file://` URI string into a path string. Accepts an empty or `localhost`
 /// authority, the Windows drive form `file:///C:/x` (→ `C:/x`) and the network form
-/// `file://server/share/x` (→ the UNC path `//server/share/x`). A raw `?query` or
-/// `#fragment` is not part of the path and is dropped.
+/// `file://server/share/x` (→ the UNC path `//server/share/x`). A URI with a raw `?query` or
+/// `#fragment` (a diff, history or other view of a file) names no file of its own and must
+/// not alias the plain document (F4S-6): `None`. Spec-conformant clients percent-encode `?`
+/// and `#` in paths.
 fn decode_file_uri(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    if rest.contains(['?', '#']) {
+        return None;
+    }
     let path_start = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(path_start);
     let decoded = percent_decode(path)?;
@@ -125,7 +129,7 @@ pub fn path_to_uri(path: &Path) -> Option<Uri> {
 }
 
 /// Local path of a `file:` URI. Network (UNC) URIs only map to a path on Windows; elsewhere
-/// they are not file-backed and yield `None`.
+/// they are not file-backed and yield `None`, as do URIs with a query or fragment.
 pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     let path = decode_file_uri(uri.as_str())?;
     if path.starts_with("//") && !cfg!(windows) {
@@ -134,15 +138,19 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
+/// True for a `file:` URI string (scheme matched case-insensitively).
+pub fn is_file_uri(uri: &str) -> bool {
+    uri.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+}
+
 /// The one spelling this server uses for the file a `file:` URI string names: decoded, then
 /// re-encoded the way `path_to_uri` does. Clients encode differently (VS Code escapes `@`,
 /// `(`, `+`, `:`…, the `url` crate leaves `[`, `]`, `^`, `|` raw), and every spelling must
-/// map to the same index key. `None` for other schemes and undecodable URIs.
+/// map to the same index key. `None` for other schemes, undecodable URIs and URIs with a
+/// query or fragment (those stay as sent, a document distinct from the file).
 pub fn canonical_file_uri(uri: &str) -> Option<String> {
-    if !uri
-        .get(..5)
-        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-    {
+    if !is_file_uri(uri) {
         return None;
     }
     let uri = format!("file:{}", &uri[5..]);
@@ -347,26 +355,23 @@ mod tests {
         assert_eq!(uri_to_path(&uri).is_none(), !cfg!(windows));
     }
 
+    /// F4S-6: a `?query`/`#fragment` view of a file is not the file. It names no path and
+    /// keeps its own spelling, so it can never replace or close the plain document.
     #[test]
-    fn raw_query_and_fragment_are_not_part_of_the_path() {
-        assert_eq!(
-            decode_file_uri("file:///a/b.py?x=1").as_deref(),
-            Some("/a/b.py")
-        );
-        assert_eq!(
-            decode_file_uri("file:///a/b.py#L3").as_deref(),
-            Some("/a/b.py")
-        );
+    fn query_and_fragment_uris_name_no_file() {
+        assert_eq!(decode_file_uri("file:///a/b.py?x=1"), None);
+        assert_eq!(decode_file_uri("file:///a/b.py#L3"), None);
         assert_eq!(
             decode_file_uri("file:///a/b%3F.py").as_deref(),
-            Some("/a/b?.py")
+            Some("/a/b?.py"),
+            "an encoded `?` is part of the path"
         );
         let uri: Uri = "file:///a/b.py?x#y".parse().unwrap();
-        assert_eq!(uri_to_path(&uri), Some(PathBuf::from("/a/b.py")));
-        assert_eq!(
-            canonical_file_uri("file:///a/b.py#frag").as_deref(),
-            Some("file:///a/b.py")
-        );
+        assert_eq!(uri_to_path(&uri), None);
+        assert_eq!(canonical_file_uri("file:///a/b.py#frag"), None);
+        assert_eq!(canonical_file_uri("file:///a%28b%29.py?ref=HEAD~1"), None);
+        assert!(is_file_uri("FILE:///a/b.py?x"));
+        assert!(!is_file_uri("git:/a/b.py"));
     }
 
     /// Every client spelling of one file collapses to the `path_to_uri` form.

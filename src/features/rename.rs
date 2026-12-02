@@ -97,6 +97,11 @@ pub fn prepare_rename(
     enc: Encoding,
 ) -> Option<PrepareRenameResponse> {
     let target = target_at(state, uri, pos, enc)?;
+    if let Kind::PathParam { handler_range, .. } = &target.kind
+        && dependency_binding(state, uri, *handler_range, &target.name).is_some()
+    {
+        return None;
+    }
     Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: target.range,
         placeholder: target.name,
@@ -300,6 +305,57 @@ fn rename_route_name(
 
 // ── Path parameters ──────────────────────────────────────────────────────────
 
+/// A dependency (transitively) bound by any route served by the handler at
+/// `handler_range` whose signature declares a parameter named `old`. That parameter
+/// receives the path value, so renaming only the handler's side would change it.
+fn dependency_binding(
+    state: &WorkspaceState,
+    uri: &Uri,
+    handler_range: Range,
+    old: &str,
+) -> Option<String> {
+    let linked = state.linked.load();
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Option<String> = None;
+    for record in linked
+        .route_index
+        .values()
+        .flatten()
+        .filter(|r| r.handler.uri == *uri && r.handler.range == handler_range)
+    {
+        let func = crate::linking::handler_func_name(record);
+        let mut queue: std::collections::VecDeque<String> =
+            record.dependencies.iter().cloned().collect();
+        if let Some(deps) = linked.sig_deps_map.get(func) {
+            queue.extend(deps.iter().cloned());
+        }
+        if let Some(types) = linked.plain_typed_params.get(func) {
+            queue.extend(
+                types
+                    .iter()
+                    .filter_map(|t| linked.dep_type_aliases.get(t).cloned()),
+            );
+        }
+        while let Some(dep) = queue.pop_front() {
+            if !seen.insert(dep.clone()) {
+                continue;
+            }
+            if linked
+                .dep_params
+                .get(&dep)
+                .is_some_and(|params| params.iter().any(|p| p == old))
+                && found.as_ref().is_none_or(|f| dep < *f)
+            {
+                found = Some(dep.clone());
+            }
+            if let Some(nested) = linked.sig_deps_map.get(&dep) {
+                queue.extend(nested.iter().cloned());
+            }
+        }
+    }
+    found
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rename_path_param(
     state: &WorkspaceState,
@@ -312,6 +368,11 @@ fn rename_path_param(
     enc: Encoding,
 ) -> Result<Changes, String> {
     check_identifier(new_name)?;
+    if let Some(dep) = dependency_binding(state, uri, handler_range, old) {
+        return Err(format!(
+            "dependency `{dep}` also binds `{old}` from the path; renaming only the handler would turn it into a query parameter"
+        ));
+    }
     let src = source(state, uri).ok_or("document text is not available")?;
     {
         let facts = state.file_facts.get(uri).ok_or("document is not indexed")?;
@@ -689,6 +750,19 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rename_path_param_refused_when_dependency_binds_it() {
+        let state = new_state();
+        let app = uri("file:///app.py");
+        let src = "def get_item(item_id: int):\n    return item_id\n\n@app.get(\"/items/{item_id}\")\ndef read(item_id: int, it=Depends(get_item)):\n    return item_id\n";
+        index_python(&state, &app, src, Encoding::Utf16);
+        relink(&state).await;
+        let pos = pos_of(src, "{item_id}", 3);
+        let err = rename(&state, &app, pos, "iid", Encoding::Utf16).unwrap_err();
+        assert!(err.contains("get_item"), "{err}");
+        assert!(prepare_rename(&state, &app, pos, Encoding::Utf16).is_none());
     }
 
     const URL_FOR_APP: &str = "@app.get(\"/items/{item_id}\", name=\"read\")\ndef read(item_id: int):\n    return item_id\n\ndef link(request):\n    a = request.url_for(\"read\", item_id=1)\n    b = request.url_for('read', other=item_id, item_id = f(item_id=2))\n    return request.url_for(\"read\", **{\"item_id\": 3})\n";

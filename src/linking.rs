@@ -14,17 +14,19 @@ use crate::state::{
 
 pub async fn relink(state: &Arc<WorkspaceState>) {
     let generation_before = state.current_generation();
-    let (template_roots, settings_env_files) = {
+    let (configured_roots, workspace_root, settings_env_files) = {
         let cfg = state.config.read().await;
         (
-            effective_template_roots(state, &cfg.workspace_root, &cfg.template_roots),
+            cfg.template_roots.clone(),
+            cfg.workspace_root.clone(),
             cfg.settings_env_files.clone(),
         )
     };
     let new_linked = build(
         state,
         generation_before,
-        &template_roots,
+        &configured_roots,
+        &workspace_root,
         &settings_env_files,
     );
 
@@ -52,7 +54,7 @@ type OrderKey = (bool, Option<(String, Pos)>, Vec<Pos>, String);
 /// Link `state`'s facts synchronously (tests of consumers that need real extraction).
 #[cfg(test)]
 pub(crate) fn link_for_test(state: &WorkspaceState) -> Linked {
-    build(state, 1, &[], &[])
+    build(state, 1, &[], Path::new(""), &[])
 }
 
 /// Like [`link_for_test`], with the template roots derived from the facts as `relink` does.
@@ -61,14 +63,43 @@ pub(crate) fn link_with_template_roots_for_test(
     state: &WorkspaceState,
     workspace_root: &Path,
 ) -> Linked {
-    let roots = effective_template_roots(state, workspace_root, &[]);
-    build(state, 1, &roots, &[])
+    build(state, 1, &[], workspace_root, &[])
+}
+
+/// Source-order key of each route. Stacked decorators of one handler arrive in registration
+/// order (bottom decorator first, descending source position); the group's positions are
+/// handed out ascending in that order, so the first-registered route keeps the earliest slot
+/// relative to include calls while path anchors stay untouched.
+fn stacked_route_positions(routes: &[crate::state::RouteFact]) -> Vec<Pos> {
+    let own: Vec<Pos> = routes
+        .iter()
+        .map(|r| pos(r.path_range.map_or(r.handler_range.start, |p| p.start)))
+        .collect();
+    let mut out = own.clone();
+    let mut i = 0;
+    while i < routes.len() {
+        let mut j = i + 1;
+        while j < routes.len()
+            && routes[j].handler_range == routes[i].handler_range
+            && routes[j].handler_name == routes[i].handler_name
+        {
+            j += 1;
+        }
+        if j - i > 1 {
+            let mut group = own[i..j].to_vec();
+            group.sort_unstable();
+            out[i..j].copy_from_slice(&group);
+        }
+        i = j;
+    }
+    out
 }
 
 fn build(
     state: &WorkspaceState,
     generation: u64,
-    template_roots: &[PathBuf],
+    configured_roots: &[PathBuf],
+    workspace_root: &Path,
     settings_env_files: &[String],
 ) -> Linked {
     // Collect all facts into indexed lookups
@@ -86,10 +117,9 @@ fn build(
 
     for entry in all_facts {
         let facts = entry.value();
+        let route_positions = stacked_route_positions(&facts.routes);
         for (route_index, route) in facts.routes.iter().enumerate() {
-            let route_pos = pos(route
-                .path_range
-                .map_or(route.handler_range.start, |r| r.start));
+            let route_pos = route_positions[route_index];
             // A path naming imported constants or settings attributes folds at link time.
             let folded_path;
             let route_path = match (&route.path, facts.route_path_parts.get(&route_index)) {
@@ -233,7 +263,10 @@ fn build(
     }
 
     let model_index = build_model_index(state);
-    let template_index = build_template_index(template_roots);
+    let mut scans = TemplateScans::default();
+    let template_roots = effective_template_roots(state, workspace_root, configured_roots);
+    let template_index = scans.index(&template_roots);
+    let template_envs = build_template_envs(state, workspace_root, configured_roots, &mut scans);
     let (proven_dep_names, dep_params) = build_dep_caches(state);
     let (sig_deps_map, dep_type_aliases, plain_typed_params) = build_param_check_caches(state);
 
@@ -245,6 +278,8 @@ fn build(
         dep_graph,
         dep_cycle_map,
         template_index,
+        template_envs,
+        template_roots,
         model_index,
         env_index,
         env_file_keys,
@@ -268,10 +303,58 @@ fn build(
     }
 }
 
+/// Resolve one loader directory to an absolute path. `None` when it is computed at
+/// runtime, or when it escapes the workspace (absolute outside it, `..` out of it, `/`,
+/// `$HOME`): such roots are never scanned.
+fn resolve_template_dir(
+    dir: &TemplateDir,
+    workspace_root: &Path,
+    file_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = match dir {
+        TemplateDir::Literal(s) => normalize_path(&workspace_root.join(s)),
+        TemplateDir::FileRelative(s) => normalize_path(&file_dir?.join(s)),
+        TemplateDir::Unresolved => return None,
+    };
+    is_safe_template_root(&path, workspace_root).then_some(path)
+}
+
+fn is_safe_template_root(root: &Path, workspace_root: &Path) -> bool {
+    if workspace_root.as_os_str().is_empty() || root.parent().is_none() {
+        return false;
+    }
+    let ws = normalize_path(workspace_root);
+    if !root.starts_with(&ws) {
+        tracing::warn!(
+            "template root outside the workspace ignored: {}",
+            root.display()
+        );
+        return false;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && (root == home || normalize_path(&home) == root)
+    {
+        tracing::warn!("template root is $HOME, ignored");
+        return false;
+    }
+    // A symlink inside the workspace must not lead out of it.
+    if let (Ok(real), Ok(real_ws)) = (root.canonicalize(), ws.canonicalize())
+        && !real.starts_with(&real_ws)
+    {
+        tracing::warn!(
+            "template root resolves outside the workspace, ignored: {}",
+            root.display()
+        );
+        return false;
+    }
+    true
+}
+
 /// Template roots in loader precedence: statically resolved loader directories found in
 /// code (literals against the workspace root, file-relative ones against the declaring
 /// file's directory) first — they are what the app really loads — then the
-/// configured/auto-detected roots. Duplicates keep their first position.
+/// configured/auto-detected roots. Duplicates keep their first position. Code-derived
+/// roots that leave the workspace are dropped.
 fn effective_template_roots(
     state: &WorkspaceState,
     workspace_root: &Path,
@@ -289,13 +372,7 @@ fn effective_template_roots(
                 .template_envs
                 .iter()
                 .flat_map(|env| env.dir_exprs.iter())
-                .filter_map(|d| match d {
-                    TemplateDir::Literal(s) => Some(normalize_path(&workspace_root.join(s))),
-                    TemplateDir::FileRelative(s) => {
-                        file_dir.as_ref().map(|dir| normalize_path(&dir.join(s)))
-                    }
-                    TemplateDir::Unresolved => None,
-                })
+                .filter_map(|d| resolve_template_dir(d, workspace_root, file_dir.as_deref()))
                 .collect();
             (e.key().as_str().to_owned(), dirs)
         })
@@ -313,6 +390,65 @@ fn effective_template_roots(
         }
     }
     roots
+}
+
+/// One index per `(file, env variable)`: that env's own safe directories, then the
+/// configured roots.
+fn build_template_envs(
+    state: &WorkspaceState,
+    workspace_root: &Path,
+    configured: &[PathBuf],
+    scans: &mut TemplateScans,
+) -> HashMap<(Uri, String), crate::state::TemplateEnvIndex> {
+    let mut out = HashMap::new();
+    for entry in state.file_facts.iter() {
+        let facts = entry.value();
+        if facts.template_envs.is_empty() {
+            continue;
+        }
+        let file_dir =
+            crate::uri::uri_to_path(entry.key()).and_then(|p| p.parent().map(Path::to_path_buf));
+        let mut by_var: HashMap<&str, Vec<&crate::state::TemplateEnvDecl>> = HashMap::new();
+        for env in &facts.template_envs {
+            by_var.entry(env.var_name.as_str()).or_default().push(env);
+        }
+        for (var, decls) in by_var {
+            let mut roots: Vec<PathBuf> = Vec::new();
+            let mut resolved = true;
+            for decl in decls {
+                resolved &= decl.dirs_resolved();
+                for d in &decl.dir_exprs {
+                    match resolve_template_dir(d, workspace_root, file_dir.as_deref()) {
+                        Some(p) => {
+                            if !roots.contains(&p) {
+                                roots.push(p);
+                            }
+                        }
+                        None => resolved = false,
+                    }
+                }
+            }
+            for p in configured {
+                if !roots.contains(p) {
+                    roots.push(p.clone());
+                }
+            }
+            let index = if resolved {
+                scans.index(&roots)
+            } else {
+                HashMap::new()
+            };
+            out.insert(
+                (entry.key().clone(), var.to_owned()),
+                crate::state::TemplateEnvIndex {
+                    roots,
+                    resolved,
+                    index,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// Lexically fold `.` and `..` components (no filesystem access).
@@ -649,38 +785,67 @@ fn build_model_index(state: &WorkspaceState) -> HashMap<String, Vec<crate::state
     index
 }
 
-/// Build the template index: maps root-relative path (with `/` separators) → file URI.
-/// Higher-precedence roots come first; first-entry wins on path collision (Jinja2 first-match
-/// loader semantics, REQ-TPL-02).
-fn build_template_index(template_roots: &[std::path::PathBuf]) -> HashMap<String, Uri> {
-    let mut index: HashMap<String, Uri> = HashMap::new();
-    for root in template_roots {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(root)
-            .follow_links(true)
-            .into_iter()
-            .filter_map(|e| match e {
-                Ok(e) => Some(e),
-                Err(err) => {
-                    tracing::warn!("template root scan error: {err}");
-                    None
-                }
-            })
-            .filter(|e| e.file_type().is_file())
-        {
-            if let Ok(rel) = entry.path().strip_prefix(root) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if !index.contains_key(&rel_str)
-                    && let Some(uri) = crate::uri::path_to_uri(entry.path())
-                {
-                    index.insert(rel_str, uri);
-                }
+/// Most files indexed under one template root; larger trees are truncated with a warning.
+const MAX_TEMPLATE_FILES_PER_ROOT: usize = 20_000;
+
+/// Root scans shared between the global index and the per-env indexes of one link.
+#[derive(Default)]
+struct TemplateScans {
+    cache: HashMap<PathBuf, Vec<(String, Uri)>>,
+}
+
+impl TemplateScans {
+    fn scan(&mut self, root: &Path) -> &[(String, Uri)] {
+        self.cache
+            .entry(root.to_path_buf())
+            .or_insert_with(|| scan_template_root(root))
+    }
+
+    /// Root-relative path (with `/` separators) → file URI. Higher-precedence roots come
+    /// first; first entry wins on path collision (Jinja2 first-match loader semantics,
+    /// REQ-TPL-02).
+    fn index(&mut self, roots: &[PathBuf]) -> HashMap<String, Uri> {
+        let mut index: HashMap<String, Uri> = HashMap::new();
+        for root in roots {
+            for (rel, uri) in self.scan(root) {
+                index.entry(rel.clone()).or_insert_with(|| uri.clone());
             }
         }
+        index
     }
-    index
+}
+
+fn scan_template_root(root: &Path) -> Vec<(String, Uri)> {
+    let mut files = Vec::new();
+    if !root.is_dir() {
+        return files;
+    }
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_map(|e| match e {
+            Ok(e) => Some(e),
+            Err(err) => {
+                tracing::warn!("template root scan error: {err}");
+                None
+            }
+        })
+        .filter(|e| e.file_type().is_file())
+    {
+        if files.len() >= MAX_TEMPLATE_FILES_PER_ROOT {
+            tracing::warn!(
+                "template root {} has more than {MAX_TEMPLATE_FILES_PER_ROOT} files; indexing truncated",
+                root.display()
+            );
+            break;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(root)
+            && let Some(uri) = crate::uri::path_to_uri(entry.path())
+        {
+            files.push((rel.to_string_lossy().replace('\\', "/"), uri));
+        }
+    }
+    files
 }
 
 // ── Link context: cross-file indexes ─────────────────────────────────────────
@@ -696,6 +861,8 @@ struct FileExtras {
     class_attrs: HashMap<String, Vec<(Uri, ClassStrAttrs)>>,
     /// file → imports made inside function/class bodies, by enclosing scope
     scoped: HashMap<Uri, HashMap<String, ScopedImports>>,
+    /// file → function scope → its parameter names
+    scope_params: HashMap<Uri, HashMap<String, HashSet<String>>>,
     /// file → every name its module-level imports bind (`import a.b` binds `a`)
     import_names: HashMap<Uri, HashSet<String>>,
     /// file → module-level factory functions that build an app (`true`) or a router
@@ -872,6 +1039,8 @@ pub struct LinkContext {
     /// file → function/class scope → imports made there. Looked up before `imports`, so a
     /// lazy import is visible only inside the function that makes it.
     scoped_imports: HashMap<Uri, HashMap<String, ScopedImports>>,
+    /// file → function scope → its parameter names (they shadow module-level imports)
+    scope_params: HashMap<Uri, HashMap<String, HashSet<String>>>,
     /// file → names bound by module-level imports, `import a.b` included
     import_names: HashMap<Uri, HashSet<String>>,
     /// file → module-level factory functions that build an app (`true`) or a router
@@ -942,6 +1111,7 @@ impl LinkContext {
         let mut instances: HashMap<Uri, HashMap<String, String>> = HashMap::new();
         let mut class_attrs: HashMap<String, Vec<(Uri, ClassStrAttrs)>> = HashMap::new();
         let mut scoped: HashMap<Uri, HashMap<String, ScopedImports>> = HashMap::new();
+        let mut scope_params: HashMap<Uri, HashMap<String, HashSet<String>>> = HashMap::new();
         let mut import_names: HashMap<Uri, HashSet<String>> = HashMap::new();
         let mut ctor_defs: HashMap<Uri, HashMap<String, bool>> = HashMap::new();
         let mut pending: Vec<(PendingDecl, Uri)> = Vec::new();
@@ -951,6 +1121,9 @@ impl LinkContext {
             let facts: &FileFacts = entry.value();
             let uri = entry.key();
 
+            if !facts.scope_params.is_empty() {
+                scope_params.insert(uri.clone(), facts.scope_params.clone());
+            }
             if !facts.scoped_imports.is_empty() {
                 scoped.insert(uri.clone(), facts.scoped_imports.clone());
             }
@@ -999,6 +1172,27 @@ impl LinkContext {
             routers.extend(facts.routers.iter().map(|r| (r.clone(), uri.clone())));
             apps.extend(facts.apps.iter().map(|a| (a.clone(), uri.clone())));
             includes.extend(facts.includes.iter().map(|i| (i.clone(), uri.clone())));
+            for (idx, route) in facts.routes.iter().enumerate() {
+                if route.methods.contains(&Method::Mount)
+                    && let Some(callee) = &route.mount_callee
+                {
+                    includes.push((
+                        IncludeCall {
+                            target: format!("{callee}()"),
+                            prefix: route.path.clone(),
+                            prefix_parts: facts.route_path_parts.get(&idx).cloned(),
+                            app_name: route.object_name.clone(),
+                            is_mount: true,
+                            mount_name: route.route_name.clone(),
+                            scope: route.scope.clone(),
+                            from_factory_call: true,
+                            range: route.block_range,
+                            ..Default::default()
+                        },
+                        uri.clone(),
+                    ));
+                }
+            }
             mws.extend(facts.middlewares.iter().map(|m| (m.clone(), uri.clone())));
         }
         let files: Vec<Uri> = state.file_facts.iter().map(|e| e.key().clone()).collect();
@@ -1017,6 +1211,7 @@ impl LinkContext {
                 instances,
                 class_attrs,
                 scoped,
+                scope_params,
                 import_names,
                 ctor_defs,
                 class_scopes,
@@ -1093,6 +1288,7 @@ impl LinkContext {
             imports,
             aliases,
             scoped_imports: extras.scoped,
+            scope_params: extras.scope_params,
             import_names: extras.import_names,
             ctor_defs: extras.ctor_defs,
             class_scopes: extras.class_scopes,
@@ -1260,6 +1456,9 @@ impl LinkContext {
         for (i, (inc, uri)) in self.includes.iter().enumerate() {
             receivers.push(self.lookup_obj(&inc.app_name, uri, inc.scope.as_deref()));
             let keys = self.bind_include(inc, uri);
+            if keys.is_empty() && inc.from_factory_call {
+                continue;
+            }
             if keys.is_empty() {
                 has_dynamic_include |= self.include_is_dynamic(inc, uri);
                 if inc.is_mount {
@@ -1818,6 +2017,114 @@ impl LinkContext {
         Some((module.as_str(), self.original_name(uri, name)))
     }
 
+    /// `callee()` naming a workspace factory (`def make(): sub = FastAPI(); ...; return sub`):
+    /// the single app (else the single router) declared in the factory's body. Nothing when
+    /// the factory is unknown or the returned object cannot be pinned.
+    fn bind_factory_call(&self, callee: &str, uri: &Uri, scope: Option<&str>) -> Vec<ObjKey> {
+        let (files, symbol): (Vec<Uri>, &str) = match callee.rsplit_once('.') {
+            Some((recv, last)) => {
+                let module = self.module_of_dotted(uri, recv, scope);
+                let files = self
+                    .module_files(&module, uri)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                (files, last)
+            }
+            None => {
+                if self
+                    .ctor_defs
+                    .get(uri)
+                    .is_some_and(|m| m.contains_key(callee))
+                    && self.import_of(uri, scope, callee).is_none()
+                {
+                    (vec![uri.clone()], callee)
+                } else {
+                    let Some((module, orig)) = self.import_of(uri, scope, callee) else {
+                        return vec![];
+                    };
+                    let mut files = Vec::new();
+                    let mut sym = orig;
+                    self.factory_files(module, uri, &mut sym, 0, &mut files);
+                    (files, sym)
+                }
+            }
+        };
+        let mut keys: Vec<ObjKey> = Vec::new();
+        for f in files.iter().filter(|f| {
+            self.ctor_defs
+                .get(*f)
+                .is_some_and(|m| m.contains_key(symbol))
+        }) {
+            let in_body = |scope_name: Option<&str>, u: &Uri| u == f && scope_name == Some(symbol);
+            let apps: Vec<ObjKey> = self
+                .apps
+                .values()
+                .flatten()
+                .filter(|(a, u)| in_body(a.scope.as_deref(), u))
+                .map(|(a, u)| ObjKey {
+                    uri: u.clone(),
+                    name: a.name.clone(),
+                    scope: a.scope.clone(),
+                })
+                .collect();
+            let routers: Vec<ObjKey> = self
+                .routers
+                .values()
+                .flatten()
+                .filter(|(r, u)| in_body(r.scope.as_deref(), u))
+                .map(|(r, u)| ObjKey {
+                    uri: u.clone(),
+                    name: r.name.clone(),
+                    scope: r.scope.clone(),
+                })
+                .collect();
+            match (apps.as_slice(), routers.as_slice()) {
+                ([one], _) | ([], [one]) => keys.push(one.clone()),
+                _ => return vec![],
+            }
+        }
+        keys.sort_by(|a, b| (a.uri.as_str(), &a.name).cmp(&(b.uri.as_str(), &b.name)));
+        keys.dedup();
+        keys
+    }
+
+    /// Files defining the factory `symbol` imported from `module`, following re-exports.
+    fn factory_files<'a>(
+        &'a self,
+        module: &str,
+        from: &Uri,
+        symbol: &mut &'a str,
+        depth: u8,
+        out: &mut Vec<Uri>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        for f in self.module_files(module, from) {
+            if self
+                .ctor_defs
+                .get(f)
+                .is_some_and(|m| m.contains_key(*symbol))
+            {
+                out.push(f.clone());
+            } else if let Some(next) = self.imports.get(f).and_then(|m| m.get(*symbol)) {
+                let orig = self.original_name(f, symbol);
+                let mut inner = orig;
+                self.factory_files(next, f, &mut inner, depth + 1, out);
+            }
+        }
+    }
+
+    /// Is the head name of `target` a parameter of the enclosing function? It shadows any
+    /// same-named import, so the include target is a runtime value.
+    fn is_scope_param(&self, uri: &Uri, scope: Option<&str>, target: &str) -> bool {
+        let head = target.split('.').next().unwrap_or("");
+        scope
+            .and_then(|s| self.scope_params.get(uri)?.get(s))
+            .is_some_and(|p| p.contains(head))
+    }
+
     /// Does `scope` of `uri` bind `name` through any import (plain `import a.b` included)?
     fn imports_name(&self, uri: &Uri, scope: Option<&str>, name: &str) -> bool {
         scope
@@ -1990,10 +2297,18 @@ impl LinkContext {
         }
         let is_ident =
             |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if let Some(callee) = target.strip_suffix("()")
+            && callee.split('.').all(is_ident)
+        {
+            return self.bind_factory_call(callee, inc_uri, inc.scope.as_deref());
+        }
         if !target.split('.').all(is_ident) {
             return vec![];
         }
         let inc_scope = inc.scope.as_deref();
+        if self.is_scope_param(inc_uri, inc_scope, target) {
+            return vec![];
+        }
         let class_attr = self.bind_class_attr(target, inc_uri, inc_scope);
         if !class_attr.is_empty() {
             return class_attr;
@@ -2049,6 +2364,9 @@ impl LinkContext {
             return true;
         }
         let head = target.split('.').next().unwrap_or("");
+        if self.is_scope_param(uri, scope, target) {
+            return true;
+        }
         match self.include_binding(uri, target, scope) {
             IncludeBinding::Local(_) => !self.star_imports.contains(uri),
             IncludeBinding::Unbindable => {
@@ -3918,7 +4236,7 @@ mod tests {
             .push(make_mount_fact("app", "/static", Some("static")));
         state.file_facts.insert(uri, facts);
 
-        let linked = build(&state, 1, &[], &[]);
+        let linked = build(&state, 1, &[], Path::new(""), &[]);
         assert!(
             linked.route_names.contains_key("static"),
             "named mount should appear in route_names"
@@ -3939,7 +4257,7 @@ mod tests {
         facts.routes.push(make_mount_fact("app", "/static", None));
         state.file_facts.insert(uri, facts);
 
-        let linked = build(&state, 1, &[], &[]);
+        let linked = build(&state, 1, &[], Path::new(""), &[]);
         assert!(
             !linked.route_names.contains_key("StaticFiles"),
             "unnamed mount handler_name should NOT appear in route_names"
@@ -3967,7 +4285,7 @@ mod tests {
         std::fs::create_dir(root.join("emails")).unwrap();
         std::fs::write(root.join("emails").join("welcome.html"), "").unwrap();
 
-        let index = build_template_index(std::slice::from_ref(&root));
+        let index = TemplateScans::default().index(std::slice::from_ref(&root));
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(index.contains_key("index.html"));
@@ -3981,7 +4299,7 @@ mod tests {
         std::fs::write(root1.join("base.html"), "root1").unwrap();
         std::fs::write(root2.join("base.html"), "root2").unwrap();
 
-        let index = build_template_index(&[root1.clone(), root2.clone()]);
+        let index = TemplateScans::default().index(&[root1.clone(), root2.clone()]);
         let _ = std::fs::remove_dir_all(&root1);
         let _ = std::fs::remove_dir_all(&root2);
 
@@ -3997,13 +4315,13 @@ mod tests {
     #[test]
     fn template_index_nonexistent_root_skipped() {
         let missing = std::path::PathBuf::from("/tmp/fastapi-lsp-missing-tpl-dir-xyz");
-        let index = build_template_index(&[missing]);
+        let index = TemplateScans::default().index(&[missing]);
         assert!(index.is_empty());
     }
 
     #[test]
     fn template_index_empty_when_no_roots() {
-        let index = build_template_index(&[]);
+        let index = TemplateScans::default().index(&[]);
         assert!(index.is_empty());
     }
 
@@ -4460,7 +4778,7 @@ mod link_semantics_tests {
         for f in files {
             state.file_facts.insert(f.uri.clone(), f);
         }
-        build(&state, 1, &[], &[])
+        build(&state, 1, &[], Path::new(""), &[])
     }
 
     /// Records of `handler`, in ordinal order.
@@ -4818,7 +5136,12 @@ mod link_semantics_tests {
         f.template_envs.push(TemplateEnvDecl {
             dir_exprs: vec![
                 TemplateDir::Literal("app/templates".into()),
-                TemplateDir::Literal("/abs/tpl".into()),
+                TemplateDir::Literal("/ws/abs/tpl".into()),
+                TemplateDir::FileRelative("../ws/shared/tpl".into()),
+                // Outside the workspace, `/` and `..` escapes are dropped.
+                TemplateDir::Literal("/usr/lib".into()),
+                TemplateDir::Literal("/".into()),
+                TemplateDir::Literal("../../etc".into()),
                 TemplateDir::FileRelative("../shared/tpl".into()),
                 TemplateDir::Unresolved,
             ],
@@ -4834,8 +5157,8 @@ mod link_semantics_tests {
             effective_template_roots(&state, Path::new("/ws"), &configured),
             vec![
                 PathBuf::from("/ws/app/templates"),
-                PathBuf::from("/abs/tpl"),
-                PathBuf::from("/shared/tpl"),
+                PathBuf::from("/ws/abs/tpl"),
+                PathBuf::from("/ws/shared/tpl"),
                 PathBuf::from("/ws/templates"),
             ]
         );
@@ -5243,7 +5566,7 @@ mod parsed_link_tests {
             );
             state.file_facts.insert(u, facts);
         }
-        build(&state, 1, &[], &[])
+        build(&state, 1, &[], Path::new(""), &[])
     }
 
     fn records<'a>(linked: &'a Linked, file: &str) -> Vec<&'a RouteRecord> {
@@ -5262,6 +5585,66 @@ mod parsed_link_tests {
             ResolvedPath::Resolved(p) => p,
             ResolvedPath::Unresolved => "<unresolved>",
         }
+    }
+
+    #[test]
+    fn factory_built_sub_app_mount_prefixes_its_routes() {
+        let linked = link_sources(&[(
+            "main.py",
+            "from fastapi import FastAPI\n\
+def build_sub():\n    sub = FastAPI()\n    @sub.get(\"/hi\")\n    def hi(): ...\n    return sub\n\
+app = FastAPI()\napp.mount(\"/sub\", build_sub())\n",
+        )]);
+        let hi = records(&linked, "main.py")
+            .into_iter()
+            .find(|r| r.name == "hi")
+            .expect("hi route");
+        assert_eq!(path(hi), "/sub/hi");
+    }
+
+    #[test]
+    fn factory_mount_via_import_and_named_mount() {
+        let linked = link_sources(&[
+            (
+                "pkg/factory.py",
+                "from fastapi import FastAPI\n\
+def make():\n    s = FastAPI()\n    @s.get(\"/x\")\n    def x(): ...\n    return s\n",
+            ),
+            (
+                "main.py",
+                "from fastapi import FastAPI\nfrom pkg.factory import make\napp = FastAPI()\napp.mount(\"/m\", make(), name=\"m\")\n",
+            ),
+        ]);
+        let x = records(&linked, "factory.py");
+        assert_eq!(path(x[0]), "/m/x");
+    }
+
+    #[test]
+    fn include_router_parameter_does_not_bind_to_same_named_import() {
+        let linked = link_sources(&[
+            (
+                "a.py",
+                "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/a\")\n@router.get(\"/x\")\ndef x(): ...\n",
+            ),
+            (
+                "main.py",
+                "from fastapi import FastAPI\nfrom a import router\napp = FastAPI()\ndef register(router):\n    app.include_router(router, prefix=\"/param\")\n",
+            ),
+        ]);
+        let x = records(&linked, "a.py");
+        assert_eq!(path(x[0]), "<unresolved>", "{}", path(x[0]));
+        assert!(linked.has_dynamic_include);
+    }
+
+    #[test]
+    fn stacked_decorators_register_bottom_first() {
+        let linked = link_sources(&[(
+            "main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get(\"/s/new\")\n@app.get(\"/s/{x}\")\ndef f(x=None): ...\n",
+        )]);
+        let recs = records(&linked, "main.py");
+        let order: Vec<&str> = recs.iter().map(|r| path(r)).collect();
+        assert_eq!(order, ["/s/{x}", "/s/new"]);
     }
 
     const ROUTER_SRC: &str = "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get(\"/me\")\ndef me(): ...\n";

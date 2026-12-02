@@ -296,7 +296,33 @@ pub fn apply_fixes_to_file(path: &Path, edits: &[(Range, String)]) -> std::io::R
     if crate::parsing::parse_file(&out).root_node().has_error() {
         return Err(invalid("fix would produce invalid Python".to_owned()));
     }
-    std::fs::write(path, &out)
+    write_atomic(path, &out)
+}
+
+/// Replace `path` with `bytes` via a temp file in the same directory and a rename, keeping
+/// the original permissions; an interrupted write never leaves a truncated file.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path has no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.fastapi-lsp-{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(std::fs::metadata(path)?.permissions())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -477,5 +503,27 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "def foo(bar):\n    pass\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_keeps_permissions_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.py");
+        std::fs::write(&path, b"def foo(bar):\n    pass\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let r = Range {
+            start: Position::new(0, 8),
+            end: Position::new(0, 11),
+        };
+        apply_fixes_to_file(&path, &[(r, "baz".to_owned())]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
     }
 }

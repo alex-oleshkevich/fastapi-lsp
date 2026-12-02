@@ -65,7 +65,12 @@ fn remap(remaps: &[Remap], name: &str) -> Option<String> {
 /// Rewrite template names (`TemplateResponse("x.html")`, `get_template(..)`,
 /// `{% extends/include/import/from "x.html" %}`) affected by renaming template files.
 pub fn will_rename_files(state: &WorkspaceState, renames: &[(Uri, Uri)]) -> Option<WorkspaceEdit> {
-    let roots = state.config.try_read().ok()?.template_roots.clone();
+    let mut roots = state.linked.load().template_roots.clone();
+    for r in state.config.try_read().ok()?.template_roots.iter() {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
     let remaps: Vec<Remap> = renames
         .iter()
         .filter_map(|(old, new)| Remap::new(&roots, old, new))

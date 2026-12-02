@@ -2,11 +2,12 @@
 /// dependency_overrides assignments. Covers REQ-DI-01, REQ-DI-05.
 use tree_sitter::{Node, Tree};
 
+use super::MAX_AST_DEPTH;
 use crate::state::{DepDef, DepRef, FileFacts, NodeId, OverrideSite, range_from_node};
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
     let root = tree.root_node();
-    walk(src, root, None, facts, enc);
+    walk(src, root, None, facts, enc, 0);
 }
 
 fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
@@ -19,7 +20,11 @@ fn walk(
     current_func: Option<(String, NodeId)>,
     facts: &mut FileFacts,
     enc: crate::offset::Encoding,
+    depth: usize,
 ) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
     let child_func: Option<(String, NodeId)> = match node.kind() {
         // A `decorated_definition` wraps the inner `function_definition`; handle once here.
         "decorated_definition" => extract_func_def(src, node, facts, enc),
@@ -59,7 +64,7 @@ fn walk(
     };
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk(src, child, child_func.clone(), facts, enc);
+        walk(src, child, child_func.clone(), facts, enc, depth + 1);
     }
 }
 
@@ -213,20 +218,23 @@ fn body_has_yield(func_node: Node<'_>) -> bool {
 }
 
 fn node_contains_yield(node: Node<'_>) -> bool {
-    match node.kind() {
-        "yield" | "yield_statement" => return true,
-        // Stop at nested function scopes — a yield there doesn't make the
-        // outer function a generator.
-        "function_definition" | "decorated_definition" => return false,
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if node_contains_yield(child) {
-            return true;
+    let mut found = false;
+    super::walk_preorder(node, |n| {
+        if found {
+            return false;
         }
-    }
-    false
+        match n.kind() {
+            "yield" | "yield_statement" => {
+                found = true;
+                false
+            }
+            // Stop at nested function scopes: a yield there doesn't make the
+            // outer function a generator.
+            "function_definition" | "decorated_definition" if n.id() != node.id() => false,
+            _ => true,
+        }
+    });
+    found
 }
 
 // ── Depends() call sites ──────────────────────────────────────────────────────
@@ -344,19 +352,29 @@ fn dotted_name(src: &[u8], node: Node<'_>) -> String {
     parts.join(".")
 }
 
+/// Dotted parts of a `a.b.c` chain, iteratively (chains can be thousands of links long).
 fn collect_dotted<'a>(src: &'a [u8], node: Node<'_>, parts: &mut Vec<&'a str>) {
-    match node.kind() {
-        "identifier" => parts.push(node_text(src, node)),
-        "attribute" => {
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_dotted(src, obj, parts);
+    let mut attrs: Vec<&'a str> = vec![];
+    let mut cur = node;
+    loop {
+        match cur.kind() {
+            "identifier" => {
+                parts.push(node_text(src, cur));
+                break;
             }
-            if let Some(attr) = node.child_by_field_name("attribute") {
-                parts.push(node_text(src, attr));
+            "attribute" => {
+                if let Some(attr) = cur.child_by_field_name("attribute") {
+                    attrs.push(node_text(src, attr));
+                }
+                match cur.child_by_field_name("object") {
+                    Some(obj) => cur = obj,
+                    None => break,
+                }
             }
+            _ => break,
         }
-        _ => {}
     }
+    parts.extend(attrs.into_iter().rev());
 }
 
 // ── dependency_overrides ──────────────────────────────────────────────────────

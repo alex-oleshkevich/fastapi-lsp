@@ -2,24 +2,19 @@
 /// These are the primary consumer of the route_names index (REQ-ROUTE-11).
 use tree_sitter::{Node, Tree};
 
-use super::unquote;
+use super::{unquote, walk_preorder};
 use crate::state::{FileFacts, UrlForSite, range_from_node};
 use tower_lsp_server::ls_types::{Position, Range};
 
 const URL_FOR_METHODS: &[&str] = &["url_for", "url_path_for"];
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    walk(src, tree.root_node(), facts, enc);
-}
-
-fn walk(src: &[u8], node: Node<'_>, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    if node.kind() == "call" {
-        extract_call(src, node, facts, enc);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(src, child, facts, enc);
-    }
+    walk_preorder(tree.root_node(), |node| {
+        if node.kind() == "call" {
+            extract_call(src, node, facts, enc);
+        }
+        true
+    });
 }
 
 fn extract_call(src: &[u8], call: Node<'_>, facts: &mut FileFacts, enc: crate::offset::Encoding) {

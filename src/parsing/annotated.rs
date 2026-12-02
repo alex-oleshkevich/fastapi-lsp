@@ -1,5 +1,6 @@
 use tree_sitter::{Node, Tree};
 
+use super::MAX_AST_DEPTH;
 use crate::state::{AnnotatedParam, FileFacts, PlainTypedParam, range_from_node};
 
 fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
@@ -8,7 +9,7 @@ fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
     let aliases = annotated_aliases(src, tree.root_node());
-    walk(src, tree.root_node(), facts, enc, false, &aliases);
+    walk(src, tree.root_node(), facts, enc, false, &aliases, 0);
 }
 
 /// `nested`: true when inside a function or class body — module-level alias extraction is skipped.
@@ -19,7 +20,11 @@ fn walk(
     enc: crate::offset::Encoding,
     nested: bool,
     aliases: &[String],
+    depth: usize,
 ) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
     match node.kind() {
         "function_definition" => {
             let func_name = node
@@ -32,7 +37,7 @@ fn walk(
             // Recurse into nested body — functions defined inside functions still have params.
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk(src, child, facts, enc, true, aliases);
+                walk(src, child, facts, enc, true, aliases, depth + 1);
             }
             return;
         }
@@ -41,7 +46,7 @@ fn walk(
             // so class-level assignments are not captured as module dep-type aliases.
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk(src, child, facts, enc, true, aliases);
+                walk(src, child, facts, enc, true, aliases, depth + 1);
             }
             return;
         }
@@ -56,7 +61,7 @@ fn walk(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk(src, child, facts, enc, nested, aliases);
+        walk(src, child, facts, enc, nested, aliases, depth + 1);
     }
 }
 
@@ -366,19 +371,22 @@ fn try_extract_dep_type_alias(src: &[u8], node: Node<'_>) -> Option<(String, Str
         return None;
     }
 
-    let dep_fn = find_depends_arg_in_subtree(src, rhs)?;
+    let dep_fn = find_depends_arg_in_subtree(src, rhs, 0)?;
     Some((alias_name, dep_fn))
 }
 
 /// Walk all descendants of `node` looking for a `Depends(fn)` call.
 /// Returns the first positional argument text when found.
-fn find_depends_arg_in_subtree(src: &[u8], node: Node<'_>) -> Option<String> {
+fn find_depends_arg_in_subtree(src: &[u8], node: Node<'_>, depth: usize) -> Option<String> {
     if is_depends_call(src, node) {
         return extract_depends_first_arg(src, node);
     }
+    if depth >= MAX_AST_DEPTH {
+        return None;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if let Some(found) = find_depends_arg_in_subtree(src, child) {
+        if let Some(found) = find_depends_arg_in_subtree(src, child, depth + 1) {
             return Some(found);
         }
     }

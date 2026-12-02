@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use tree_sitter::{Node, Tree};
 
-use super::unquote;
+use super::{unquote, walk_preorder};
 use crate::state::{ClientCall, FStringSegment, FileFacts, Method, range_from_node};
 use tower_lsp_server::ls_types::{Position, Range};
 
@@ -41,40 +41,40 @@ pub fn extract(
 
 // ── Pass 1: discover test-client variable names ───────────────────────────────
 
-fn collect_client_bindings(src: &[u8], node: Node<'_>, names: &mut HashSet<String>) {
-    match node.kind() {
-        "assignment" => {
-            if let (Some(lhs), Some(rhs)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            ) && lhs.kind() == "identifier"
-                && is_test_client_ctor(src, rhs)
-            {
-                names.insert(node_text(src, lhs).to_owned());
-            }
-        }
-        // `with TestClient(app) as tc:` / `async with AsyncClient(...) as ac:`
-        "as_pattern" => {
-            if let (Some(ctor), Some(alias)) = (node.child(0), node.child_by_field_name("alias"))
-                && is_test_client_ctor(src, ctor)
-            {
-                let target = if alias.kind() == "identifier" {
-                    Some(alias)
-                } else {
-                    alias.child(0).filter(|c| c.kind() == "identifier")
-                };
-                if let Some(target) = target {
-                    names.insert(node_text(src, target).to_owned());
+fn collect_client_bindings(src: &[u8], root: Node<'_>, names: &mut HashSet<String>) {
+    walk_preorder(root, |node| {
+        match node.kind() {
+            "assignment" => {
+                if let (Some(lhs), Some(rhs)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) && lhs.kind() == "identifier"
+                    && is_test_client_ctor(src, rhs)
+                {
+                    names.insert(node_text(src, lhs).to_owned());
                 }
             }
+            // `with TestClient(app) as tc:` / `async with AsyncClient(...) as ac:`
+            "as_pattern" => {
+                if let (Some(ctor), Some(alias)) =
+                    (node.child(0), node.child_by_field_name("alias"))
+                    && is_test_client_ctor(src, ctor)
+                {
+                    let target = if alias.kind() == "identifier" {
+                        Some(alias)
+                    } else {
+                        alias.child(0).filter(|c| c.kind() == "identifier")
+                    };
+                    if let Some(target) = target {
+                        names.insert(node_text(src, target).to_owned());
+                    }
+                }
+            }
+            "typed_parameter" => collect_typed_param_client(src, node, names),
+            _ => {}
         }
-        "typed_parameter" => collect_typed_param_client(src, node, names),
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_client_bindings(src, child, names);
-    }
+        true
+    });
 }
 
 /// Detect `param_name: SomeClientType` in function signatures and add `param_name` to names.
@@ -156,20 +156,19 @@ fn is_test_client_ctor(src: &[u8], node: Node<'_>) -> bool {
 
 fn collect_http_calls(
     src: &[u8],
-    node: Node<'_>,
+    root: Node<'_>,
     client_names: &HashSet<String>,
     facts: &mut FileFacts,
     enc: crate::offset::Encoding,
 ) {
-    if node.kind() == "call"
-        && let Some(call) = extract_http_call(src, node, client_names, enc)
-    {
-        facts.client_calls.push(call);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_http_calls(src, child, client_names, facts, enc);
-    }
+    walk_preorder(root, |node| {
+        if node.kind() == "call"
+            && let Some(call) = extract_http_call(src, node, client_names, enc)
+        {
+            facts.client_calls.push(call);
+        }
+        true
+    });
 }
 
 fn extract_http_call(
@@ -508,27 +507,32 @@ fn concat_string_operands(
     }
 }
 
+/// Flatten a `+` chain (`((a + b) + c)`, in operand order) without recursion: chains of
+/// thousands of terms must not overflow the stack.
 fn collect_plus_parts(src: &[u8], node: Node<'_>, buf: &mut String, all_literal: &mut bool) {
-    // Recursively walk left-associative + chains: ((a + b) + c) etc.
-    if node.kind() == "binary_operator" {
-        let op = {
-            let mut c = node.walk();
-            node.children(&mut c).find(|n| !n.is_named())
-        };
-        if op.map(|n| node_text(src, n)) == Some("+") {
-            if let Some(left) = node.child_by_field_name("left") {
-                collect_plus_parts(src, left, buf, all_literal);
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "binary_operator" {
+            let op = {
+                let mut c = node.walk();
+                node.children(&mut c).find(|n| !n.is_named())
+            };
+            if op.map(|n| node_text(src, n)) == Some("+") {
+                // Pushed right first so the left operand is flattened first.
+                if let Some(right) = node.child_by_field_name("right") {
+                    pending.push(right);
+                }
+                if let Some(left) = node.child_by_field_name("left") {
+                    pending.push(left);
+                }
+                continue;
             }
-            if let Some(right) = node.child_by_field_name("right") {
-                collect_plus_parts(src, right, buf, all_literal);
-            }
-            return;
         }
-    }
-    if node.kind() == "string" {
-        buf.push_str(&string_flat_content(src, node));
-    } else {
-        *all_literal = false;
+        if node.kind() == "string" {
+            buf.push_str(&string_flat_content(src, node));
+        } else {
+            *all_literal = false;
+        }
     }
 }
 

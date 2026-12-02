@@ -629,3 +629,184 @@ async def test_dash_suffixed_env_files_are_indexed(client, tmp_path):
         lambda d: d is not None
         and not [x for x in d if x.code == "env/undefined-key" and "BAR" in x.message],
     )
+
+
+# ── (21) requests stay prompt while large files reindex (F4S-1) ───────────────
+
+# Routes per big buffer: each reindex must outlast the hovers below.
+BIG_ROUTES = 20000
+
+
+def _big_app(routes: int) -> str:
+    return APP_HEADER + "".join(
+        f"@app.get('/r{i}/{{x}}')\nasync def h{i}(x: int):\n    return {{'a': [1, 2, 3], 'b': {i}}}\n\n"
+        for i in range(routes)
+    )
+
+
+async def test_requests_answer_promptly_while_large_files_reindex(client, tmp_path):
+    small = tmp_path / "small.py"
+    write_project(tmp_path, {"small.py": ROUTE_FIXED, "pyproject.toml": ""})
+    await init_session(client, tmp_path)
+    small_uri = open_text(client, small)
+    await wait_for_diagnostics(client, small_uri)
+    big = _big_app(BIG_ROUTES)
+    # Buffers only: nothing on disk, so the scan never reads them.
+    uris = [_open_uri(client, (tmp_path / f"b{i}.py").as_uri(), big) for i in range(3)]
+    await eventually(
+        lambda: [client.diagnostics.get(u) for u in uris],
+        lambda ds: all(d is not None for d in ds),
+        timeout=120,
+    )
+
+    async def hover_seconds() -> float:
+        started = time.monotonic()
+        await client.text_document_hover_async(types.HoverParams(
+            text_document=types.TextDocumentIdentifier(uri=small_uri),
+            position=types.Position(2, 5),
+        ))
+        return time.monotonic() - started
+
+    # Each edit adds a finding, so a buffer's reindex is visible once it is published.
+    broken = big + "@app.get('/zz/{q}')\ndef zz():\n    pass\n"
+    for u in uris:
+        change_text(client, u, 2, (broken,))
+    latencies = [await hover_seconds() for _ in range(6)]
+    reindexed = [u for u in uris if _has(client.diagnostics.get(u) or [], "route/param-missing-arg")]
+    assert not reindexed, "the reindexes finished before the hovers; the test needs bigger buffers"
+    assert max(latencies) < 1.0, f"hover latencies during 3 reindexes: {latencies}"
+
+
+# ── (22) a bogus Content-Length ends the session instead of aborting (F4S-5) ──
+
+async def test_oversized_content_length_ends_the_session_cleanly():
+    proc = await asyncio.create_subprocess_exec(
+        str(SERVER_BIN),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stderr is not None
+    proc.stdin.write(b"Content-Length: 1099511627776\r\n\r\n{")
+    await proc.stdin.drain()
+    rc = await asyncio.wait_for(proc.wait(), 10)
+    err = await proc.stderr.read()
+    # Before: SIGABRT on the 1 TiB allocation (rc -6).
+    assert rc == 1, (rc, err[-500:])
+    assert b"exceeds" in err, err[-500:]
+
+
+# ── (23) a ?query view of a file is not the file (F4S-6) ──────────────────────
+
+async def test_query_uri_views_do_not_replace_the_open_document(client, tmp_path):
+    def route(path: str) -> str:
+        return APP_HEADER + f"@app.get('/{path}')\ndef handler():\n    pass\n"
+
+    main = tmp_path / "m.py"
+    write_project(tmp_path, {"m.py": route("disk"), "pyproject.toml": ""})
+    await init_session(client, tmp_path)
+    uri = open_text(client, main, route("new"))  # unsaved buffer
+    await wait_for_diagnostics(client, uri)
+    view = uri + "?ref=HEAD~1"  # a diff / history view of the same file
+    _open_uri(client, view, route("old"))
+    client.text_document_did_close(
+        types.DidCloseTextDocumentParams(text_document=types.TextDocumentIdentifier(uri=view))
+    )
+    # The buffer is still open: an incremental edit applies to its text, not the disk's.
+    change_text(client, uri, 2, (rng(2, 14, 2, 14), "er"))
+
+    async def route_paths() -> list[str]:
+        syms = await workspace_symbols(client)
+        return sorted(s.name.split(" · ")[0] for s in syms if symbol_uri(s).startswith(uri))
+
+    await eventually(route_paths, lambda r: r == ["GET /newer"])
+
+
+# ── (24) watched events for files the scan skips (F4S-7) ──────────────────────
+
+async def test_watched_events_for_unindexed_files_are_ignored(client, tmp_path):
+    router = APP_HEADER + "@app.get('/txt')\ndef txt():\n    pass\n"
+    write_project(tmp_path, {
+        "main.py": ROUTE_FIXED,
+        "notes.txt": router,
+        ".envrc": router,
+        "pyproject.toml": "",
+    })
+    await init_session(client, tmp_path)
+    await eventually(lambda: workspace_symbols(client), lambda s: any("/items" in x.name for x in s))
+    write_project(tmp_path, {"extra.py": APP_HEADER + "@app.get('/extra')\ndef extra():\n    pass\n"})
+    client.workspace_did_change_watched_files(types.DidChangeWatchedFilesParams(changes=[
+        types.FileEvent(uri=(tmp_path / "notes.txt").as_uri(), type=types.FileChangeType.Changed),
+        types.FileEvent(uri=(tmp_path / ".envrc").as_uri(), type=types.FileChangeType.Created),
+        # Handled after the two above: once it is indexed, they were processed.
+        types.FileEvent(uri=(tmp_path / "extra.py").as_uri(), type=types.FileChangeType.Created),
+    ]))
+    syms = await eventually(
+        lambda: workspace_symbols(client), lambda s: any("/extra" in x.name for x in s)
+    )
+    assert not [symbol_uri(s) for s in syms if "/txt" in s.name]
+
+
+# ── (25) didChange for a document that was never opened (F4S-12) ──────────────
+
+async def test_change_for_unopened_document_is_ignored(client, tmp_path):
+    write_project(tmp_path, {"main.py": ROUTE_MISSING_ARG, "other.py": ROUTE_FIXED, "pyproject.toml": ""})
+    await init_session(client, tmp_path)
+    main_uri = (tmp_path / "main.py").as_uri()
+    await eventually(
+        lambda: client.diagnostics.get(main_uri),
+        lambda d: d is not None and _has(d, "route/param-missing-arg"),
+    )
+    change_text(client, main_uri, 2, (ROUTE_FIXED,))
+    other_uri = open_text(client, tmp_path / "other.py")
+    await wait_for_diagnostics(client, other_uri)
+    await settle(client)
+    assert _has(_last_published(client)[main_uri], "route/param-missing-arg")
+
+
+# ── (26) native watcher and directory renames (F4S-4) ─────────────────────────
+
+async def test_native_watcher_follows_directory_renames(client, tmp_path):
+    write_project(tmp_path, {
+        "main.py": APP_HEADER,
+        "pkg/routes.py": "from main import app\n@app.get('/moved')\ndef moved(): pass\n",
+        "pyproject.toml": "",
+    })
+    await init_session(client, tmp_path)  # no dynamic registration: the server watches itself
+
+    async def moved_in() -> list[str]:
+        syms = await workspace_symbols(client)
+        return [unquote(symbol_uri(s)) for s in syms if "/moved" in s.name]
+
+    old, new = tmp_path / "pkg", tmp_path / "pkg2"
+    await eventually(moved_in, lambda u: u == [unquote((old / "routes.py").as_uri())])
+    old.rename(new)
+    await eventually(moved_in, lambda u: u == [unquote((new / "routes.py").as_uri())])
+
+
+# ── (27) a swapped workspace folder brings its own config (F4S-3) ─────────────
+
+async def test_swapped_workspace_folder_uses_its_own_config(client, tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    write_project(a, {"main.py": ROUTE_MISSING_ARG})
+    write_project(b, {"main.py": ROUTE_MISSING_ARG, "fastapi-lsp.toml": "[features]\ndiagnostics = false\n"})
+    await init_session(client, a)
+    a_uri = open_text(client, a / "main.py")
+    await eventually(
+        lambda: client.diagnostics.get(a_uri),
+        lambda d: d is not None and _has(d, "route/param-missing-arg"),
+    )
+    client.workspace_did_change_workspace_folders(types.DidChangeWorkspaceFoldersParams(
+        event=types.WorkspaceFoldersChangeEvent(
+            added=[types.WorkspaceFolder(uri=b.as_uri(), name="b")],
+            removed=[types.WorkspaceFolder(uri=a.as_uri(), name="a")],
+        )
+    ))
+    b_uri = (b / "main.py").as_uri()
+    await eventually(
+        lambda: workspace_symbols(client), lambda s: any(symbol_uri(x) == b_uri for x in s)
+    )
+    open_text(client, b / "main.py")
+    await eventually(lambda: client.diagnostics.get(b_uri), lambda d: d is not None)
+    await settle(client)
+    assert not _last_published(client)[b_uri], "b's config turns diagnostics off"

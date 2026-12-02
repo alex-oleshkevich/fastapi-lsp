@@ -2,6 +2,7 @@
 use tower_lsp_server::ls_types::Uri;
 use tree_sitter::{Node, Tree};
 
+use super::walk_preorder;
 use crate::state::{FileFacts, MiddlewareCall, MwClassDecl, MwKwarg, MwSource, range_from_node};
 
 /// Stock Starlette/FastAPI middleware kwargs with detail strings (REQ-MW-03).
@@ -47,23 +48,16 @@ pub static STOCK_MIDDLEWARE: &[(&str, &[(&str, &str)])] = &[
 ];
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        walk(src, child, facts, enc);
-    }
-}
-
-fn walk(src: &[u8], node: Node<'_>, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    match node.kind() {
+    walk_preorder(tree.root_node(), |node| match node.kind() {
         "class_definition" => {
             extract_mw_class(src, node, facts, enc);
-            // Still recurse in case there are nested classes (unusual but valid)
-            recurse(src, node, facts, enc);
+            // Still descend: nested classes are unusual but valid.
+            true
         }
         "decorated_definition" => {
             extract_mw_decorator(src, node, facts, enc);
-            // Don't recurse into decorated function bodies
+            // Don't descend into decorated function bodies
+            false
         }
         "expression_statement" => {
             if let Some(inner) = node.child(0)
@@ -71,21 +65,14 @@ fn walk(src: &[u8], node: Node<'_>, facts: &mut FileFacts, enc: crate::offset::E
             {
                 extract_mw_call(src, inner, facts, enc);
             }
-            recurse(src, node, facts, enc);
+            true
         }
         "assignment" => {
             extract_from_app_constructor(src, node, facts, enc);
-            recurse(src, node, facts, enc);
+            true
         }
-        _ => recurse(src, node, facts, enc),
-    }
-}
-
-fn recurse(src: &[u8], node: Node<'_>, facts: &mut FileFacts, enc: crate::offset::Encoding) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(src, child, facts, enc);
-    }
+        _ => true,
+    });
 }
 
 // ── `app.add_middleware(ClassName, ...)` ─────────────────────────────────────

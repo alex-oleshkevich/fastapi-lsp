@@ -45,6 +45,15 @@ pub struct FileFacts {
     /// scope name (same format as `RouterDecl::scope`). Never merged into the module-level
     /// maps above: two functions may bind one name to different modules.
     pub scoped_imports: HashMap<String, ScopedImports>,
+    /// Type names a route handler's `response_model=` (or, absent that, `-> T`) refers to,
+    /// generics unwrapped (`list[Mdl]`, `Optional[Mdl]`, `A | None`). Builtins, typing
+    /// helpers, `*Response` classes and local classes with bases or decorators (Enum,
+    /// NamedTuple, TypedDict, dataclasses) are already dropped. One entry per decorated
+    /// function with a `response_model=` kwarg or a return annotation.
+    pub response_type_sites: Vec<ResponseTypeSite>,
+    /// Parameter names of each function, keyed like `scoped_imports`. A parameter shadows a
+    /// same-named module-level import inside that function.
+    pub scope_params: HashMap<String, std::collections::HashSet<String>>,
     /// `name = callee(...)` where `callee` is an imported name that reads like an app/router
     /// class or factory. Only the linker can tell whether the import reaches a workspace
     /// class/factory that builds one; confirmed ones become declarations there.
@@ -118,6 +127,8 @@ impl FileFacts {
             imported_from: HashMap::new(),
             import_alias_originals: HashMap::new(),
             scoped_imports: HashMap::new(),
+            scope_params: HashMap::new(),
+            response_type_sites: vec![],
             pending_decls: vec![],
             ctor_defs: HashMap::new(),
             class_scopes: std::collections::HashSet::new(),
@@ -273,6 +284,9 @@ pub struct IncludeCall {
     pub mount_name: Option<String>,
     /// Enclosing function name when the call is inside a function; `None` at module level.
     pub scope: Option<String>,
+    /// Synthesized by the linker from a terminal `mount(path, factory())`; dropped silently
+    /// when the factory cannot be pinned to a workspace app.
+    pub from_factory_call: bool,
     /// Prefix expression the parser could not fold alone because it names imported constants
     /// (`f"{API}/v1"`, `API + "/v1"`); the linker resolves the names across files.
     pub prefix_parts: Option<Vec<PrefixPart>>,
@@ -314,6 +328,23 @@ pub struct ParamMarker {
     pub range: Range,
 }
 
+/// See [`FileFacts::response_type_sites`].
+#[derive(Debug, Clone)]
+pub struct ResponseTypeSite {
+    /// `RouteFact::handler_range` of the decorated function.
+    pub handler_range: Range,
+    pub names: Vec<ResponseTypeName>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponseTypeName {
+    /// Last segment (`Book` of `schemas.Book`).
+    pub name: String,
+    /// Dotted module part of a qualified name (`schemas`), if any.
+    pub qualifier: Option<String>,
+    pub range: Range,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RouteFact {
     pub handler_name: String,
@@ -333,6 +364,9 @@ pub struct RouteFact {
     pub status_code: Option<u16>,
     pub dependencies: Vec<String>,
     pub route_name: Option<String>,
+    /// For a terminal `mount(path, callee(...))`: the callee expression text. The linker
+    /// binds it to a workspace factory's app so the mount prefix reaches its routes.
+    pub mount_callee: Option<String>,
     /// Source range of the `name=` kwarg string literal in the route decorator.
     pub route_name_range: Option<Range>,
     pub handler_params: Vec<String>,
@@ -460,6 +494,18 @@ impl TemplateEnvDecl {
     pub fn dirs_resolved(&self) -> bool {
         !self.dir_exprs.is_empty() && !self.dir_exprs.contains(&TemplateDir::Unresolved)
     }
+}
+
+/// The template files one environment can load, resolved at link time.
+#[derive(Debug, Clone, Default)]
+pub struct TemplateEnvIndex {
+    /// Absolute loader roots in precedence order (safe code-derived, then configured).
+    pub roots: Vec<std::path::PathBuf>,
+    /// True when every loader directory is statically known and safe to scan, so a miss
+    /// in `index` proves a template absent.
+    pub resolved: bool,
+    /// Root-relative path → file URI.
+    pub index: HashMap<String, Uri>,
 }
 
 #[derive(Debug, Clone)]
@@ -835,6 +881,11 @@ pub struct Linked {
     /// Maps each cycle-member `NodeId` to the ordered cycle it belongs to (REQ-DI-04).
     pub dep_cycle_map: HashMap<NodeId, Vec<NodeId>>,
     pub template_index: HashMap<String, Uri>,
+    /// Per template environment `(declaring file, variable name)`: the roots and files that
+    /// env really loads from. A ref bound to an env is checked only against this.
+    pub template_envs: HashMap<(Uri, String), TemplateEnvIndex>,
+    /// Every effective template root (safe code-derived roots first, then configured).
+    pub template_roots: Vec<std::path::PathBuf>,
     pub model_index: HashMap<String, Vec<ModelRecord>>,
     pub env_index: HashMap<String, EnvEntry>,
     /// Keys present in any of the configured `settings_env_files`.

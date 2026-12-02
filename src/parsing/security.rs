@@ -3,7 +3,7 @@ use tower_lsp_server::ls_types::Range;
 /// from calls to recognized OAuth2 classes (OAuth2PasswordBearer, etc.).
 use tree_sitter::{Node, Tree};
 
-use super::unquote;
+use super::{unquote, walk_preorder};
 use crate::offset::{Encoding, offset_to_position};
 use crate::state::{FileFacts, SecuritySchemeSite, range_from_node};
 
@@ -16,17 +16,12 @@ const OAUTH2_CLASSES: &[&str] = &[
 const TOKEN_URL_KWARGS: &[&str] = &["tokenUrl", "authorizationUrl"];
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: Encoding) {
-    walk(src, tree.root_node(), facts, enc);
-}
-
-fn walk(src: &[u8], node: Node<'_>, facts: &mut FileFacts, enc: Encoding) {
-    if node.kind() == "call" {
-        extract_call(src, node, facts, enc);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(src, child, facts, enc);
-    }
+    walk_preorder(tree.root_node(), |node| {
+        if node.kind() == "call" {
+            extract_call(src, node, facts, enc);
+        }
+        true
+    });
 }
 
 fn extract_call(src: &[u8], call: Node<'_>, facts: &mut FileFacts, enc: Encoding) {

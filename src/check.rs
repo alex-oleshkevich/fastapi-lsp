@@ -161,17 +161,60 @@ async fn analyze(
     only_codes: &[String],
     ignore_codes: &[String],
 ) -> (Arc<WorkspaceState>, Vec<(String, Diagnostic)>) {
+    analyze_capped(
+        root,
+        file_scope,
+        extra_files,
+        only_codes,
+        ignore_codes,
+        MAX_SCAN_FILES,
+    )
+    .await
+}
+
+/// `analyze` with an explicit bound on the number of files the root scan may visit.
+async fn analyze_capped(
+    root: &Path,
+    file_scope: Option<&HashSet<String>>,
+    extra_files: &[PathBuf],
+    only_codes: &[String],
+    ignore_codes: &[String],
+    max_files: usize,
+) -> (Arc<WorkspaceState>, Vec<(String, Diagnostic)>) {
     let cfg = config::load(root, None);
     let env_ignore = cfg.env_ignore.clone();
     let state = WorkspaceState::new(cfg);
     // Facts are extracted in UTF-8 by `scan`; keep the analysis encoding consistent.
     state.set_encoding(crate::offset::Encoding::Utf8);
 
-    scan(&state, root).await;
+    let within_cap = scan_capped(&state, root, max_files).await;
+    if !within_cap {
+        if extra_files.is_empty() {
+            eprintln!(
+                "warning: {} holds more than {max_files} files; scan stopped early and results are incomplete",
+                root.display()
+            );
+        } else {
+            // Analyse only the named files and the files they directly import.
+            eprintln!(
+                "warning: workspace root {} holds more than {max_files} files; analysing only the given files and their direct imports",
+                root.display()
+            );
+            state.file_facts.clear();
+            state.env_file_entries.clear();
+        }
+    }
     if !extra_files.is_empty() {
         let client_fixtures = state.config.read().await.client_fixtures.clone();
         for file in extra_files {
             index_path(&state, file, root, &client_fixtures);
+        }
+        if !within_cap {
+            for file in extra_files {
+                for dep in direct_import_files(&state, file, root) {
+                    index_path(&state, &dep, root, &client_fixtures);
+                }
+            }
         }
     }
     linking::relink(&state).await;
@@ -410,11 +453,77 @@ fn climb_root(path: &Path, home: Option<&Path>) -> PathBuf {
     dir.to_path_buf()
 }
 
+/// Most files a `check` root scan visits before it stops (a marker root such as a
+/// monorepo or a stray `.git` in a parent directory can be arbitrarily large).
+const MAX_SCAN_FILES: usize = 50_000;
+
 pub async fn scan(state: &Arc<WorkspaceState>, root: &std::path::Path) {
+    scan_capped(state, root, usize::MAX).await;
+}
+
+/// Python files that `file` imports from within `root` (one level, no recursion).
+fn direct_import_files(state: &WorkspaceState, file: &Path, root: &Path) -> Vec<PathBuf> {
+    let Some(uri) = crate::uri::path_to_uri(file) else {
+        return vec![];
+    };
+    let Some(facts) = state.file_facts.get(&uri) else {
+        return vec![];
+    };
+    let file_dir = file.parent().unwrap_or(root);
+    let mut out = BTreeSet::new();
+    for (name, module) in &facts.imported_from {
+        let dots = module.chars().take_while(|c| *c == '.').count();
+        let rel = module[dots..].replace('.', "/");
+        let mut bases: Vec<PathBuf> = vec![];
+        if dots > 0 {
+            bases.push(
+                file_dir
+                    .ancestors()
+                    .nth(dots - 1)
+                    .unwrap_or(file_dir)
+                    .to_path_buf(),
+            );
+        } else {
+            bases.push(root.to_path_buf());
+            bases.push(root.join("src"));
+            bases.push(file_dir.to_path_buf());
+        }
+        for base in bases {
+            let dir = if rel.is_empty() {
+                base
+            } else {
+                base.join(&rel)
+            };
+            let mut candidates = vec![
+                dir.join(format!("{name}.py")),
+                dir.join(name).join("__init__.py"),
+            ];
+            if !rel.is_empty() {
+                candidates.push(dir.with_extension("py"));
+                candidates.push(dir.join("__init__.py"));
+            }
+            out.extend(
+                candidates
+                    .into_iter()
+                    .filter(|c| c.is_file() && c.starts_with(root)),
+            );
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Scan `root` visiting at most `max_files` files; `false` means the cap was hit and the
+/// scan stopped early.
+async fn scan_capped(
+    state: &Arc<WorkspaceState>,
+    root: &std::path::Path,
+    max_files: usize,
+) -> bool {
     let (client_fixtures, scan_ignore) = {
         let cfg = state.config.read().await;
         (cfg.client_fixtures.clone(), cfg.scan_ignore.clone())
     };
+    let mut visited = 0usize;
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -426,8 +535,15 @@ pub async fn scan(state: &Arc<WorkspaceState>, root: &std::path::Path) {
         })
         .filter_map(|e| e.ok())
     {
+        if !entry.file_type().is_dir() {
+            visited += 1;
+            if visited > max_files {
+                return false;
+            }
+        }
         index_path(state, entry.path(), root, &client_fixtures);
     }
+    true
 }
 
 /// Index one `.py` or env file into `state`; other paths are ignored.
@@ -629,6 +745,40 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(parsed["code"].as_str().unwrap(), code_str(&d.code));
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_root_analyses_only_given_file_and_direct_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("pyproject.toml"), "").unwrap();
+        for i in 0..12 {
+            std::fs::write(root.join(format!("filler{i}.py")), "x = 1\n").unwrap();
+        }
+        std::fs::write(root.join("unrelated.py"), "y = 1\n").unwrap();
+        std::fs::write(root.join("helpers.py"), "def util(): ...\n").unwrap();
+        let main = root.join("main.py");
+        std::fs::write(&main, format!("from helpers import util\n{BAD_ROUTE}")).unwrap();
+        let scope: HashSet<String> = [crate::uri::path_to_uri(&main).unwrap().as_str().to_owned()]
+            .into_iter()
+            .collect();
+        let (state, diags) = analyze_capped(
+            &root,
+            Some(&scope),
+            std::slice::from_ref(&main),
+            &[],
+            &[],
+            5,
+        )
+        .await;
+        assert!(!diags.is_empty(), "{diags:?}");
+        let has = |name: &str| {
+            state
+                .file_facts
+                .contains_key(&crate::uri::path_to_uri(&root.join(name)).unwrap())
+        };
+        assert!(has("main.py") && has("helpers.py"));
+        assert!(!has("unrelated.py") && !has("filler0.py"));
     }
 
     const BAD_ROUTE: &str = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/items/{item_id}\")\ndef read(item_idd: str):\n    return item_idd\n";

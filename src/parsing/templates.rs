@@ -7,7 +7,7 @@ use tree_sitter::{Node, Tree};
 
 use tower_lsp_server::ls_types::{Position, Range};
 
-use super::unquote;
+use super::{unquote, walk_preorder};
 use crate::state::{
     FileFacts, TemplateDir, TemplateEnvDecl, TemplateRef, TemplateUrlForSite, range_from_node,
 };
@@ -17,9 +17,20 @@ const TEMPLATE_METHODS: &[&str] = &["TemplateResponse", "get_template"];
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
     let root = tree.root_node();
+    // Directories above the declaring file: `__file__`-relative `..` can climb this many
+    // levels before it would leave the filesystem root.
+    let dir_depth = facts
+        .uri
+        .path()
+        .as_str()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count()
+        .saturating_sub(1);
     let ctx = Ctx {
         src,
         consts: module_consts(src, root),
+        dir_depth,
     };
 
     // Pass 1: collect env var names (bound to Jinja2Templates / jinja2.Environment).
@@ -35,31 +46,65 @@ pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offse
 /// Evaluation context: the source and the module-level `NAME = <expr>` bindings.
 struct Ctx<'a, 't> {
     src: &'a [u8],
-    consts: HashMap<String, Node<'t>>,
+    /// `None` marks a name assigned more than once (or in a conditional branch): its
+    /// value is not statically known.
+    consts: HashMap<String, Option<Node<'t>>>,
+    dir_depth: usize,
+}
+
+impl<'t> Ctx<'_, 't> {
+    fn constant(&self, name: &str) -> Option<Node<'t>> {
+        self.consts.get(name).copied().flatten()
+    }
 }
 
 /// Maximum expression/constant indirection followed while evaluating a directory.
 const MAX_DEPTH: u32 = 8;
 
-fn module_consts<'t>(src: &[u8], root: Node<'t>) -> HashMap<String, Node<'t>> {
-    let mut consts = HashMap::new();
+fn module_consts<'t>(src: &[u8], root: Node<'t>) -> HashMap<String, Option<Node<'t>>> {
+    let mut consts: HashMap<String, Option<Node<'t>>> = HashMap::new();
     let mut cursor = root.walk();
     for stmt in root.children(&mut cursor) {
-        if stmt.kind() != "expression_statement" {
-            continue;
-        }
-        let Some(assign) = stmt.child(0) else {
-            continue;
-        };
-        if assign.kind() != "assignment" {
-            continue;
-        }
-        if let (Some(left), Some(right)) = (
-            assign.child_by_field_name("left"),
-            assign.child_by_field_name("right"),
-        ) && left.kind() == "identifier"
-        {
-            consts.insert(node_text(src, left).to_owned(), right);
+        match stmt.kind() {
+            "expression_statement" => {
+                let Some(assign) = stmt.child(0) else {
+                    continue;
+                };
+                let left = assign.child_by_field_name("left");
+                let Some(left) = left.filter(|l| l.kind() == "identifier") else {
+                    continue;
+                };
+                let name = node_text(src, left).to_owned();
+                match (assign.kind(), assign.child_by_field_name("right")) {
+                    ("assignment", Some(right)) => match consts.entry(name) {
+                        // Reassigned: no single value.
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            e.insert(None);
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(Some(right));
+                        }
+                    },
+                    ("assignment" | "augmented_assignment", _) => {
+                        consts.insert(name, None);
+                    }
+                    _ => {}
+                }
+            }
+            "function_definition" | "class_definition" | "decorated_definition" => {}
+            // `if`/`try`/`for`/`with`… at module level: any binding made there is conditional.
+            _ => walk_preorder(stmt, |n| match n.kind() {
+                "function_definition" | "class_definition" | "lambda" => false,
+                "assignment" | "augmented_assignment" => {
+                    if let Some(left) = n.child_by_field_name("left")
+                        && left.kind() == "identifier"
+                    {
+                        consts.insert(node_text(src, left).to_owned(), None);
+                    }
+                    true
+                }
+                _ => true,
+            }),
         }
     }
     consts
@@ -113,11 +158,34 @@ fn up(s: &str) -> String {
     }
 }
 
-fn pv_parent(p: Pv) -> Pv {
+/// Longest `..` run a literal relative path may climb before it is no longer provable.
+const MAX_LITERAL_UPS: usize = 16;
+/// Largest `parents[N]` index evaluated.
+const MAX_PARENTS_INDEX: usize = 64;
+/// Largest argument count followed in `Path(a, b, …)` / `join(…)` style calls.
+const MAX_PATH_ARGS: usize = 32;
+
+fn leading_ups(s: &str) -> usize {
+    s.split('/').take_while(|seg| *seg == "..").count()
+}
+
+/// Parent directory, or `None` when it would climb above the filesystem root (or further
+/// than is provable): Python raises there, and `/..` must never be scanned.
+fn pv_parent(ctx: &Ctx<'_, '_>, p: Pv) -> Option<Pv> {
     match p {
-        Pv::File => Pv::Rel(String::new()),
-        Pv::Rel(r) => Pv::Rel(up(&r)),
-        Pv::Lit(l) => Pv::Lit(up(&l)),
+        Pv::File => Some(Pv::Rel(String::new())),
+        Pv::Rel(r) => {
+            let parent = up(&r);
+            (leading_ups(&parent) <= ctx.dir_depth).then_some(Pv::Rel(parent))
+        }
+        Pv::Lit(l) => {
+            if l == "/" {
+                return None;
+            }
+            let parent = up(&l);
+            (l.starts_with('/') || leading_ups(&parent) <= MAX_LITERAL_UPS)
+                .then_some(Pv::Lit(parent))
+        }
     }
 }
 
@@ -188,8 +256,8 @@ fn deref<'t>(ctx: &Ctx<'_, 't>, mut node: Node<'t>) -> Node<'t> {
         if node.kind() != "identifier" {
             break;
         }
-        match ctx.consts.get(node_text(ctx.src, node)) {
-            Some(next) => node = *next,
+        match ctx.constant(node_text(ctx.src, node)) {
+            Some(next) => node = next,
             None => break,
         }
     }
@@ -207,7 +275,7 @@ fn eval_path(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32) -> Option<Pv> {
             if name == "__file__" {
                 Some(Pv::File)
             } else {
-                eval_path(ctx, *ctx.consts.get(name)?, depth + 1)
+                eval_path(ctx, ctx.constant(name)?, depth + 1)
             }
         }
         "parenthesized_expression" => eval_path(ctx, node.named_child(0)?, depth + 1),
@@ -226,7 +294,7 @@ fn eval_path(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32) -> Option<Pv> {
                 return None;
             }
             let obj = eval_path(ctx, node.child_by_field_name("object")?, depth + 1)?;
-            Some(pv_parent(obj))
+            pv_parent(ctx, obj)
         }
         "subscript" => {
             // `<path>.parents[N]`
@@ -243,9 +311,12 @@ fn eval_path(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32) -> Option<Pv> {
                 return None;
             }
             let n: usize = node_text(ctx.src, idx).parse().ok()?;
+            if n > MAX_PARENTS_INDEX {
+                return None;
+            }
             let mut p = eval_path(ctx, value.child_by_field_name("object")?, depth + 1)?;
             for _ in 0..=n {
-                p = pv_parent(p);
+                p = pv_parent(ctx, p)?;
             }
             Some(p)
         }
@@ -257,6 +328,9 @@ fn eval_path(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32) -> Option<Pv> {
 fn eval_call(ctx: &Ctx<'_, '_>, call: Node<'_>, depth: u32) -> Option<Pv> {
     let func = call.child_by_field_name("function")?;
     let args = positional_args(call.child_by_field_name("arguments")?);
+    if args.len() > MAX_PATH_ARGS {
+        return None;
+    }
     let name = callee_name(ctx.src, call)?;
     let is_attr = func.kind() == "attribute";
     match name {
@@ -272,7 +346,7 @@ fn eval_call(ctx: &Ctx<'_, '_>, call: Node<'_>, depth: u32) -> Option<Pv> {
         "resolve" | "absolute" if is_attr && args.is_empty() => {
             eval_path(ctx, func.child_by_field_name("object")?, depth + 1)
         }
-        "dirname" => Some(pv_parent(eval_path(ctx, *args.first()?, depth + 1)?)),
+        "dirname" => pv_parent(ctx, eval_path(ctx, *args.first()?, depth + 1)?),
         "join" if is_attr => {
             let obj = node_text(ctx.src, func.child_by_field_name("object")?);
             if !obj.ends_with("path") {
@@ -321,9 +395,9 @@ fn path_arg_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) 
 
 /// Directories a Jinja loader expression searches. Anything that is not a filesystem
 /// lookup (`DictLoader`, `PackageLoader`, …) or not statically known is `Unresolved`.
-fn loader_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) {
+fn loader_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32, out: &mut Vec<TemplateDir>) {
     let node = deref(ctx, node);
-    if node.kind() != "call" {
+    if node.kind() != "call" || depth > MAX_DEPTH {
         out.push(TemplateDir::Unresolved);
         return;
     }
@@ -348,7 +422,7 @@ fn loader_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) {
                     let mut cursor = list.walk();
                     for el in list.named_children(&mut cursor) {
                         if el.kind() != "comment" {
-                            loader_dirs(ctx, el, out);
+                            loader_dirs(ctx, el, depth + 1, out);
                         }
                     }
                 }
@@ -363,21 +437,20 @@ fn loader_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) {
 
 fn collect_env_decls(
     ctx: &Ctx<'_, '_>,
-    node: Node<'_>,
+    root: Node<'_>,
     facts: &mut FileFacts,
     env_names: &mut Vec<String>,
     enc: crate::offset::Encoding,
 ) {
-    if (node.kind() == "assignment" || node.kind() == "annotated_assignment")
-        && let Some(decl) = try_extract_env_decl(ctx, node, enc)
-    {
-        env_names.push(decl.var_name.clone());
-        facts.template_envs.push(decl);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_env_decls(ctx, child, facts, env_names, enc);
-    }
+    walk_preorder(root, |node| {
+        if (node.kind() == "assignment" || node.kind() == "annotated_assignment")
+            && let Some(decl) = try_extract_env_decl(ctx, node, enc)
+        {
+            env_names.push(decl.var_name.clone());
+            facts.template_envs.push(decl);
+        }
+        true
+    });
 }
 
 fn try_extract_env_decl(
@@ -429,7 +502,7 @@ fn try_extract_env_decl(
     if ctor_name == "Environment" {
         // The loader decides where templates come from; no loader → nothing provable.
         match kwarg(ctx, args, "loader") {
-            Some(loader) => loader_dirs(ctx, loader, &mut dir_exprs),
+            Some(loader) => loader_dirs(ctx, loader, 0, &mut dir_exprs),
             None => dir_exprs.push(TemplateDir::Unresolved),
         }
     } else {
@@ -451,20 +524,19 @@ fn try_extract_env_decl(
 
 fn collect_template_refs(
     src: &[u8],
-    node: Node<'_>,
+    root: Node<'_>,
     env_names: &[String],
     facts: &mut FileFacts,
     enc: crate::offset::Encoding,
 ) {
-    if node.kind() == "call"
-        && let Some(tpl) = try_extract_template_ref(src, node, env_names, enc)
-    {
-        facts.templates.push(tpl);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_template_refs(src, child, env_names, facts, enc);
-    }
+    walk_preorder(root, |node| {
+        if node.kind() == "call"
+            && let Some(tpl) = try_extract_template_ref(src, node, env_names, enc)
+        {
+            facts.templates.push(tpl);
+        }
+        true
+    });
 }
 
 fn try_extract_template_ref(
@@ -830,7 +902,7 @@ mod tests {
     }
 
     fn uri() -> Uri {
-        "file:///app/pages.py".parse().unwrap()
+        "file:///a/b/c/d/pages.py".parse().unwrap()
     }
 
     fn run(src: &str) -> FileFacts {
@@ -1149,5 +1221,59 @@ def detail(pk: int):
                 "{enc:?}"
             );
         }
+    }
+
+    #[test]
+    fn parents_past_the_filesystem_root_is_unresolved() {
+        // The file's directory is /a/b/c/d: parents[4] is `/`, parents[5] does not exist.
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=Path(__file__).parents[3])"),
+            vec![rel("../../..")]
+        );
+        for n in ["5", "15", "100000", "99999999999999999999"] {
+            assert_eq!(
+                dirs(&format!(
+                    "env = Jinja2Templates(directory=Path(__file__).parents[{n}] / 'x')"
+                )),
+                vec![TemplateDir::Unresolved],
+                "parents[{n}]"
+            );
+        }
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=Path('/').parent / 'x')"),
+            vec![TemplateDir::Unresolved]
+        );
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=os.path.dirname(os.path.dirname('/')))"),
+            vec![TemplateDir::Unresolved]
+        );
+    }
+
+    #[test]
+    fn reassigned_or_conditional_constants_are_unresolved() {
+        let unresolved = vec![TemplateDir::Unresolved];
+        assert_eq!(
+            dirs("ROOT = 'a'\nROOT = 'b'\nenv = Jinja2Templates(directory=ROOT)"),
+            unresolved
+        );
+        assert_eq!(
+            dirs("ROOT = 'a'\nif DEBUG:\n    ROOT = 'b'\nenv = Jinja2Templates(directory=ROOT)"),
+            unresolved
+        );
+        assert_eq!(
+            dirs(
+                "try:\n    ROOT = 'a'\nexcept ImportError:\n    ROOT = 'b'\nenv = Jinja2Templates(directory=ROOT)"
+            ),
+            unresolved
+        );
+        assert_eq!(
+            dirs("ROOT = 'a'\nROOT += 'b'\nenv = Jinja2Templates(directory=ROOT)"),
+            unresolved
+        );
+        // A single assignment, and a different name assigned in a branch, stay resolved.
+        assert_eq!(
+            dirs("ROOT = 'a'\nif DEBUG:\n    OTHER = 'b'\nenv = Jinja2Templates(directory=ROOT)"),
+            vec![TemplateDir::Literal("a".into())]
+        );
     }
 }

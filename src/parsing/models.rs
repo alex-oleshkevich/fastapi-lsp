@@ -15,6 +15,259 @@ pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offse
     extract_imports(src, root, facts);
     extract_module_level_names(src, root, facts);
     extract_models(src, root, facts, enc);
+    extract_response_type_sites(src, root, facts, enc);
+}
+
+/// Names that can never be user response models: builtins, typing helpers, responses.
+fn is_non_model_type(name: &str) -> bool {
+    const NON_MODEL: &[&str] = &[
+        "None",
+        "object",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+        "complex",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "tuple",
+        "type",
+        "Any",
+        "Optional",
+        "List",
+        "Dict",
+        "Set",
+        "FrozenSet",
+        "Tuple",
+        "Union",
+        "Type",
+        "ClassVar",
+        "Final",
+        "Literal",
+        "Annotated",
+        "Generator",
+        "AsyncGenerator",
+        "Iterator",
+        "AsyncIterator",
+        "Iterable",
+        "AsyncIterable",
+        "Sequence",
+        "Mapping",
+        "MutableMapping",
+        "MutableSequence",
+        "Callable",
+        "Awaitable",
+        "Coroutine",
+        "Self",
+        "NoReturn",
+        "Never",
+        "Response",
+        "UploadFile",
+    ];
+    NON_MODEL.contains(&name) || name.ends_with("Response")
+}
+
+/// Module-level classes that are certainly not plain models to check: they have bases or
+/// decorators (Enum, NamedTuple, TypedDict, dataclass, pydantic models...).
+fn special_local_classes(src: &[u8], root: Node<'_>) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut c = root.walk();
+    for child in root.children(&mut c) {
+        let (class, decorated) = match child.kind() {
+            "class_definition" => (child, false),
+            "decorated_definition" => match child.child_by_field_name("definition") {
+                Some(d) if d.kind() == "class_definition" => (d, true),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if (decorated || class.child_by_field_name("superclasses").is_some())
+            && let Some(name) = class.child_by_field_name("name")
+        {
+            out.insert(node_text(src, name).to_owned());
+        }
+    }
+    out
+}
+
+fn collect_type_names(
+    src: &[u8],
+    node: Node<'_>,
+    enc: crate::offset::Encoding,
+    skip: &std::collections::HashSet<String>,
+    out: &mut Vec<crate::state::ResponseTypeName>,
+    depth: usize,
+) {
+    use crate::state::ResponseTypeName;
+    if depth > crate::parsing::MAX_AST_DEPTH {
+        return;
+    }
+    match node.kind() {
+        "identifier" | "attribute" => {
+            let text = node_text(src, node);
+            let (qualifier, name) = match text.rsplit_once('.') {
+                Some((q, n)) => (Some(q.to_owned()), n),
+                None => (None, text),
+            };
+            if name.is_empty() || is_non_model_type(name) || skip.contains(name) {
+                return;
+            }
+            out.push(ResponseTypeName {
+                name: name.to_owned(),
+                qualifier,
+                range: range_from_node(node, src, enc),
+            });
+        }
+        "subscript" => {
+            let Some(value) = node.child_by_field_name("value") else {
+                return;
+            };
+            let head = node_text(src, value);
+            let head = head.rsplit('.').next().unwrap_or(head);
+            if head == "Literal" {
+                return;
+            }
+            collect_type_names(src, value, enc, skip, out, depth + 1);
+            let mut c = node.walk();
+            let args: Vec<Node<'_>> = node.children_by_field_name("subscript", &mut c).collect();
+            // `Annotated[T, meta...]`: only the first argument is a type.
+            let take = if head == "Annotated" { 1 } else { args.len() };
+            for arg in args.into_iter().take(take) {
+                collect_type_names(src, arg, enc, skip, out, depth + 1);
+            }
+        }
+        "binary_operator" => {
+            for side in ["left", "right"] {
+                if let Some(n) = node.child_by_field_name(side) {
+                    collect_type_names(src, n, enc, skip, out, depth + 1);
+                }
+            }
+        }
+        "generic_type" => {
+            // `Name[args]` in a type position: an identifier plus a `type_parameter`.
+            let mut c = node.walk();
+            let kids: Vec<Node<'_>> = node.named_children(&mut c).collect();
+            let head = kids
+                .first()
+                .map(|h| node_text(src, *h))
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("");
+            if head == "Literal" {
+                return;
+            }
+            for (i, kid) in kids.iter().enumerate() {
+                if i > 0 && head == "Annotated" && kid.kind() == "type_parameter" {
+                    let mut pc = kid.walk();
+                    if let Some(first) = kid.named_children(&mut pc).next() {
+                        collect_type_names(src, first, enc, skip, out, depth + 1);
+                    }
+                } else {
+                    collect_type_names(src, *kid, enc, skip, out, depth + 1);
+                }
+            }
+        }
+        "type" | "list" | "tuple" | "parenthesized_expression" | "expression_list" => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                collect_type_names(src, child, enc, skip, out, depth + 1);
+            }
+        }
+        "union_type" | "type_parameter" => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                collect_type_names(src, child, enc, skip, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One site per decorated function with a `response_model=` kwarg or `-> T`: the model
+/// names it refers to. The kwarg wins over the annotation; `response_model=None` disables
+/// the response model (and with it any check of the annotation).
+fn extract_response_type_sites(
+    src: &[u8],
+    root: Node<'_>,
+    facts: &mut FileFacts,
+    enc: crate::offset::Encoding,
+) {
+    let skip = special_local_classes(src, root);
+    let mut sites = Vec::new();
+    crate::parsing::walk_preorder(root, |node| {
+        if node.kind() != "decorated_definition" {
+            return true;
+        }
+        let Some(def) = node.child_by_field_name("definition") else {
+            return true;
+        };
+        if def.kind() != "function_definition" {
+            return true;
+        }
+        let mut kwarg_names = Vec::new();
+        let mut has_kwarg = false;
+        let mut c = node.walk();
+        for dec in node.children(&mut c).filter(|d| d.kind() == "decorator") {
+            let Some(call) = dec.child(1).filter(|e| e.kind() == "call") else {
+                continue;
+            };
+            let Some(args) = call.child_by_field_name("arguments") else {
+                continue;
+            };
+            let mut ac = args.walk();
+            for arg in args.named_children(&mut ac) {
+                if arg.kind() != "keyword_argument"
+                    || arg
+                        .child_by_field_name("name")
+                        .is_none_or(|n| node_text(src, n) != "response_model")
+                {
+                    continue;
+                }
+                has_kwarg = true;
+                let Some(val) = arg.child_by_field_name("value") else {
+                    continue;
+                };
+                if val.kind() == "string" {
+                    let text = crate::parsing::unquote(node_text(src, val));
+                    let (qualifier, name) = match text.rsplit_once('.') {
+                        Some((q, n)) => (Some(q.to_owned()), n.to_owned()),
+                        None => (None, text.clone()),
+                    };
+                    let ident = !name.is_empty()
+                        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+                    if ident && !is_non_model_type(&name) && !skip.contains(&name) {
+                        kwarg_names.push(crate::state::ResponseTypeName {
+                            name,
+                            qualifier,
+                            range: range_from_node(val, src, enc),
+                        });
+                    }
+                } else {
+                    collect_type_names(src, val, enc, &skip, &mut kwarg_names, 0);
+                }
+            }
+        }
+        let names = if has_kwarg {
+            kwarg_names
+        } else {
+            let mut names = Vec::new();
+            if let Some(ret) = def.child_by_field_name("return_type") {
+                collect_type_names(src, ret, enc, &skip, &mut names, 0);
+            }
+            names
+        };
+        sites.push(crate::state::ResponseTypeSite {
+            handler_range: range_from_node(def, src, enc),
+            names,
+        });
+        true
+    });
+    facts.response_type_sites = sites;
 }
 
 fn node_text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
@@ -112,7 +365,7 @@ struct ImportSink<'a> {
 /// available at module level.
 fn extract_imports(src: &[u8], root: Node<'_>, facts: &mut FileFacts) {
     let mut frames: Vec<(bool, Option<String>)> = Vec::new();
-    walk_imports(src, root, facts, &mut frames);
+    walk_imports(src, root, facts, &mut frames, 0);
 }
 
 fn walk_imports(
@@ -120,7 +373,11 @@ fn walk_imports(
     node: Node<'_>,
     facts: &mut FileFacts,
     frames: &mut Vec<(bool, Option<String>)>,
+    depth: usize,
 ) {
+    if depth > crate::parsing::MAX_AST_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -155,16 +412,47 @@ fn walk_imports(
                     .child_by_field_name("name")
                     .map(|n| node_text(src, n).to_owned());
                 frames.push((child.kind() == "class_definition", name));
-                walk_imports(src, child, facts, frames);
+                if child.kind() == "function_definition"
+                    && let Some(params) = child.child_by_field_name("parameters")
+                {
+                    let view: Vec<(bool, Option<&str>)> =
+                        frames.iter().map(|(c, n)| (*c, n.as_deref())).collect();
+                    if let Some(scope) = crate::state::scope_of(&view) {
+                        let names = collect_param_names(src, params);
+                        facts.scope_params.entry(scope).or_default().extend(names);
+                    }
+                }
+                walk_imports(src, child, facts, frames, depth + 1);
                 frames.pop();
             }
             _ => {
                 if child.child_count() > 0 {
-                    walk_imports(src, child, facts, frames);
+                    walk_imports(src, child, facts, frames, depth + 1);
                 }
             }
         }
     }
+}
+
+/// Names bound by a function's parameter list (plain, typed, defaulted, `*args`, `**kw`).
+fn collect_param_names(src: &[u8], params: Node<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut c = params.walk();
+    for p in params.named_children(&mut c) {
+        let ident = match p.kind() {
+            "identifier" => Some(p),
+            "default_parameter" | "typed_default_parameter" => p.child_by_field_name("name"),
+            "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+                let mut cc = p.walk();
+                p.named_children(&mut cc).find(|n| n.kind() == "identifier")
+            }
+            _ => None,
+        };
+        if let Some(n) = ident {
+            out.push(node_text(src, n).to_owned());
+        }
+    }
+    out
 }
 
 /// `import foo, a.b.c, a.b.c as z`.
