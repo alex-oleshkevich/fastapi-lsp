@@ -8,8 +8,8 @@ use crate::state::{
     AppDecl, ChainLink, ClassStrAttrs, ClientCall, ClientCallSite, DepGraph, EnvEntry,
     FStringSegment, FileFacts, IncludeCall, Linked, Location, Method, MiddlewareCall, MwInit,
     MwKwarg, MwSource, NodeId, PathTrie, PendingDecl, PrefixPart, PrefixValue, ResolvedPath,
-    RouteId, RouteRecord, RouterDecl, ScopedImports, SettingsClassDecl, SettingsField, TrieNode,
-    WorkspaceState,
+    RouteId, RouteRecord, RouterDecl, ScopedImports, SettingsClassDecl, SettingsField, TemplateDir,
+    TrieNode, WorkspaceState,
 };
 
 pub async fn relink(state: &Arc<WorkspaceState>) {
@@ -53,6 +53,16 @@ type OrderKey = (bool, Option<(String, Pos)>, Vec<Pos>, String);
 #[cfg(test)]
 pub(crate) fn link_for_test(state: &WorkspaceState) -> Linked {
     build(state, 1, &[], &[])
+}
+
+/// Like [`link_for_test`], with the template roots derived from the facts as `relink` does.
+#[cfg(test)]
+pub(crate) fn link_with_template_roots_for_test(
+    state: &WorkspaceState,
+    workspace_root: &Path,
+) -> Linked {
+    let roots = effective_template_roots(state, workspace_root, &[]);
+    build(state, 1, &roots, &[])
 }
 
 fn build(
@@ -258,9 +268,10 @@ fn build(
     }
 }
 
-/// Template roots in loader precedence: literal `Jinja2Templates(directory=…)` values found
-/// in code (resolved against the workspace root) first — they are what the app really loads —
-/// then the configured/auto-detected roots. Duplicates keep their first position.
+/// Template roots in loader precedence: statically resolved loader directories found in
+/// code (literals against the workspace root, file-relative ones against the declaring
+/// file's directory) first — they are what the app really loads — then the
+/// configured/auto-detected roots. Duplicates keep their first position.
 fn effective_template_roots(
     state: &WorkspaceState,
     workspace_root: &Path,
@@ -271,12 +282,20 @@ fn effective_template_roots(
         .iter()
         .filter(|e| !e.value().template_envs.is_empty())
         .map(|e| {
+            let file_dir =
+                crate::uri::uri_to_path(e.key()).and_then(|p| p.parent().map(Path::to_path_buf));
             let dirs = e
                 .value()
                 .template_envs
                 .iter()
-                .flat_map(|env| env.directories.iter())
-                .map(|d| workspace_root.join(d))
+                .flat_map(|env| env.dir_exprs.iter())
+                .filter_map(|d| match d {
+                    TemplateDir::Literal(s) => Some(normalize_path(&workspace_root.join(s))),
+                    TemplateDir::FileRelative(s) => {
+                        file_dir.as_ref().map(|dir| normalize_path(&dir.join(s)))
+                    }
+                    TemplateDir::Unresolved => None,
+                })
                 .collect();
             (e.key().as_str().to_owned(), dirs)
         })
@@ -294,6 +313,24 @@ fn effective_template_roots(
         }
     }
     roots
+}
+
+/// Lexically fold `.` and `..` components (no filesystem access).
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Workspace-wide lookups for `route/param-missing-arg`. Aggregated once per link so
@@ -4779,7 +4816,12 @@ mod link_semantics_tests {
         ));
         let mut f = facts(MAIN);
         f.template_envs.push(TemplateEnvDecl {
-            directories: vec!["app/templates".into(), "/abs/tpl".into()],
+            dir_exprs: vec![
+                TemplateDir::Literal("app/templates".into()),
+                TemplateDir::Literal("/abs/tpl".into()),
+                TemplateDir::FileRelative("../shared/tpl".into()),
+                TemplateDir::Unresolved,
+            ],
             var_name: "templates".into(),
             range: Range::default(),
         });
@@ -4793,6 +4835,7 @@ mod link_semantics_tests {
             vec![
                 PathBuf::from("/ws/app/templates"),
                 PathBuf::from("/abs/tpl"),
+                PathBuf::from("/shared/tpl"),
                 PathBuf::from("/ws/templates"),
             ]
         );

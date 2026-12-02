@@ -809,6 +809,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: prefix.to_owned(),
             range: tpl_range,
+            env_var: None,
         });
 
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
@@ -893,6 +894,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "admin/".to_owned(),
             range: tpl_range,
+            env_var: None,
         });
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
             std::path::PathBuf::from("/project"),
@@ -966,6 +968,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "".to_owned(),
             range: tpl_range,
+            env_var: None,
         });
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
             std::path::PathBuf::from("/project"),

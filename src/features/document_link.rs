@@ -51,6 +51,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "index.html".to_owned(),
             range: range(5, 10, 5, 22),
+            env_var: None,
         });
 
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
@@ -79,6 +80,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "missing.html".to_owned(),
             range: range(3, 0, 3, 14),
+            env_var: None,
         });
 
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(
@@ -101,14 +103,17 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "a.html".to_owned(),
             range: range(1, 0, 1, 8),
+            env_var: None,
         });
         facts.templates.push(TemplateRef {
             path: "missing.html".to_owned(),
             range: range(2, 0, 2, 14),
+            env_var: None,
         });
         facts.templates.push(TemplateRef {
             path: "b.html".to_owned(),
             range: range(3, 0, 3, 8),
+            env_var: None,
         });
 
         let state = crate::state::WorkspaceState::new(ResolvedConfig::default_for_root(

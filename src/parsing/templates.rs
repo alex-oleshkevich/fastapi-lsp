@@ -1,53 +1,391 @@
 /// Extract template environment declarations and TemplateResponse/get_template call sites.
 /// Implements REQ-TPL-01: only fires when the call receiver is provably bound to
 /// Jinja2Templates(...) or jinja2.Environment(...) in the same file.
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 use tower_lsp_server::ls_types::{Position, Range};
 
 use super::unquote;
-use crate::state::{FileFacts, TemplateEnvDecl, TemplateRef, TemplateUrlForSite, range_from_node};
+use crate::state::{
+    FileFacts, TemplateDir, TemplateEnvDecl, TemplateRef, TemplateUrlForSite, range_from_node,
+};
 
 const ENV_CTORS: &[&str] = &["Jinja2Templates", "Environment"];
 const TEMPLATE_METHODS: &[&str] = &["TemplateResponse", "get_template"];
 
 pub fn extract(src: &[u8], tree: &Tree, facts: &mut FileFacts, enc: crate::offset::Encoding) {
     let root = tree.root_node();
+    let ctx = Ctx {
+        src,
+        consts: module_consts(src, root),
+    };
 
     // Pass 1: collect env var names (bound to Jinja2Templates / jinja2.Environment).
     let mut env_names: Vec<String> = vec![];
-    collect_env_decls(src, root, facts, &mut env_names, enc);
+    collect_env_decls(&ctx, root, facts, &mut env_names, enc);
 
     // Pass 2: collect template refs, filtered to known env bindings (P4).
     collect_template_refs(src, root, &env_names, facts, enc);
 }
 
+// ── Static directory evaluation ──────────────────────────────────────────────
+
+/// Evaluation context: the source and the module-level `NAME = <expr>` bindings.
+struct Ctx<'a, 't> {
+    src: &'a [u8],
+    consts: HashMap<String, Node<'t>>,
+}
+
+/// Maximum expression/constant indirection followed while evaluating a directory.
+const MAX_DEPTH: u32 = 8;
+
+fn module_consts<'t>(src: &[u8], root: Node<'t>) -> HashMap<String, Node<'t>> {
+    let mut consts = HashMap::new();
+    let mut cursor = root.walk();
+    for stmt in root.children(&mut cursor) {
+        if stmt.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(assign) = stmt.child(0) else {
+            continue;
+        };
+        if assign.kind() != "assignment" {
+            continue;
+        }
+        if let (Some(left), Some(right)) = (
+            assign.child_by_field_name("left"),
+            assign.child_by_field_name("right"),
+        ) && left.kind() == "identifier"
+        {
+            consts.insert(node_text(src, left).to_owned(), right);
+        }
+    }
+    consts
+}
+
+/// A statically evaluated path.
+#[derive(Clone)]
+enum Pv {
+    /// The declaring file itself (`__file__`).
+    File,
+    /// Relative to the declaring file's directory (`""` = that directory).
+    Rel(String),
+    /// A literal path.
+    Lit(String),
+}
+
+/// Lexically normalise a `/`-separated path (`.` dropped, `..` folded where possible).
+fn norm(s: &str) -> String {
+    let abs = s.starts_with('/');
+    let mut parts: Vec<&str> = vec![];
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(parts.last(), Some(l) if *l != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if abs { format!("/{joined}") } else { joined }
+}
+
+fn join_seg(base: &str, seg: &str) -> String {
+    if seg.starts_with('/') || base.is_empty() {
+        norm(seg)
+    } else {
+        norm(&format!("{base}/{seg}"))
+    }
+}
+
+fn up(s: &str) -> String {
+    if s.is_empty() {
+        "..".to_owned()
+    } else {
+        norm(&format!("{s}/.."))
+    }
+}
+
+fn pv_parent(p: Pv) -> Pv {
+    match p {
+        Pv::File => Pv::Rel(String::new()),
+        Pv::Rel(r) => Pv::Rel(up(&r)),
+        Pv::Lit(l) => Pv::Lit(up(&l)),
+    }
+}
+
+fn pv_join(base: Pv, seg: &Pv) -> Option<Pv> {
+    let Pv::Lit(seg) = seg else {
+        return None;
+    };
+    match base {
+        Pv::File => None,
+        Pv::Rel(_) if seg.starts_with('/') => Some(Pv::Lit(norm(seg))),
+        Pv::Rel(r) => Some(Pv::Rel(join_seg(&r, seg))),
+        Pv::Lit(l) => Some(Pv::Lit(join_seg(&l, seg))),
+    }
+}
+
+fn callee_name<'a>(src: &'a [u8], call: Node<'_>) -> Option<&'a str> {
+    let f = call.child_by_field_name("function")?;
+    match f.kind() {
+        "identifier" => Some(node_text(src, f)),
+        "attribute" => f
+            .child_by_field_name("attribute")
+            .map(|n| node_text(src, n)),
+        _ => None,
+    }
+}
+
+/// String literal value; `None` for f-strings with interpolation.
+fn str_lit(ctx: &Ctx<'_, '_>, node: Node<'_>) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    if node
+        .children(&mut cursor)
+        .any(|c| c.kind() == "interpolation")
+    {
+        return None;
+    }
+    Some(unquote(node_text(ctx.src, node)))
+}
+
+/// Positional argument nodes of a call's argument list.
+fn positional_args<'t>(args: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .filter(|c| c.kind() != "keyword_argument" && c.kind() != "comment")
+        .collect()
+}
+
+fn kwarg<'t>(ctx: &Ctx<'_, '_>, args: Node<'t>, name: &str) -> Option<Node<'t>> {
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor).find_map(|c| {
+        if c.kind() != "keyword_argument" {
+            return None;
+        }
+        let key = c.child_by_field_name("name")?;
+        if node_text(ctx.src, key) == name {
+            c.child_by_field_name("value")
+        } else {
+            None
+        }
+    })
+}
+
+/// Follow `NAME` references to module-level constants.
+fn deref<'t>(ctx: &Ctx<'_, 't>, mut node: Node<'t>) -> Node<'t> {
+    for _ in 0..MAX_DEPTH {
+        if node.kind() != "identifier" {
+            break;
+        }
+        match ctx.consts.get(node_text(ctx.src, node)) {
+            Some(next) => node = *next,
+            None => break,
+        }
+    }
+    node
+}
+
+fn eval_path(ctx: &Ctx<'_, '_>, node: Node<'_>, depth: u32) -> Option<Pv> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match node.kind() {
+        "string" => str_lit(ctx, node).map(|s| Pv::Lit(norm(&s))),
+        "identifier" => {
+            let name = node_text(ctx.src, node);
+            if name == "__file__" {
+                Some(Pv::File)
+            } else {
+                eval_path(ctx, *ctx.consts.get(name)?, depth + 1)
+            }
+        }
+        "parenthesized_expression" => eval_path(ctx, node.named_child(0)?, depth + 1),
+        "binary_operator" => {
+            let op = node.child_by_field_name("operator")?;
+            if node_text(ctx.src, op) != "/" {
+                return None;
+            }
+            let left = eval_path(ctx, node.child_by_field_name("left")?, depth + 1)?;
+            let right = eval_path(ctx, node.child_by_field_name("right")?, depth + 1)?;
+            pv_join(left, &right)
+        }
+        "attribute" => {
+            let attr = node.child_by_field_name("attribute")?;
+            if node_text(ctx.src, attr) != "parent" {
+                return None;
+            }
+            let obj = eval_path(ctx, node.child_by_field_name("object")?, depth + 1)?;
+            Some(pv_parent(obj))
+        }
+        "subscript" => {
+            // `<path>.parents[N]`
+            let value = node.child_by_field_name("value")?;
+            if value.kind() != "attribute" {
+                return None;
+            }
+            let attr = value.child_by_field_name("attribute")?;
+            if node_text(ctx.src, attr) != "parents" {
+                return None;
+            }
+            let idx = node.child_by_field_name("subscript")?;
+            if idx.kind() != "integer" {
+                return None;
+            }
+            let n: usize = node_text(ctx.src, idx).parse().ok()?;
+            let mut p = eval_path(ctx, value.child_by_field_name("object")?, depth + 1)?;
+            for _ in 0..=n {
+                p = pv_parent(p);
+            }
+            Some(p)
+        }
+        "call" => eval_call(ctx, node, depth),
+        _ => None,
+    }
+}
+
+fn eval_call(ctx: &Ctx<'_, '_>, call: Node<'_>, depth: u32) -> Option<Pv> {
+    let func = call.child_by_field_name("function")?;
+    let args = positional_args(call.child_by_field_name("arguments")?);
+    let name = callee_name(ctx.src, call)?;
+    let is_attr = func.kind() == "attribute";
+    match name {
+        "Path" | "PurePath" | "PosixPath" | "str" | "fspath" | "abspath" | "realpath"
+        | "normpath" => {
+            let mut it = args.iter();
+            let mut acc = eval_path(ctx, *it.next()?, depth + 1)?;
+            for a in it {
+                acc = pv_join(acc, &eval_path(ctx, *a, depth + 1)?)?;
+            }
+            Some(acc)
+        }
+        "resolve" | "absolute" if is_attr && args.is_empty() => {
+            eval_path(ctx, func.child_by_field_name("object")?, depth + 1)
+        }
+        "dirname" => Some(pv_parent(eval_path(ctx, *args.first()?, depth + 1)?)),
+        "join" if is_attr => {
+            let obj = node_text(ctx.src, func.child_by_field_name("object")?);
+            if !obj.ends_with("path") {
+                return None;
+            }
+            let mut it = args.iter();
+            let mut acc = eval_path(ctx, *it.next()?, depth + 1)?;
+            for a in it {
+                acc = pv_join(acc, &eval_path(ctx, *a, depth + 1)?)?;
+            }
+            Some(acc)
+        }
+        "joinpath" if is_attr => {
+            let mut acc = eval_path(ctx, func.child_by_field_name("object")?, depth + 1)?;
+            for a in &args {
+                acc = pv_join(acc, &eval_path(ctx, *a, depth + 1)?)?;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+fn pv_to_dir(p: Option<Pv>) -> TemplateDir {
+    match p {
+        Some(Pv::Lit(s)) => TemplateDir::Literal(s),
+        Some(Pv::Rel(s)) => TemplateDir::FileRelative(s),
+        Some(Pv::File) | None => TemplateDir::Unresolved,
+    }
+}
+
+/// Directories named by a path argument: one path expression or a list/tuple of them.
+fn path_arg_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) {
+    let node = deref(ctx, node);
+    if matches!(node.kind(), "list" | "tuple") {
+        let mut cursor = node.walk();
+        for el in node.named_children(&mut cursor) {
+            if el.kind() != "comment" {
+                out.push(pv_to_dir(eval_path(ctx, el, 0)));
+            }
+        }
+    } else {
+        out.push(pv_to_dir(eval_path(ctx, node, 0)));
+    }
+}
+
+/// Directories a Jinja loader expression searches. Anything that is not a filesystem
+/// lookup (`DictLoader`, `PackageLoader`, …) or not statically known is `Unresolved`.
+fn loader_dirs(ctx: &Ctx<'_, '_>, node: Node<'_>, out: &mut Vec<TemplateDir>) {
+    let node = deref(ctx, node);
+    if node.kind() != "call" {
+        out.push(TemplateDir::Unresolved);
+        return;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        out.push(TemplateDir::Unresolved);
+        return;
+    };
+    match callee_name(ctx.src, node) {
+        Some("FileSystemLoader") => {
+            match kwarg(ctx, args, "searchpath").or_else(|| positional_args(args).first().copied())
+            {
+                Some(arg) => path_arg_dirs(ctx, arg, out),
+                None => out.push(TemplateDir::Unresolved),
+            }
+        }
+        Some("ChoiceLoader") => {
+            let arg = kwarg(ctx, args, "loaders")
+                .or_else(|| positional_args(args).first().copied())
+                .map(|a| deref(ctx, a));
+            match arg {
+                Some(list) if matches!(list.kind(), "list" | "tuple") => {
+                    let mut cursor = list.walk();
+                    for el in list.named_children(&mut cursor) {
+                        if el.kind() != "comment" {
+                            loader_dirs(ctx, el, out);
+                        }
+                    }
+                }
+                _ => out.push(TemplateDir::Unresolved),
+            }
+        }
+        _ => out.push(TemplateDir::Unresolved),
+    }
+}
+
 // ── Pass 1: env declarations ─────────────────────────────────────────────────
 
 fn collect_env_decls(
-    src: &[u8],
+    ctx: &Ctx<'_, '_>,
     node: Node<'_>,
     facts: &mut FileFacts,
     env_names: &mut Vec<String>,
     enc: crate::offset::Encoding,
 ) {
     if (node.kind() == "assignment" || node.kind() == "annotated_assignment")
-        && let Some(decl) = try_extract_env_decl(src, node, enc)
+        && let Some(decl) = try_extract_env_decl(ctx, node, enc)
     {
         env_names.push(decl.var_name.clone());
         facts.template_envs.push(decl);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_env_decls(src, child, facts, env_names, enc);
+        collect_env_decls(ctx, child, facts, env_names, enc);
     }
 }
 
 fn try_extract_env_decl(
-    src: &[u8],
+    ctx: &Ctx<'_, '_>,
     assign: Node<'_>,
     enc: crate::offset::Encoding,
 ) -> Option<TemplateEnvDecl> {
+    let src = ctx.src;
     let left = assign.child_by_field_name("left")?;
     if left.kind() != "identifier" {
         return None;
@@ -87,57 +425,26 @@ fn try_extract_env_decl(
     }
 
     let args = right.child_by_field_name("arguments")?;
-    let directories = extract_directory_args(src, args);
+    let mut dir_exprs: Vec<TemplateDir> = vec![];
+    if ctor_name == "Environment" {
+        // The loader decides where templates come from; no loader → nothing provable.
+        match kwarg(ctx, args, "loader") {
+            Some(loader) => loader_dirs(ctx, loader, &mut dir_exprs),
+            None => dir_exprs.push(TemplateDir::Unresolved),
+        }
+    } else {
+        // Jinja2Templates: `directory=` kwarg or first positional.
+        match kwarg(ctx, args, "directory").or_else(|| positional_args(args).first().copied()) {
+            Some(dir) => path_arg_dirs(ctx, dir, &mut dir_exprs),
+            None => dir_exprs.push(TemplateDir::Unresolved),
+        }
+    }
 
     Some(TemplateEnvDecl {
         var_name,
-        directories,
+        dir_exprs,
         range: range_from_node(left, src, enc),
     })
-}
-
-/// Extract `directory=` kwarg or first positional string from a constructor's args.
-fn extract_directory_args(src: &[u8], args: Node<'_>) -> Vec<String> {
-    let mut dirs: Vec<String> = vec![];
-    let mut cursor = args.walk();
-    let mut positional_count = 0usize;
-
-    for child in args.children(&mut cursor) {
-        match child.kind() {
-            "(" | ")" | "," => continue,
-            "keyword_argument" => {
-                let key = child.child(0).map(|n| node_text(src, n)).unwrap_or("");
-                if key == "directory"
-                    && let Some(val) = child.child(2)
-                {
-                    push_string_or_list(src, val, &mut dirs);
-                }
-            }
-            _ if positional_count == 0 => {
-                push_string_or_list(src, child, &mut dirs);
-                positional_count += 1;
-            }
-            _ => {
-                positional_count += 1;
-            }
-        }
-    }
-    dirs
-}
-
-fn push_string_or_list(src: &[u8], node: Node<'_>, out: &mut Vec<String>) {
-    match node.kind() {
-        "string" => out.push(unquote(node_text(src, node))),
-        "list" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "string" {
-                    out.push(unquote(node_text(src, child)));
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 // ── Pass 2: template reference calls ─────────────────────────────────────────
@@ -193,6 +500,7 @@ fn try_extract_template_ref(
     Some(TemplateRef {
         path,
         range: string_range,
+        env_var: Some(obj_name.to_owned()),
     })
 }
 
@@ -543,7 +851,10 @@ templates = Jinja2Templates(directory="templates")
 "#);
         assert_eq!(facts.template_envs.len(), 1);
         assert_eq!(facts.template_envs[0].var_name, "templates");
-        assert_eq!(facts.template_envs[0].directories, vec!["templates"]);
+        assert_eq!(
+            facts.template_envs[0].dir_exprs,
+            vec![TemplateDir::Literal("templates".into())]
+        );
     }
 
     #[test]
@@ -561,7 +872,10 @@ env = jinja2.Environment(loader=jinja2.FileSystemLoader("tmpl"))
         let facts = run(r#"
 templates = Jinja2Templates("app/templates")
 "#);
-        assert_eq!(facts.template_envs[0].directories, vec!["app/templates"]);
+        assert_eq!(
+            facts.template_envs[0].dir_exprs,
+            vec![TemplateDir::Literal("app/templates".into())]
+        );
     }
 
     // ── TemplateResponse tests ────────────────────────────────────────────────
@@ -658,7 +972,99 @@ templates: Jinja2Templates = Jinja2Templates(directory="templates")
         let facts = run(r#"
 templates = Jinja2Templates(directory=["tmpl1", "tmpl2"])
 "#);
-        assert_eq!(facts.template_envs[0].directories, vec!["tmpl1", "tmpl2"]);
+        assert_eq!(
+            facts.template_envs[0].dir_exprs,
+            vec![
+                TemplateDir::Literal("tmpl1".into()),
+                TemplateDir::Literal("tmpl2".into())
+            ]
+        );
+    }
+
+    fn dirs(src: &str) -> Vec<TemplateDir> {
+        run(src).template_envs[0].dir_exprs.clone()
+    }
+
+    fn rel(s: &str) -> TemplateDir {
+        TemplateDir::FileRelative(s.into())
+    }
+
+    #[test]
+    fn environment_file_system_loader_with_computed_constant() {
+        let d = dirs(
+            r#"
+import jinja2
+from pathlib import Path
+TEMPLATES_DIR = Path(__file__).parents[3] / 'resources' / 'templates' / 'fin_docs'
+jinja = jinja2.Environment(loader=jinja2.FileSystemLoader(TEMPLATES_DIR), autoescape=True)
+"#,
+        );
+        assert_eq!(d, vec![rel("../../../resources/templates/fin_docs")]);
+    }
+
+    #[test]
+    fn parent_chains_and_os_path_forms() {
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=Path(__file__).resolve().parent / 't')"),
+            vec![rel("t")]
+        );
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=Path(__file__).parent.parent)"),
+            vec![rel("..")]
+        );
+        assert_eq!(
+            dirs("env = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), 'tpl'))"),
+            vec![rel("tpl")]
+        );
+        assert_eq!(
+            dirs("B = Path(__file__).parent\nenv = Jinja2Templates(directory=str(B / 'x'))"),
+            vec![rel("x")]
+        );
+    }
+
+    #[test]
+    fn file_system_loader_list_and_literal() {
+        assert_eq!(
+            dirs("env = jinja2.Environment(loader=jinja2.FileSystemLoader(['a', 'b/c']))"),
+            vec![
+                TemplateDir::Literal("a".into()),
+                TemplateDir::Literal("b/c".into())
+            ]
+        );
+        assert_eq!(
+            dirs("env = Environment(loader=FileSystemLoader('tpl'))"),
+            vec![TemplateDir::Literal("tpl".into())]
+        );
+    }
+
+    #[test]
+    fn choice_loader_flattens_and_unresolvable_loaders_are_unresolved() {
+        assert_eq!(
+            dirs(
+                "env = Environment(loader=ChoiceLoader([FileSystemLoader('a'), FileSystemLoader(Path(__file__).parent)]))"
+            ),
+            vec![TemplateDir::Literal("a".into()), rel("")]
+        );
+        assert!(
+            !run("env = Environment(loader=PackageLoader('app'))").template_envs[0].dirs_resolved()
+        );
+        assert!(!run("env = Environment(loader=DictLoader({}))").template_envs[0].dirs_resolved());
+        assert!(
+            !run("env = Environment(loader=ChoiceLoader([FileSystemLoader('a'), DictLoader({})]))")
+                .template_envs[0]
+                .dirs_resolved()
+        );
+        assert!(
+            !run("env = Environment(loader=FileSystemLoader(os.environ['T']))").template_envs[0]
+                .dirs_resolved()
+        );
+        assert!(!run("env = Environment()").template_envs[0].dirs_resolved());
+    }
+
+    #[test]
+    fn template_ref_records_env_var() {
+        let facts = run("env = Environment()\nenv.get_template('a.html')");
+        assert_eq!(facts.templates[0].env_var.as_deref(), Some("env"));
     }
 
     #[test]

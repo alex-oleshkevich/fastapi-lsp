@@ -4753,6 +4753,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "book_lst.html".to_owned(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
         state.file_sources.insert(uri.clone(), tpl_ref_source());
@@ -4798,6 +4799,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "new.html".to_owned(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
         state
@@ -4846,6 +4848,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "new.html".to_owned(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
         state.file_sources.insert(uri.clone(), tpl_ref_source());
@@ -4894,6 +4897,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "index.html".to_owned(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
         state
@@ -4948,6 +4952,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: evil_path.clone(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -4993,6 +4998,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "missing.html".to_owned(),
             range: tpl_ref_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -5322,6 +5328,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "book_lst.html".to_owned(),
             range: tpl_range,
+            env_var: None,
         });
         let state = state_with_source(&uri, src, facts);
         let mut linked = Linked::default();

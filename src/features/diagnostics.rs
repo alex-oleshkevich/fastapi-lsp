@@ -207,10 +207,18 @@ pub fn compute(state: &WorkspaceState, uri: &Uri, env_ignore: &[String]) -> Vec<
 
     // tpl/missing-template (REQ-TPL-05): gated on index being non-empty (P4).
     // An empty index means either no roots are configured or the initial scan hasn't finished —
-    // in both cases we can't prove absence, so we stay silent.
+    // in both cases we can't prove absence, so we stay silent. Likewise a ref on an env whose
+    // loader directories are not all statically known (computed paths, PackageLoader,
+    // DictLoader): the index cannot tell where that env really looks.
     if !linked.template_index.is_empty() {
         let index_keys: Vec<&str> = linked.template_index.keys().map(|k| k.as_str()).collect();
         for tpl in &facts.templates {
+            if let Some(var) = &tpl.env_var {
+                let mut decls = facts.template_envs.iter().filter(|e| &e.var_name == var);
+                if decls.any(|e| !e.dirs_resolved()) {
+                    continue;
+                }
+            }
             if linked.template_index.contains_key(&tpl.path) {
                 continue;
             }
@@ -3496,6 +3504,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "missing.html".to_owned(),
             range: tpl_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -3527,6 +3536,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "missing.html".to_owned(),
             range: tpl_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
         // Empty index — no roots scanned → stay silent (P4).
@@ -3554,6 +3564,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "index.html".to_owned(),
             range: tpl_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -3584,6 +3595,7 @@ mod tests {
         facts.templates.push(TemplateRef {
             path: "book_lst.html".to_owned(),
             range: tpl_range(),
+            env_var: None,
         });
         state.file_facts.insert(uri.clone(), facts);
 
@@ -3605,6 +3617,135 @@ mod tests {
             "suggestion in message"
         );
         assert!(tpl_diags[0].message.contains("Did you mean"));
+    }
+
+    // ── tpl/missing-template with statically resolved loader directories ─────────
+
+    /// Write `files` into a temp workspace, extract + link the `.py` ones like production
+    /// (template roots derived from the declared loaders) and return the state.
+    fn tpl_project(files: &[(&str, &str)]) -> (tempfile::TempDir, std::sync::Arc<WorkspaceState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = WorkspaceState::new(crate::config::ResolvedConfig::default_for_root(
+            root.clone(),
+        ));
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            if rel.ends_with(".py") {
+                let uri = crate::uri::path_to_uri(&path).unwrap();
+                let tree = crate::parsing::parse_file(content.as_bytes());
+                let facts = crate::server::extract_all_facts(
+                    content.as_bytes(),
+                    &tree,
+                    &uri,
+                    false,
+                    &[],
+                    Encoding::Utf8,
+                );
+                state.file_facts.insert(uri, facts);
+            }
+        }
+        let linked = crate::linking::link_with_template_roots_for_test(&state, &root);
+        state.linked.store(Arc::new(linked));
+        (dir, state)
+    }
+
+    fn missing_templates(
+        dir: &tempfile::TempDir,
+        state: &WorkspaceState,
+        rel: &str,
+    ) -> Vec<Diagnostic> {
+        let path = dir.path().canonicalize().unwrap().join(rel);
+        let uri = crate::uri::path_to_uri(&path).unwrap();
+        compute(state, &uri, &[])
+            .into_iter()
+            .filter(|d| d.code == Some(NumberOrString::String("tpl/missing-template".to_owned())))
+            .collect()
+    }
+
+    const RENDERER: &str = "import jinja2\nfrom pathlib import Path\n\n\
+TEMPLATES_DIR = Path(__file__).parents[3] / 'resources' / 'templates' / 'fin_docs'\n\
+jinja = jinja2.Environment(loader=jinja2.FileSystemLoader(TEMPLATES_DIR), autoescape=True)\n\n\
+def render(context):\n    html = jinja.get_template('invoice.html').render(**context)\n    return html\n";
+
+    #[test]
+    fn computed_file_relative_loader_dir_finds_template_and_indexes_it() {
+        let (dir, state) = tpl_project(&[
+            ("a/b/c/renderer.py", RENDERER),
+            ("resources/templates/fin_docs/invoice.html", "<p/>"),
+        ]);
+        assert!(
+            state
+                .linked
+                .load()
+                .template_index
+                .contains_key("invoice.html")
+        );
+        assert!(missing_templates(&dir, &state, "a/b/c/renderer.py").is_empty());
+    }
+
+    #[test]
+    fn missing_template_with_resolved_dirs_is_reported_with_suggestion() {
+        let src = RENDERER.replace("'invoice.html'", "'invoce.html'");
+        let (dir, state) = tpl_project(&[
+            ("a/b/c/renderer.py", &src),
+            ("resources/templates/fin_docs/invoice.html", "<p/>"),
+        ]);
+        let diags = missing_templates(&dir, &state, "a/b/c/renderer.py");
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags[0].message.contains("invoice.html"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn file_system_loader_literal_and_choice_loader_dirs() {
+        let src = "from jinja2 import Environment, FileSystemLoader, ChoiceLoader\n\
+one = Environment(loader=FileSystemLoader('tpls'))\n\
+two = Environment(loader=ChoiceLoader([FileSystemLoader('x_tpl'), FileSystemLoader(['y_tpl'])]))\n\
+one.get_template('page.html')\n\
+two.get_template('x.html')\n\
+two.get_template('y.html')\n\
+one.get_template('nope.html')\n";
+        let (dir, state) = tpl_project(&[
+            ("app.py", src),
+            ("tpls/page.html", ""),
+            ("x_tpl/x.html", ""),
+            ("y_tpl/y.html", ""),
+        ]);
+        let diags = missing_templates(&dir, &state, "app.py");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("nope.html"));
+    }
+
+    #[test]
+    fn unresolvable_loaders_stay_silent() {
+        let other = "from fastapi.templating import Jinja2Templates\nt = Jinja2Templates(directory='tpls')\n";
+        let app = "import os\nfrom jinja2 import Environment, FileSystemLoader, PackageLoader, DictLoader\n\
+a = Environment(loader=PackageLoader('pkg'))\n\
+b = Environment(loader=FileSystemLoader(os.environ['TPL_DIR']))\n\
+c = Environment(loader=DictLoader({'m.html': 'x'}))\n\
+a.get_template('nope1.html')\nb.get_template('nope2.html')\nc.get_template('nope3.html')\n";
+        let (dir, state) =
+            tpl_project(&[("other.py", other), ("app.py", app), ("tpls/p.html", "")]);
+        assert!(!state.linked.load().template_index.is_empty());
+        assert!(missing_templates(&dir, &state, "app.py").is_empty());
+    }
+
+    #[test]
+    fn plain_jinja2templates_directory_unchanged() {
+        let src = "from fastapi.templating import Jinja2Templates\n\
+templates = Jinja2Templates(directory=\"templates\")\n\
+def f(request):\n    templates.TemplateResponse(request, \"home.html\")\n    return templates.TemplateResponse(request, \"hom.html\")\n";
+        let (dir, state) = tpl_project(&[("app.py", src), ("templates/home.html", "")]);
+        let diags = missing_templates(&dir, &state, "app.py");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("hom.html"));
+        assert!(diags[0].message.contains("home.html"));
     }
 
     // ── UTF-16 column tests (CG-1) ────────────────────────────────────────────

@@ -432,13 +432,34 @@ pub struct DepRef {
 pub struct TemplateRef {
     pub path: String,
     pub range: Range,
+    /// Name of the env variable (declared in the same file) the call is made on.
+    pub env_var: Option<String>,
+}
+
+/// One loader directory of a template environment, as far as it can be known statically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateDir {
+    /// A literal path, resolved against the workspace root unless absolute.
+    Literal(String),
+    /// A path relative to the declaring file's directory (may contain `..`).
+    FileRelative(String),
+    /// Computed at runtime, or not a filesystem lookup at all.
+    Unresolved,
 }
 
 #[derive(Debug, Clone)]
 pub struct TemplateEnvDecl {
-    pub directories: Vec<String>,
+    pub dir_exprs: Vec<TemplateDir>,
     pub var_name: String,
     pub range: Range,
+}
+
+impl TemplateEnvDecl {
+    /// True when every loader directory is statically known, so a miss in all of them
+    /// proves a template absent.
+    pub fn dirs_resolved(&self) -> bool {
+        !self.dir_exprs.is_empty() && !self.dir_exprs.contains(&TemplateDir::Unresolved)
+    }
 }
 
 #[derive(Debug, Clone)]
