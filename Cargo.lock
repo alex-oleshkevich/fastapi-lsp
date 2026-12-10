@@ -199,6 +199,7 @@ dependencies = [
  "arc-swap",
  "clap",
  "dashmap",
+ "libc",
  "notify",
  "owo-colors",
  "serde",

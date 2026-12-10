@@ -51,7 +51,22 @@ const THREAD_STACK: usize = 64 << 20;
 /// for those jobs plus cheap file and config reads.
 const MAX_BLOCKING_THREADS: usize = 16;
 
+/// One malloc arena for the whole process. glibc otherwise gives each contending thread its
+/// own arena (up to 8 per core) and keeps memory freed there for that arena only; relinks
+/// run on whichever pool thread is free, so every arena ends up holding a snapshot-sized
+/// hole and RSS climbed to gigabytes over a long editor session. Must run before any thread
+/// is spawned.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    // SAFETY: only tunes an allocator parameter; no other thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_malloc_arenas();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .max_blocking_threads(MAX_BLOCKING_THREADS)
